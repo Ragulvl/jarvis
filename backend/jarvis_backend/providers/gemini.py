@@ -5,11 +5,10 @@ import asyncio
 import re
 from typing import Any, AsyncIterator
 
-import httpx
 from google import genai
 from google.genai import errors, types
 
-from .base import (NETWORK_ERROR, Provider, ProviderError, is_network_error, Step, ToolCall, ToolSession, merge_turns, parse_json_loose,
+from .base import (NETWORK_ERROR, Provider, ProviderError, is_network_error, Step, ToolCall, ToolSession, parse_json_loose,
                    rejects, split_system, stub, usage_of, with_context)
 
 _LEVELS = {"low": types.ThinkingLevel.LOW, "medium": types.ThinkingLevel.MEDIUM, "high": types.ThinkingLevel.HIGH}

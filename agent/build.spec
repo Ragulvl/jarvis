@@ -1,0 +1,79 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for the standalone JARVIS desktop agent sidecar (jarvis-agent.exe).
+
+Keeps heavy optional offline voice models/runtimes external and lazy-loaded so the
+installer stays lean while Gemini Live (PortAudio/sounddevice) works out of the box.
+"""
+
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
+
+ROOT = Path(SPECPATH).resolve()
+COMMON = ROOT.parent / "common"
+
+hiddenimports = (
+    collect_submodules("jarvis_agent")
+    + collect_submodules("jarvis_common")
+    + [
+        "sounddevice",
+        "_sounddevice",
+        "psutil",
+        "websockets",
+        "pyperclip",
+        "PIL",
+        "PIL.Image",
+        "pypdf",
+        "docx",
+        "openpyxl",
+        "pptx",
+        "fpdf",
+    ]
+)
+
+datas = collect_data_files("sounddevice", include_py_files=False)
+binaries = collect_dynamic_libs("sounddevice")
+
+a = Analysis(
+    [str(ROOT / "pyinstaller_entry.py")],
+    pathex=[str(ROOT), str(COMMON)],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        "tkinter",
+        "matplotlib",
+        "scipy",
+        "torch",
+        "onnxruntime",
+        "sherpa_onnx",
+        "openwakeword",
+    ],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="jarvis-agent",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    name="jarvis-agent",
+)

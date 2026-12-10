@@ -18,23 +18,33 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass
+from enum import Enum
 import logging
 import re
 import time
+import uuid
 from typing import Any, Awaitable, Callable
+
+from jarvis_common import voice_trace
 
 log = logging.getLogger("jarvis.live")
 
 MODELS = ("gemini-3.8-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-latest")
 VOICE = "Charon"  # a deep, composed male voice
-IDLE_S = 15.0
-RECONNECTS = 3  # a dropped connection is reopened (and the conversation resumed) this many times
+IDLE_S = 25.0
+RECONNECTS = 5  # bounded consecutive reconnect attempts on transient network drops
 CONTINUE_S = 10 * 60  # a new session within this long of the last exchange carries on that conversation
-SLOW_CHECK_S = 3.0  # how long into a reply before judging whether its audio keeps up
-SLOW_RATIO = 0.8  # audio arriving slower than this fraction of real time breaks up while it plays
+SLOW_CHECK_S = 4.0  # how long into an active audio burst before judging whether audio keeps up
+SLOW_RATIO = 0.55  # only flag sustained severe audio starvation, never short bursts or pauses
 BYTES_PER_S = 48000  # Gemini's 24 kHz 16-bit mono
-STALL_S = 6.0  # mid-reply with nothing from Google this long: treat the connection as dead and reconnect
+STALL_S = 10.0  # mid-reply with nothing from Google this long: treat connection as dead and reconnect
 _BYE = re.compile(r"\b(that'?s all|that will be all|that'?ll be all|goodbye|good night|bye jarvis|stop listening|thank you,? that'?s it)\b", re.I)
+_INTERRUPT = re.compile(r"^\s*(?:please\s+|jarvis[,\s]+)?(stop|wait|hold on|cancel|never\s*mind|shut up|be quiet|quiet)(?:\s+(?:talking|speaking|now|please|that))?\s*[.!?]*\s*$", re.I)
+
+
+class _Reconnect(Exception):
+    """Internal signal to recycle and resume the Live session cleanly."""
 
 
 class LiveError(Exception):
@@ -43,6 +53,98 @@ class LiveError(Exception):
 
 class SlowLine(LiveError):
     """The connection cannot carry live audio in real time."""
+
+
+class VoiceState(str, Enum):
+    IDLE = "IDLE"
+    CONNECTING = "CONNECTING"
+    LISTENING = "LISTENING"
+    THINKING = "THINKING"
+    WORKING = "WORKING"
+    AWAITING_CONFIRMATION = "AWAITING_CONFIRMATION"
+    SPEAKING = "SPEAKING"
+    FLUSHING = "FLUSHING"
+    RECONNECTING = "RECONNECTING"
+    STOPPING = "STOPPING"
+
+
+INTERRUPT_SOURCES = (
+    "agent_barge_in",
+    "gemini_server_vad",
+    "spoken_stop_word",
+    "ui_stop",
+    "emergency_stop",
+)
+
+
+@dataclass
+class VoiceSessionFSM:
+    """Single authoritative voice state machine carrying (session_id, turn_id, epoch)."""
+
+    session_id: str = ""
+    turn_id: int = 1
+    epoch: int = 0
+    state: VoiceState = VoiceState.IDLE
+    barged: bool = False
+    barge_at: float = 0.0
+    last_interrupt_source: str = ""
+    awaiting_confirm: bool = False
+
+    def reset(self, session_id: str) -> None:
+        self.session_id = session_id
+        self.turn_id = 1
+        self.epoch = 0
+        self.state = VoiceState.IDLE
+        self.barged = False
+        self.barge_at = 0.0
+        self.last_interrupt_source = ""
+        self.awaiting_confirm = False
+
+    def transition(
+        self,
+        to_state: VoiceState,
+        *,
+        reason: str = "",
+        source: str = "",
+        bump_epoch: bool = False,
+        next_turn: bool = False,
+        trace_fn: Callable[..., None] | None = None,
+    ) -> tuple[VoiceState, VoiceState]:
+        prev = self.state
+        if next_turn:
+            self.turn_id += 1
+        if bump_epoch:
+            self.epoch += 1
+        if source:
+            self.last_interrupt_source = source
+        self.state = to_state
+        if trace_fn is not None:
+            trace_fn(
+                "fsm_transition",
+                turn_id=self.turn_id,
+                from_state=prev.value,
+                to_state=to_state.value,
+                reason=reason,
+                source=source,
+                epoch=self.epoch,
+            )
+        return prev, to_state
+
+
+def format_live_instruction(base_prompt: str, language: str = "en") -> str:
+    """Append the persisted language policy to a Gemini Live session instruction when not already present."""
+    lang = "hi" if str(language or "").strip().lower() == "hi" else "en"
+    prompt = (base_prompt or "").strip()
+    if lang == "hi":
+        rule = ("The user chose Hindi. Reply in natural spoken Hindi unless the user speaks English.")
+        if "chose Hindi" not in prompt and "Hindi" not in prompt:
+            prompt = f"{prompt}\n\n{rule}".strip()
+        return prompt
+    rule = ("Default response language: English. Always speak and reply in English (never drift into Spanish or other "
+            "unintended languages) unless the user explicitly asks to speak or translate into another language.")
+    if "Default response language: English" not in prompt:
+        prompt = f"{prompt}\n\n{rule}".strip()
+    return prompt
 
 
 class LiveVoice:
@@ -59,12 +161,16 @@ class LiveVoice:
         after_turn: Callable[[str, str, str], None] | None = None,
         recent_conversation: Callable[[float], str | None] = lambda _age: None,
         on_slow: Callable[[str, str, bool, str], None] | None = None,
+        language: Callable[[], str] | str = "en",
+        on_interrupt: Callable[[], None] | None = None,
     ) -> None:
         self.api_key = api_key
         self.push_agent = push_agent
         self.call_agent = call_agent
         self.emit = emit
         self.system_prompt = system_prompt
+        self.language = language
+        self.on_interrupt = on_interrupt
         self.tools = tools
         self.run_tool = run_tool
         self.heard = ""  # what the user said in the current turn, for spoken confirmations
@@ -74,12 +180,92 @@ class LiveVoice:
         self.recent_conversation = recent_conversation
         self.on_slow = on_slow  # (reason, what the user just said, whether a tool already ran for it, origin)
         self.conversation_id: str | None = None  # the conversation this session adds to (its history goes in the prompt)
-        self._barged = False  # the user said "Hey JARVIS" over the reply: drop the rest of it
+        self.fsm = VoiceSessionFSM()
         self._task: asyncio.Task | None = None
-        self._mic: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)  # ~4 s; older audio is dropped on a slow line
+        self._mic: asyncio.Queue[bytes] = asyncio.Queue(maxsize=30)  # ~600 ms at 20 ms; prevents multi-second stale backlog
         self._stop = asyncio.Event()
         self._available: list[str] | None = None
         self._handle: str | None = None  # Google's handle for resuming this conversation after a drop
+        self._barge_cb: Callable[[], None] | None = None
+        self._dropped_mic: int = 0
+        self._last_drop_log: float = 0.0
+
+    @property
+    def session_id(self) -> str:
+        return self.fsm.session_id
+
+    @session_id.setter
+    def session_id(self, value: str) -> None:
+        self.fsm.session_id = value
+
+    @property
+    def turn_id(self) -> int:
+        return self.fsm.turn_id
+
+    @turn_id.setter
+    def turn_id(self, value: int) -> None:
+        self.fsm.turn_id = int(value)
+
+    @property
+    def _reply_gen(self) -> int:
+        return self.fsm.epoch
+
+    @_reply_gen.setter
+    def _reply_gen(self, value: int) -> None:
+        self.fsm.epoch = int(value)
+
+    @property
+    def _interrupt_gen(self) -> int:
+        return self.fsm.epoch
+
+    @_interrupt_gen.setter
+    def _interrupt_gen(self, value: int) -> None:
+        self.fsm.epoch = int(value)
+
+    @property
+    def _barge_epoch(self) -> int:
+        return self.fsm.epoch
+
+    @_barge_epoch.setter
+    def _barge_epoch(self, value: int) -> None:
+        self.fsm.epoch = int(value)
+
+    @property
+    def _barged(self) -> bool:
+        return self.fsm.barged
+
+    @_barged.setter
+    def _barged(self, value: bool) -> None:
+        self.fsm.barged = bool(value)
+
+    @property
+    def _barge_at(self) -> float:
+        return self.fsm.barge_at
+
+    @_barge_at.setter
+    def _barge_at(self, value: float) -> None:
+        self.fsm.barge_at = float(value)
+
+    def _trace(self, stage: str, turn_id: int | None = None, **data: Any) -> None:
+        voice_trace.trace_event(
+            "backend",
+            stage,
+            session_id=self.fsm.session_id,
+            turn_id=self.fsm.turn_id if turn_id is None else turn_id,
+            epoch=self.fsm.epoch,
+            fsm_state=self.fsm.state.value,
+            data=data,
+        )
+
+    def _flush_mic(self) -> int:
+        dropped = 0
+        while not self._mic.empty():
+            try:
+                self._mic.get_nowait()
+                dropped += 1
+            except asyncio.QueueEmpty:
+                break
+        return dropped
 
     @property
     def active(self) -> bool:
@@ -97,7 +283,10 @@ class LiveVoice:
         if not self.api_key():
             raise LiveError("Live voice needs a Google Gemini key saved in Settings.")
         self._stop = asyncio.Event()
-        self._mic = asyncio.Queue(maxsize=100)
+        self.fsm.reset(uuid.uuid4().hex[:12])
+        self._dropped_mic = 0
+        self._last_drop_log = 0.0
+        self._mic = asyncio.Queue(maxsize=30)
         opened: asyncio.Future = asyncio.get_running_loop().create_future()
         self._task = asyncio.create_task(self._run(origin, opening or said, label, opened, said or ""))
         if wait:
@@ -106,26 +295,97 @@ class LiveVoice:
                 raise LiveError(err)
         return {"live": True}
 
-    async def stop(self) -> None:
+    async def stop(self, source: str = "ui_stop") -> None:
+        self.fsm.transition(
+            VoiceState.STOPPING,
+            reason=source,
+            source=source,
+            bump_epoch=True,
+            trace_fn=self._trace if self.active else None,
+        )
         self._stop.set()
+        self.fsm.barged = True
+        if self.on_interrupt:
+            try:
+                self.on_interrupt()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            await self.push_agent({"type": "speaker_flush"})
+        except Exception:  # noqa: BLE001
+            pass
 
-    async def barge(self) -> None:
-        """The user said "Hey JARVIS" while JARVIS was talking: stop the reply now and listen."""
+    async def barge(self, source: str = "agent_barge_in") -> None:
+        """The user interrupted JARVIS (agent barge, spoken stop word, UI stop, or server VAD): flush immediately."""
         if not self.active:
             return
-        self._barged = True
+        src = source if source in INTERRUPT_SOURCES else "agent_barge_in"
+        self.fsm.barged = True
+        self.fsm.barge_at = time.monotonic()
+        self.fsm.awaiting_confirm = False
+        self.fsm.transition(VoiceState.FLUSHING, reason="barge", source=src, bump_epoch=True, trace_fn=self._trace)
+        cur_epoch = self.fsm.epoch
+        flushed_mic = self._flush_mic()
+        if self._barge_cb:
+            try:
+                self._barge_cb()
+            except Exception:  # noqa: BLE001
+                pass
+        if self.on_interrupt:
+            try:
+                self.on_interrupt()
+            except Exception:  # noqa: BLE001
+                pass
         await self.push_agent({"type": "speaker_flush"})
-        log.info("live: reply stopped by the wake word")
+        self._trace(
+            "turn_interrupted",
+            reason="user_barge",
+            source=src,
+            interrupt_source=src,
+            reply_gen=cur_epoch,
+            epoch=cur_epoch,
+            flushed_mic_frames=flushed_mic,
+        )
+        self.emit({
+            "event": "interrupted",
+            "reason": "user",
+            "source": src,
+            "interrupt_source": src,
+            "turn_id": self.fsm.turn_id,
+            "epoch": cur_epoch,
+            "fsm_state": VoiceState.FLUSHING.value,
+        })
+        self.fsm.transition(VoiceState.LISTENING, reason="flush_complete", source=src, trace_fn=self._trace)
+        self.emit({
+            "event": "live_idle",
+            "conversation_id": self.conversation_id,
+            "turn_id": self.fsm.turn_id,
+            "epoch": cur_epoch,
+            "fsm_state": self.fsm.state.value,
+        })
+        log.info("live: reply interrupted (%s)", src)
 
     def feed(self, b64: str) -> None:
-        """A 40 ms microphone frame from the agent."""
-        if not self.active:
+        """A 20 ms or 40 ms microphone frame from the agent."""
+        if not self.active or not b64:
             return
+        pkt = base64.b64decode(b64)
         try:
-            self._mic.put_nowait(base64.b64decode(b64))
+            self._mic.put_nowait(pkt)
         except asyncio.QueueFull:
-            self._mic.get_nowait()  # the line is too slow: drop the oldest audio, keep the conversation current
-            self._mic.put_nowait(base64.b64decode(b64))
+            try:
+                self._mic.get_nowait()  # tight 500 ms bound: drop stale audio so capture never lags
+                self._dropped_mic += 1
+            except asyncio.QueueEmpty:
+                pass
+            now = time.monotonic()
+            if now - self._last_drop_log >= 1.0:
+                self._last_drop_log = now
+                self._trace("mic_frames_dropped", reason="mic_queue_overflow", dropped_count=self._dropped_mic, queue_depth=self._mic.qsize())
+            try:
+                self._mic.put_nowait(pkt)
+            except asyncio.QueueFull:
+                pass
 
     # ----- session -----
 
@@ -138,11 +398,15 @@ class LiveVoice:
                 self._available = list(MODELS)
         return self._available
 
-    def _config(self, types: Any, voice: bool, resume: bool = False, steady: bool = True) -> Any:
+    def build_system_instruction(self) -> str:
+        lang = self.language() if callable(self.language) else self.language
+        return format_live_instruction(self.system_prompt(), str(lang or "en"))
+
+    def _config(self, types: Any, voice: bool, resume: bool = False, steady: bool = True, compression: bool = True) -> Any:
         decls = [types.FunctionDeclaration(name=t["name"], description=t["description"], parameters_json_schema=t["parameters"]) for t in self.tools]
         kw: dict[str, Any] = dict(
             response_modalities=["AUDIO"],
-            system_instruction=self.system_prompt(),
+            system_instruction=self.build_system_instruction(),
             tools=[types.Tool(function_declarations=decls)],
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
@@ -151,6 +415,8 @@ class LiveVoice:
             kw["realtime_input_config"] = types.RealtimeInputConfig(activity_handling=types.ActivityHandling.NO_INTERRUPTION)
         if resume:
             kw["session_resumption"] = types.SessionResumptionConfig(handle=self._handle)
+        if compression and hasattr(types, "ContextWindowCompressionConfig") and hasattr(types, "SlidingWindow"):
+            kw["context_window_compression"] = types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow())
         if voice:
             kw["speech_config"] = types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)))
         return types.LiveConnectConfig(**kw)
@@ -158,23 +424,47 @@ class LiveVoice:
     async def _connect(self, client: Any, types: Any, models: list[str] | None = None) -> tuple[Any, Any, str]:
         last: Exception | None = None
         for model in models or self._models(client):
-            # some models refuse a voice choice, session resumption or the no-interruption mode; then go without
-            for voice, resume, steady in ((True, True, True), (True, False, True), (True, False, False), (False, False, False)):
+            # Prefer compression enabled; gracefully fall back if a model rejects voice/resumption/steady/compression
+            combos = (
+                (True, True, True, True),
+                (True, True, False, True),
+                (True, False, True, True),
+                (True, False, False, True),
+                (True, False, False, False),
+                (False, False, False, False),
+            )
+            for voice, resume, steady, compression in combos:
                 try:
-                    cm = client.aio.live.connect(model=model, config=self._config(types, voice, resume, steady))
+                    cm = client.aio.live.connect(model=model, config=self._config(types, voice, resume, steady, compression))
                     session = await asyncio.wait_for(cm.__aenter__(), 20)
                     return cm, session, model
                 except Exception as e:  # noqa: BLE001
                     last = e
                     log.warning("live connect failed",
-                                extra={"fields": {"model": model, "voice": voice, "resume": resume, "steady": steady, "error": str(e)[:200]}})
+                                extra={"fields": {"model": model, "voice": voice, "resume": resume, "steady": steady,
+                                                  "compression": compression, "error": str(e)[:200]}})
         raise LiveError(f"Could not open a live voice session: {last}")
 
-    async def _send_text(self, session: Any, types: Any, text: str) -> None:
-        try:
-            await session.send_realtime_input(text=text)  # Gemini 3 live models take text as realtime input
-        except Exception:  # noqa: BLE001 - older live models take it as a client turn
-            await session.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=text)]), turn_complete=True)
+    async def _send_text(self, session: Any, types: Any, text: str, send_lock: asyncio.Lock | None = None) -> None:
+        async def _do() -> None:
+            try:
+                await asyncio.wait_for(
+                    session.send_realtime_input(text=text),  # Gemini 3 live models take text as realtime input
+                    timeout=5.0,
+                )
+            except asyncio.TimeoutError:
+                raise _Reconnect("send_text timeout")
+            except Exception:  # noqa: BLE001 - older live models take it as a client turn
+                await asyncio.wait_for(
+                    session.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=text)]), turn_complete=True),
+                    timeout=5.0,
+                )
+
+        if send_lock is not None:
+            async with send_lock:
+                await _do()
+        else:
+            await _do()
 
     async def _run(self, origin: str, opening: str | None, label: str | None, opened: asyncio.Future, said: str = "") -> None:
         from google import genai
@@ -187,7 +477,8 @@ class LiveVoice:
         self._barged = False
         try:
             client = genai.Client(api_key=self.api_key())
-            self.emit({"event": "live_connecting", "origin": origin})
+            self.fsm.transition(VoiceState.CONNECTING, reason=origin or "start", trace_fn=self._trace)
+            self.emit({"event": "live_connecting", "origin": origin, "fsm_state": self.fsm.state.value, "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch})
             cm, session, model = await self._connect(client, types)
         except Exception as e:  # noqa: BLE001
             self.emit({"event": "error", "message": str(e)})
@@ -195,189 +486,543 @@ class LiveVoice:
             return
         opened.set_result(None)
         log.info("live session open", extra={"fields": {"model": model, "origin": origin}})
-        state = {"last": time.monotonic(), "playing_until": 0.0, "user": said, "jarvis": "", "bye": False, "opening": bool(opening), "done": False, "reconnecting": False, "heard_at": time.monotonic(),
-                 "reply_t0": 0.0, "reply_bytes": 0, "acted": False, "captions": []}
+        self._trace("live_session_start", turn_id=self.turn_id, model=model, origin=origin, label=label or "")
+        state = {
+            "last": time.monotonic(),
+            "playing_until": 0.0,
+            "user": said,
+            "jarvis": "",
+            "bye": False,
+            "opening": bool(opening),
+            "done": not bool(opening),
+            "reconnecting": False,
+            "heard_at": time.monotonic(),
+            "reply_t0": 0.0,
+            "reply_bytes": 0,
+            "last_audio_at": 0.0,
+            "acted": False,
+            "in_tool": 0,
+            "go_away": False,
+            "captions": [],
+            "turns_since_drop": 0,
+            "turn_started_at": time.monotonic(),
+            "tools_called": 0,
+            "audio_out_bytes": 0,
+            "first_audio_logged": False,
+            "first_rx_logged": False,
+            "tx_frames": 0,
+            "tx_bytes": 0,
+            "tx_summary_at": time.monotonic(),
+            "barge_drop_logged": False,
+            "awaiting_reply_at": 0.0,
+            "send_lock": asyncio.Lock(),
+            "tool_tasks": set(),
+        }
 
-        def caption(text: str) -> None:
-            """Show JARVIS's words when they are heard, not when they arrive: the transcript comes ahead of the audio,
-            which is still queued in the speakers, so each piece waits until the audio queued before it has played."""
+        def _emit_if_gen(expected_gen: int, payload: dict[str, Any]) -> None:
+            if expected_gen != self.fsm.epoch:
+                self._trace("stale_event_discarded", reason="superseded_timer", expected_gen=expected_gen, expected_epoch=expected_gen, current_gen=self.fsm.epoch, current_epoch=self.fsm.epoch, event=payload.get("event"))
+                return
+            if payload.get("event") == "live_idle":
+                target = VoiceState.AWAITING_CONFIRMATION if self.fsm.awaiting_confirm else VoiceState.LISTENING
+                if self.fsm.state != target:
+                    self.fsm.transition(target, reason="audio_drained", trace_fn=self._trace)
+                payload = {**payload, "fsm_state": self.fsm.state.value, "epoch": self.fsm.epoch}
+            self.emit(payload)
+
+        def caption(text: str, gen: int | None = None) -> None:
+            """Show JARVIS's words when they are heard, strictly correlated to reply epoch."""
+            expected = self.fsm.epoch if gen is None else gen
             wait = max(0.0, state["playing_until"] - time.monotonic())
             loop = asyncio.get_running_loop()
             state["captions"] = [h for h in state["captions"] if not h.cancelled()]
-            state["captions"].append(loop.call_later(wait, self.emit, {"event": "jarvis_text", "text": text}))
+            state["captions"].append(loop.call_later(wait, _emit_if_gen, expected, {"event": "jarvis_text", "text": text, "turn_id": self.fsm.turn_id, "epoch": expected, "fsm_state": VoiceState.SPEAKING.value}))
+
+        def schedule_idle(delay: float, cid: str | None, gen: int | None = None) -> None:
+            expected = self.fsm.epoch if gen is None else gen
+            loop = asyncio.get_running_loop()
+            state["captions"] = [h for h in state["captions"] if not h.cancelled()]
+            state["captions"].append(loop.call_later(max(0.0, delay), _emit_if_gen, expected, {"event": "live_idle", "conversation_id": cid, "turn_id": self.fsm.turn_id, "epoch": expected}))
 
         def drop_captions() -> None:
             for h in state["captions"]:
                 h.cancel()
             state["captions"] = []
+
+        def cancel_tools() -> None:
+            for t in list(state["tool_tasks"]):
+                if not t.done():
+                    t.cancel()
+
+        def handle_barge() -> None:
+            cancel_tools()
+            drop_captions()
+            state["opening"] = False
+            state["playing_until"] = 0.0
+            state["reply_t0"] = 0.0
+            state["reply_bytes"] = 0
+            state["last_audio_at"] = 0.0
+            state["done"] = True
+            state["barge_drop_logged"] = False
+            state["last"] = time.monotonic()
+
+        self._barge_cb = handle_barge
         reconnects = 0
         slow: SlowLine | None = None
         try:
-            await self.call_agent("live_mic", {"on": True}, timeout=10)
-            self.emit({"event": "live_start", "model": model, "origin": origin})
+            await self.call_agent("live_mic", {"on": True, "session_id": self.fsm.session_id, "epoch": self.fsm.epoch}, timeout=10)
+            self.fsm.transition(VoiceState.THINKING if opening else VoiceState.LISTENING, reason="session_ready", trace_fn=self._trace)
+            self.emit({"event": "live_start", "model": model, "origin": origin, "turn_id": self.fsm.turn_id, "session_id": self.fsm.session_id, "epoch": self.fsm.epoch, "fsm_state": self.fsm.state.value})
             if said:
-                self.emit({"event": "user_text", "text": said})
+                self._trace("turn_start", trigger=origin or "wake", text=said[:120])
+                self.emit({"event": "user_text", "text": said, "turn_id": self.turn_id})
             if opening:
-                await self._send_text(session, types, opening)
+                await self._send_text(session, types, opening, state["send_lock"])
 
             async def send() -> None:
-                while True:
-                    chunk = await self._mic.get()
+                while not self._stop.is_set():
+                    try:
+                        chunk = await asyncio.wait_for(self._mic.get(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        continue
+                    # Coalesce up to 3 buffered 20 ms chunks (<= 60 ms / 1920 B) to cut WS send overhead 2-3x
+                    parts = [chunk]
+                    total_bytes = len(chunk)
+                    while total_bytes < 1920 and not self._mic.empty():
+                        try:
+                            nxt = self._mic.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        parts.append(nxt)
+                        total_bytes += len(nxt)
+                    pkt = parts[0] if len(parts) == 1 else b"".join(parts)
                     if state["opening"]:
                         if not state["done"] or time.monotonic() < state["playing_until"]:
-                            # JARVIS is still speaking its opening; don't let it hear itself, but keep the
-                            # stream flowing: Google drops a connection that goes quiet mid-reply
-                            chunk = bytes(len(chunk))
+                            # JARVIS is still speaking its opening; keep the stream flowing cleanly without echo.
+                            pkt = bytes(len(pkt))
                         else:
                             state["opening"] = False
-                    await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
+                    if not state["first_rx_logged"] and any(pkt):
+                        state["first_rx_logged"] = True
+                        self._trace("audio_rx_first", bytes=len(pkt), queue_depth=self._mic.qsize())
+                    try:
+                        async with state["send_lock"]:
+                            await asyncio.wait_for(
+                                session.send_realtime_input(audio=types.Blob(data=pkt, mime_type="audio/pcm;rate=16000")),
+                                timeout=3.0,
+                            )
+                    except asyncio.TimeoutError:
+                        self._trace("send_stalled", reason="send_realtime_input_timeout", bytes=len(pkt), queue_depth=self._mic.qsize())
+                        raise _Reconnect("send_realtime_input timeout")
+                    state["tx_frames"] += len(parts)
+                    state["tx_bytes"] += len(pkt)
+                    now_tx = time.monotonic()
+                    if now_tx - state["tx_summary_at"] >= 1.0:
+                        self._trace(
+                            "audio_tx_gemini_summary",
+                            frames=state["tx_frames"],
+                            bytes=state["tx_bytes"],
+                            queue_depth=self._mic.qsize(),
+                        )
+                        state["tx_frames"] = 0
+                        state["tx_bytes"] = 0
+                        state["tx_summary_at"] = now_tx
 
-            def finish_turn() -> None:
-                nonlocal conv_id
+            def finish_turn(*, notify_idle: bool = True) -> None:
+                nonlocal conv_id, reconnects
                 user, reply = state["user"].strip(), state["jarvis"].strip()
+                finished_turn = self.turn_id
+                now_f = time.monotonic()
+                total_turn_ms = round((now_f - state["turn_started_at"]) * 1000.0, 1)
+                audio_out = state["audio_out_bytes"]
+                tools_n = state["tools_called"]
                 state["user"] = state["jarvis"] = ""
+                state["turn_started_at"] = now_f
+                state["tools_called"] = 0
+                state["audio_out_bytes"] = 0
+                state["first_audio_logged"] = False
+                state["first_rx_logged"] = False
                 self.turns += 1
+                self.fsm.transition(self.fsm.state, reason="turn_complete", next_turn=True, bump_epoch=False, trace_fn=self._trace)
+                idle_gen = self.fsm.epoch
+                state["turns_since_drop"] += 1
+                if state["turns_since_drop"] >= 1:
+                    reconnects = 0  # healthy turn clears transient reconnect count so long 20+ turn sessions endure
+                self._trace("turn_complete", turn_id=finished_turn, total_turn_ms=total_turn_ms, audio_bytes_out=audio_out, tools_called=tools_n)
                 if user or reply:
                     conv_id = self.save_turn(conv_id, user, reply, label)
                     self.conversation_id = conv_id
-                    self.emit({"event": "live_turn", "conversation_id": conv_id})
+                    self.emit({"event": "live_turn", "conversation_id": conv_id, "turn_id": finished_turn, "epoch": idle_gen})
                     if self.after_turn and user and reply:
                         self.after_turn(user, reply, conv_id)
+                if notify_idle:
+                    if state["in_tool"] > 0 or (tools_n > 0 and audio_out == 0 and not reply):
+                        state["awaiting_reply_at"] = now_f
+                        target_st = VoiceState.AWAITING_CONFIRMATION if self.fsm.awaiting_confirm else (VoiceState.WORKING if state["in_tool"] > 0 else VoiceState.THINKING)
+                        self.fsm.transition(target_st, reason="awaiting_post_tool_reply", trace_fn=self._trace)
+                        self.emit({"event": "live_thinking", "turn_id": self.fsm.turn_id, "epoch": idle_gen, "fsm_state": self.fsm.state.value})
+                    else:
+                        state["awaiting_reply_at"] = 0.0
+                        remaining = max(0.0, state["playing_until"] - time.monotonic())
+                        if remaining > 0.05:
+                            schedule_idle(remaining + 0.05, conv_id, idle_gen)
+                        else:
+                            target_st = VoiceState.AWAITING_CONFIRMATION if self.fsm.awaiting_confirm else VoiceState.LISTENING
+                            self.fsm.transition(target_st, reason="turn_finished", trace_fn=self._trace)
+                            self.emit({"event": "live_idle", "conversation_id": conv_id, "turn_id": finished_turn, "epoch": idle_gen, "fsm_state": self.fsm.state.value})
                 if _BYE.search(user):
                     state["bye"] = True
 
+            async def _exec_tool_calls(tool_call: Any, active_turn: int, active_epoch: int) -> None:
+                try:
+                    responses = []
+                    for fc in tool_call.function_calls or []:
+                        if self._stop.is_set() or active_epoch != self.fsm.epoch:
+                            self._trace("stale_event_discarded", turn_id=active_turn, expected_epoch=active_epoch, current_epoch=self.fsm.epoch, reason="tool_superseded_before_exec", tool_name=fc.name or "")
+                            return
+                        if self.fsm.state != VoiceState.WORKING:
+                            self.fsm.transition(VoiceState.WORKING, reason=f"tool:{fc.name or ''}", trace_fn=self._trace)
+                        self.emit({"event": "live_tool", "tool": fc.name, "turn_id": active_turn, "epoch": active_epoch, "fsm_state": self.fsm.state.value})
+                        self.heard = state["user"]
+                        state["acted"] = True
+                        try:
+                            result = await self.run_tool(fc.name or "", dict(fc.args or {}))
+                        except Exception as tool_err:  # noqa: BLE001 - report error cleanly without crashing Live session
+                            log.exception("live tool call failed")
+                            result = {"ok": False, "error": str(tool_err)}
+                        if self._stop.is_set() or active_epoch != self.fsm.epoch:
+                            self._trace("stale_event_discarded", turn_id=active_turn, expected_epoch=active_epoch, current_epoch=self.fsm.epoch, reason="tool_superseded_after_exec", tool_name=fc.name or "")
+                            return
+                        if isinstance(result, dict) and result.get("needs_confirmation"):
+                            self.fsm.awaiting_confirm = True
+                            self.fsm.transition(VoiceState.AWAITING_CONFIRMATION, reason=f"confirm:{fc.name or ''}", trace_fn=self._trace)
+                            self.emit({"event": "live_state", "fsm_state": self.fsm.state.value, "turn_id": active_turn, "epoch": active_epoch})
+                        elif isinstance(result, dict) and (result.get("ok") or result.get("cancelled")):
+                            self.fsm.awaiting_confirm = False
+                        self._trace("gemini_tool_call", turn_id=active_turn, tool_name=fc.name or "", call_id=fc.id or "", ok=bool(isinstance(result, dict) and result.get("ok", True)))
+                        responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response=result))
+                    if responses:
+                        if self._stop.is_set() or active_epoch != self.fsm.epoch:
+                            self._trace("stale_event_discarded", turn_id=active_turn, expected_epoch=active_epoch, current_epoch=self.fsm.epoch, reason="tool_superseded_before_send", count=len(responses))
+                            return
+                        async with state["send_lock"]:
+                            await asyncio.wait_for(session.send_tool_response(function_responses=responses), timeout=5.0)
+                        state["awaiting_reply_at"] = time.monotonic()
+                        if not self.fsm.awaiting_confirm and active_epoch == self.fsm.epoch:
+                            self.fsm.transition(VoiceState.THINKING, reason="tool_response_sent", trace_fn=self._trace)
+                            self.emit({"event": "live_thinking", "turn_id": active_turn, "epoch": active_epoch, "fsm_state": self.fsm.state.value})
+                except asyncio.CancelledError:
+                    self._trace("stale_event_discarded", turn_id=active_turn, reason="tool_task_cancelled")
+                except asyncio.TimeoutError:
+                    self._trace("send_stalled", turn_id=active_turn, reason="send_tool_response_timeout")
+                finally:
+                    state["in_tool"] = max(0, state["in_tool"] - 1)
+                    now_t = time.monotonic()
+                    state["last"] = now_t
+                    state["heard_at"] = now_t
+
             async def receive() -> None:
-                while True:
+                # google-genai AsyncSession.receive() returns at every turn_complete; keep iterating
+                # over the same live WS until stopped, server go_away, or an actual closed/EOF stream.
+                while not self._stop.is_set():
+                    saw_turn_complete = False
+                    yielded = False
                     async for msg in session.receive():
+                        yielded = True
+                        if self._stop.is_set():
+                            return
                         state["heard_at"] = time.monotonic()
                         upd = msg.session_resumption_update
                         if upd and upd.resumable and upd.new_handle:
                             self._handle = upd.new_handle
                         if msg.go_away:
+                            state["go_away"] = True
                             log.info("live: server will close the connection soon", extra={"fields": {"time_left": str(msg.go_away.time_left)}})
                         sc = msg.server_content
                         if msg.tool_call:
-                            responses = []
-                            for fc in msg.tool_call.function_calls or []:
-                                self.emit({"event": "live_tool", "tool": fc.name})
-                                self.heard = state["user"]
-                                state["acted"] = True
-                                result = await self.run_tool(fc.name or "", dict(fc.args or {}))
-                                responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response=result))
-                            await session.send_tool_response(function_responses=responses)
-                            state["last"] = time.monotonic()
-                        if not sc:
-                            continue
-                        if sc.interrupted:
-                            log.info("live: reply interrupted by audio from the microphone")
-                            await self.push_agent({"type": "speaker_flush"})
-                            state["playing_until"] = 0.0
-                            drop_captions()  # what was cut off is never heard, so never shown
-                        if sc.input_transcription and sc.input_transcription.text:
-                            state["user"] += sc.input_transcription.text
-                            state["last"] = time.monotonic()
-                            self.emit({"event": "user_text", "text": state["user"].strip()})
-                        if sc.output_transcription and sc.output_transcription.text:
-                            state["jarvis"] += sc.output_transcription.text
-                            state["done"] = False
-                            caption(state["jarvis"].strip())
-                        if sc.model_turn:
-                            for part in sc.model_turn.parts or []:
-                                if part.inline_data and part.inline_data.data:
-                                    if self._barged:
-                                        continue  # the user stopped this reply
-                                    pcm = part.inline_data.data
-                                    now = time.monotonic()
-                                    if not state["reply_t0"]:
-                                        state["reply_t0"] = now
-                                    state["reply_bytes"] += len(pcm)
-                                    took = now - state["reply_t0"]
-                                    if took >= SLOW_CHECK_S and state["reply_bytes"] < SLOW_RATIO * BYTES_PER_S * took:
-                                        raise SlowLine(f"reply audio arrived at {state['reply_bytes'] / took / 1000:.0f} KB/s; "
-                                                       f"playing it needs {BYTES_PER_S / 1000:.0f} KB/s")
-                                    await self.push_agent({"type": "speaker", "pcm": base64.b64encode(pcm).decode()})
-                                    now = time.monotonic()
-                                    state["playing_until"] = max(state["playing_until"], now) + len(pcm) / 48000.0
-                                    state["last"] = now
-                                    state["done"] = False
-                        if sc.turn_complete:
-                            state["done"] = True
-                            state["reply_t0"], state["reply_bytes"] = 0.0, 0
-                            if self._barged:
-                                self._barged = False
+                            state["in_tool"] += 1
+                            state["tools_called"] += len(msg.tool_call.function_calls or [])
+                            state["reply_t0"] = 0.0
+                            state["reply_bytes"] = 0
+                            task = asyncio.create_task(_exec_tool_calls(msg.tool_call, self.fsm.turn_id, self.fsm.epoch))
+                            state["tool_tasks"].add(task)
+                            task.add_done_callback(state["tool_tasks"].discard)
+                        if sc:
+                            if sc.interrupted:
+                                log.info("live: reply interrupted (gemini_server_vad)")
+                                self.fsm.barged = False
+                                self.fsm.awaiting_confirm = False
+                                self.fsm.transition(
+                                    VoiceState.FLUSHING,
+                                    reason="server_interrupted",
+                                    source="gemini_server_vad",
+                                    bump_epoch=True,
+                                    trace_fn=self._trace,
+                                )
+                                cur_epoch = self.fsm.epoch
+                                cancel_tools()
+                                self._flush_mic()
+                                await self.push_agent({"type": "speaker_flush"})
+                                state["opening"] = False
                                 state["playing_until"] = 0.0
+                                state["reply_t0"] = 0.0
+                                state["reply_bytes"] = 0
+                                state["last_audio_at"] = 0.0
+                                state["awaiting_reply_at"] = 0.0
+                                state["done"] = True
+                                state["barge_drop_logged"] = False
+                                state["last"] = time.monotonic()
+                                drop_captions()
+                                self._trace(
+                                    "turn_interrupted",
+                                    reason="server_interrupted",
+                                    source="gemini_server_vad",
+                                    interrupt_source="gemini_server_vad",
+                                    reply_gen=cur_epoch,
+                                    epoch=cur_epoch,
+                                )
                                 if state["jarvis"].strip():
                                     state["jarvis"] += " ..."
-                            finish_turn()
+                                    finish_turn(notify_idle=False)
+                                self.emit({
+                                    "event": "interrupted",
+                                    "reason": "server",
+                                    "source": "gemini_server_vad",
+                                    "interrupt_source": "gemini_server_vad",
+                                    "turn_id": self.fsm.turn_id,
+                                    "epoch": cur_epoch,
+                                    "fsm_state": VoiceState.FLUSHING.value,
+                                })
+                                self.fsm.transition(
+                                    VoiceState.LISTENING,
+                                    reason="flush_complete",
+                                    source="gemini_server_vad",
+                                    trace_fn=self._trace,
+                                )
+                                self.emit({
+                                    "event": "live_idle",
+                                    "conversation_id": conv_id,
+                                    "turn_id": self.fsm.turn_id,
+                                    "epoch": self.fsm.epoch,
+                                    "fsm_state": self.fsm.state.value,
+                                })
+                                if self.on_interrupt:
+                                    try:
+                                        self.on_interrupt()
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                            if sc.input_transcription and sc.input_transcription.text:
+                                chunk_txt = sc.input_transcription.text
+                                # If a prior reply was interrupted via local AEC barge and the user starts fresh speech
+                                # without a server turn_complete yet, close out the barged partial cleanly so the new
+                                # turn never inherits a stale _barged block.
+                                if self.fsm.barged and (time.monotonic() - self.fsm.barge_at) >= 0.35 and chunk_txt.strip():
+                                    self.fsm.barged = False
+                                    state["barge_drop_logged"] = False
+                                    if state["jarvis"].strip():
+                                        state["jarvis"] += " ..."
+                                        finish_turn(notify_idle=False)
+                                    self._trace("stale_event_discarded", reason="superseded_barged_turn")
+                                if not state["user"].strip():
+                                    state["turn_started_at"] = time.monotonic()
+                                    if self.fsm.state == VoiceState.IDLE:
+                                        self.fsm.transition(VoiceState.LISTENING, reason="user_speech", trace_fn=self._trace)
+                                    self._trace("turn_start", trigger="speech", text=chunk_txt.strip()[:120])
+                                state["user"] += chunk_txt
+                                state["last"] = time.monotonic()
+                                state["awaiting_reply_at"] = 0.0
+                                self._trace("gemini_input_transcript", text=state["user"].strip()[:160])
+                                self.emit({"event": "user_text", "text": state["user"].strip(), "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch, "fsm_state": self.fsm.state.value})
+                                if _INTERRUPT.match(state["user"]) and (time.monotonic() < state["playing_until"] or not state["done"]):
+                                    await self.barge(source="spoken_stop_word")
+                                    state["playing_until"] = 0.0
+                                    state["reply_t0"] = 0.0
+                                    state["reply_bytes"] = 0
+                                    state["done"] = True
+                                    drop_captions()
+                            if sc.output_transcription and sc.output_transcription.text:
+                                state["awaiting_reply_at"] = 0.0
+                                state["jarvis"] += sc.output_transcription.text
+                                state["done"] = False
+                                self._trace("gemini_output_transcript", text=sc.output_transcription.text.strip()[:160])
+                                caption(state["jarvis"].strip(), self.fsm.epoch)
+                            if sc.model_turn:
+                                msg_epoch = self.fsm.epoch
+                                for part in sc.model_turn.parts or []:
+                                    if part.inline_data and part.inline_data.data:
+                                        if self.fsm.barged or msg_epoch != self.fsm.epoch:
+                                            if not state["barge_drop_logged"]:
+                                                state["barge_drop_logged"] = True
+                                                self._trace("stale_event_discarded", reason="post_barge_model_audio", reply_gen=self.fsm.epoch, expected_epoch=msg_epoch, current_epoch=self.fsm.epoch)
+                                            continue  # the user stopped this reply or epoch advanced
+                                        state["awaiting_reply_at"] = 0.0
+                                        if self.fsm.state != VoiceState.SPEAKING:
+                                            self.fsm.transition(VoiceState.SPEAKING, reason="audio_rx", trace_fn=self._trace)
+                                            self.emit({
+                                                "event": "live_speaking",
+                                                "turn_id": self.fsm.turn_id,
+                                                "epoch": msg_epoch,
+                                                "fsm_state": self.fsm.state.value,
+                                            })
+                                        pcm = part.inline_data.data
+                                        now = time.monotonic()
+                                        if not state["first_audio_logged"]:
+                                            state["first_audio_logged"] = True
+                                            ttfa_ms = round((now - state["turn_started_at"]) * 1000.0, 1)
+                                            self._trace("gemini_first_audio_rx", ttfa_ms=ttfa_ms, first_bytes=len(pcm), reply_gen=msg_epoch)
+                                        # Reset pacing across speech gaps (>1.5s) so natural pauses don't trigger SlowLine
+                                        if not state["reply_t0"] or (state["last_audio_at"] and now - state["last_audio_at"] > 1.5):
+                                            state["reply_t0"] = now
+                                            state["reply_bytes"] = 0
+                                        state["last_audio_at"] = now
+                                        state["reply_bytes"] += len(pcm)
+                                        state["audio_out_bytes"] += len(pcm)
+                                        took = now - state["reply_t0"]
+                                        if took >= SLOW_CHECK_S and state["reply_bytes"] < SLOW_RATIO * BYTES_PER_S * took:
+                                            raise SlowLine(f"reply audio arrived at {state['reply_bytes'] / took / 1000:.0f} KB/s; "
+                                                           f"playing it needs {BYTES_PER_S / 1000:.0f} KB/s")
+                                        await self.push_agent({
+                                            "type": "speaker",
+                                            "pcm": base64.b64encode(pcm).decode(),
+                                            "gen": msg_epoch,
+                                            "epoch": msg_epoch,
+                                            "turn_id": self.fsm.turn_id,
+                                        })
+                                        now = time.monotonic()
+                                        state["playing_until"] = max(state["playing_until"], now) + len(pcm) / 48000.0
+                                        state["last"] = now
+                                        state["done"] = False
+                            if sc.turn_complete:
+                                saw_turn_complete = True
+                                state["done"] = True
+                                state["opening"] = False
+                                state["reply_t0"], state["reply_bytes"], state["last_audio_at"] = 0.0, 0, 0.0
+                                state["barge_drop_logged"] = False
+                                state["last"] = time.monotonic()
+                                if self.fsm.barged:
+                                    self.fsm.barged = False
+                                    state["playing_until"] = 0.0
+                                    drop_captions()
+                                    if state["jarvis"].strip():
+                                        state["jarvis"] += " ..."
+                                finish_turn(notify_idle=True)
+                        if state["go_away"] and state["done"] and not state["in_tool"]:
+                            raise _Reconnect("server go_away")
+                    if self._stop.is_set():
+                        return
+                    if saw_turn_complete and yielded:
+                        continue  # normal per-turn break from google-genai SDK; keep reading on same session
+                    raise _Reconnect("receive stream ended")
 
             async def stall() -> None:
-                while True:
+                while not self._stop.is_set():
                     await asyncio.sleep(1.0)
-                    if not state["done"] and state["jarvis"] and time.monotonic() - state["heard_at"] > STALL_S:
+                    now_s = time.monotonic()
+                    has_partial = bool(state["jarvis"] or state["reply_bytes"] > 0)
+                    if not state["done"] and not state["in_tool"] and has_partial and now_s - state["heard_at"] > STALL_S:
                         raise LiveError("Google stopped sending mid-reply")
+                    if state["awaiting_reply_at"] and not state["in_tool"] and state["done"] and now_s - state["awaiting_reply_at"] > STALL_S:
+                        state["awaiting_reply_at"] = 0.0
+                        self._trace("stale_event_discarded", reason="awaiting_reply_timeout")
+                        self.fsm.transition(VoiceState.LISTENING, reason="awaiting_reply_timeout", trace_fn=self._trace)
+                        self.emit({"event": "live_idle", "conversation_id": conv_id, "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch, "fsm_state": self.fsm.state.value})
 
             async def watch() -> str:
                 while not self._stop.is_set():
-                    await asyncio.sleep(0.5)
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), timeout=0.4)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
                     now = time.monotonic()
                     speaking = now < state["playing_until"]
                     if state["bye"] and not speaking:
                         return "goodbye"
-                    if state["reconnecting"] or (not state["done"] and state["jarvis"]):
-                        continue  # mid-reply: stall() handles a reply that never finishes
+                    if state["reconnecting"] or state["in_tool"] or state["awaiting_reply_at"] or (not state["done"] and (state["jarvis"] or state["reply_bytes"] > 0)):
+                        continue  # mid-reply or running a tool: stall() handles stalled replies
                     if not speaking and now - max(state["last"], state["playing_until"]) > IDLE_S:
                         return "quiet"
                 return "stopped"  # the mic button, the pill, or a stop request
 
             watcher = asyncio.create_task(watch())
             try:
-                while True:
+                while not self._stop.is_set():
                     state["heard_at"] = time.monotonic()
                     talk = [asyncio.create_task(send()), asyncio.create_task(receive()), asyncio.create_task(stall())]
                     done, _ = await asyncio.wait([*talk, watcher], return_when=asyncio.FIRST_COMPLETED)
                     for t in talk:
                         t.cancel()
-                    if watcher in done:
-                        break  # quiet for a while, or the user said goodbye
                     err = next((t.exception() for t in done if t is not watcher and not t.cancelled() and t.exception()), None)
-                    if isinstance(err, SlowLine) or (err is not None and reconnects >= 1):
-                        slow = err if isinstance(err, SlowLine) else SlowLine(f"the connection dropped twice ({str(err)[:80]})")
-                        break  # this line can't carry live audio: hand over to the offline voice
-                    if err is None or reconnects >= RECONNECTS or self._stop.is_set():
-                        if err:
-                            raise err
+                    await asyncio.gather(*talk, return_exceptions=True)
+                    if watcher in done:
+                        break  # quiet for a while, user stopped, or said goodbye
+                    if isinstance(err, SlowLine):
+                        slow = err
+                        break  # sustained slow audio line
+                    if err is None or self._stop.is_set():
                         break
-                    # Google dropped the connection: reopen it and carry on with the same conversation.
-                    reconnects += 1
-                    state["reconnecting"] = True  # a stall before the drop, or the reconnect itself, is not the user going quiet
-                    cut_off = not state["done"] and bool(state["jarvis"].strip())
-                    log.warning("live connection dropped; reconnecting",
+                    proactive = isinstance(err, _Reconnect)
+                    if not proactive:
+                        reconnects += 1
+                        if reconnects > RECONNECTS:
+                            raise err
+                        await asyncio.sleep(min(0.25 * reconnects, 1.5))
+                    state["reconnecting"] = True
+                    state["go_away"] = False
+                    state["awaiting_reply_at"] = 0.0
+                    state["turns_since_drop"] = 0
+                    stale_or_moved_on = (
+                        self._barged
+                        or bool(state["user"].strip())
+                        or bool(state["last_audio_at"] and time.monotonic() - state["last_audio_at"] > 4.0)
+                    )
+                    has_partial = not state["done"] and bool(state["jarvis"].strip())
+                    cut_off = has_partial and not stale_or_moved_on
+                    reason_str = str(err)[:120]
+                    self.fsm.transition(VoiceState.RECONNECTING, reason=reason_str, bump_epoch=True, trace_fn=self._trace)
+                    log.warning("live connection %s; reconnecting",
+                                "refreshing" if "go_away" in reason_str else "dropped",
                                 extra={"fields": {"attempt": reconnects, "resumable": bool(self._handle), "error": str(err)[:200]}})
-                    self.emit({"event": "live_connecting", "origin": "reconnect"})
+                    self._trace(
+                        "live_session_reconnect",
+                        reason="refresh" if "go_away" in reason_str else reason_str,
+                        attempt=reconnects,
+                        handle_present=bool(self._handle),
+                    )
+                    self.emit({"event": "live_connecting", "origin": "reconnect", "fsm_state": VoiceState.RECONNECTING.value, "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch})
                     if cut_off:
                         state["jarvis"] += " ..."
-                        finish_turn()
+                        finish_turn(notify_idle=False)
+                    elif has_partial and stale_or_moved_on:
+                        self._trace("stale_event_discarded", reason="skip_stale_cut_off_replay", jarvis=state["jarvis"][:80])
+                        state["jarvis"] = ""
+                        state["done"] = True
                     try:
                         await cm.__aexit__(None, None, None)
                     except Exception:  # noqa: BLE001 - already closed
                         pass
-                    while not self._mic.empty():
-                        self._mic.get_nowait()  # audio from the gap is stale
+                    self._flush_mic()
                     try:
                         cm, session, model = await self._connect(client, types, [model])
                     finally:
                         state["last"], state["reconnecting"] = time.monotonic(), False
-                    self.emit({"event": "live_start", "model": model, "origin": "reconnect"})
+                    next_st = VoiceState.THINKING if cut_off else VoiceState.LISTENING
+                    self.fsm.transition(next_st, reason="reconnected", trace_fn=self._trace)
+                    self.emit({"event": "live_start", "model": model, "origin": "reconnect", "turn_id": self.fsm.turn_id, "session_id": self.fsm.session_id, "epoch": self.fsm.epoch, "fsm_state": self.fsm.state.value})
                     if cut_off:
                         state["opening"], state["done"] = True, False  # let it finish without hearing itself
                         await self._send_text(session, types, "[The connection dropped while you were speaking. Finish what you were saying, briefly"
-                                              + (", without repeating what was already said.]" if self._handle else ".]"))
+                                              + (", without repeating what was already said.]" if self._handle else ".]"), state["send_lock"])
             finally:
+                cancel_tools()
                 watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
         except Exception as e:  # noqa: BLE001
             log.exception("live session failed")
             self.emit({"event": "error", "message": f"Live voice stopped: {e}"})
         finally:
+            self._barge_cb = None
+            drop_captions()
             try:
                 await self.call_agent("live_mic", {"on": False}, timeout=10)
             except Exception:  # noqa: BLE001 - agent may be gone
@@ -386,10 +1031,12 @@ class LiveVoice:
                 await cm.__aexit__(None, None, None)
             except Exception:  # noqa: BLE001
                 pass
-            self.emit({"event": "live_end", "conversation_id": conv_id})
             ended = watcher.result() if "watcher" in locals() and watcher.done() and not watcher.cancelled() else "error"
             if slow is not None:
                 ended = "too slow"
+            self.fsm.transition(VoiceState.IDLE, reason=ended, trace_fn=self._trace)
+            self.emit({"event": "live_end", "conversation_id": conv_id, "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch, "fsm_state": self.fsm.state.value})
+            self._trace("live_session_end", reason=ended, reconnects=reconnects, turns=self.turns)
             log.info("live session closed", extra={"fields": {"reconnects": reconnects, "why": ended}})
             if slow is not None and self.on_slow:
                 log.warning("live voice too slow on this connection: %s", slow)

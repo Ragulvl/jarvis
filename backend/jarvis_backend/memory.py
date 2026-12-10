@@ -41,6 +41,24 @@ FADED_EXPIRE_DAYS = 365  # a faded fact (importance below 0.15) unused for a yea
 SINGLE_VALUED = ("name", "preferred address", "nickname", "age", "birthday", "location", "city", "hometown", "home",
                  "job", "occupation", "employer", "company", "role", "school", "college", "university", "phone", "email",
                  "relationship status", "timezone", "language")
+# Reject API keys, bearer tokens, private keys, or explicit credential assignments before SQLite persistence.
+_SECRET_RE = re.compile(
+    r"(?:"
+    r"\bAIza[0-9A-Za-z_-]{20,}"
+    r"|\bsk-(?:proj-|ant-|live-|test-)?[0-9A-Za-z_-]{12,}"
+    r"|\bgh[pousr]_[0-9A-Za-z]{20,}"
+    r"|\bxox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|\bBearer\s+[0-9A-Za-z._~+/=-]{16,}"
+    r"|-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE\s+KEY-----"
+    r"|\b(?:password|passwd|passcode|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*['\"]?[^\s'\"]{4,}"
+    r")",
+    re.I,
+)
+
+
+def contains_secret(*parts: str) -> bool:
+    """Return True if any text contains an API key, bearer token, private key, or credential assignment."""
+    return any(_SECRET_RE.search(p or "") for p in parts)
 
 
 class Embedder(Protocol):
@@ -154,8 +172,9 @@ class MemoryStore:
         if not rows:
             return 0
         vecs = await self.llm.embed([_text(r["subject"], r["content"]) for r in rows], "RETRIEVAL_DOCUMENT")
+        stored_model = self.llm.embed_model
         self.db.transaction(
-            [("UPDATE memories SET embedding=?, embedding_model=? WHERE id=?", [_pack(v), model, r["id"]]) for r, v in zip(rows, vecs)]
+            [("UPDATE memories SET embedding=?, embedding_model=? WHERE id=?", [_pack(v), stored_model, r["id"]]) for r, v in zip(rows, vecs)]
         )
         return len(rows)
 
@@ -226,6 +245,8 @@ class MemoryStore:
     # ---------- writes ----------
 
     def _insert(self, type_: str, subject: str, content: str, importance: float, source: str, vec: list[float] | None) -> str:
+        if contains_secret(subject, content):
+            raise ValueError("Refused to store API keys, tokens, private keys, or passwords in memory.")
         mem_id = uuid.uuid4().hex
         now = time.time()
         self.db.run(
@@ -264,6 +285,10 @@ class MemoryStore:
                 content = (op.get("content") or "").strip()[:600]
                 if kind not in ("create", "update") or type_ not in TYPES or not subject or not content:
                     log.warning("skipping invalid memory op", extra={"fields": {"op": op}})
+                    result["skipped"] += 1
+                    continue
+                if contains_secret(subject, content):
+                    log.warning("refused to store secret in memory", extra={"fields": {"subject": subject[:40]}})
                     result["skipped"] += 1
                     continue
                 importance = _clamp(op.get("importance"))
@@ -367,6 +392,8 @@ class MemoryStore:
         content = (fields.get("content", row["content"]) or "").strip()[:600]
         if not subject or not content:
             raise ValueError("Subject and content cannot be empty.")
+        if contains_secret(subject, content):
+            raise ValueError("Memories cannot store API keys, tokens, private keys, or passwords.")
         importance = _clamp(fields.get("importance", row["importance"]))
         text_changed = subject != row["subject"] or content != row["content"]
         self.db.run(
@@ -411,7 +438,7 @@ class MemoryStore:
             type_ = it.get("type")
             subject = (it.get("subject") or "").strip().lower()[:120]
             content = (it.get("content") or "").strip()[:600]
-            if type_ not in TYPES or not subject or not content:
+            if type_ not in TYPES or not subject or not content or contains_secret(subject, content):
                 skipped += 1
                 continue
             exists = self.db.one(

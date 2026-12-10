@@ -26,7 +26,9 @@ PASSAGE_CHARS = 700
 
 
 def _store() -> Path:
-    d = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "JARVIS" / "files"
+    from jarvis_common.paths import data_dir
+
+    d = data_dir() / "files"
     d.mkdir(parents=True, exist_ok=True)
     return d
 

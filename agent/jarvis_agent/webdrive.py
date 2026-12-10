@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -45,8 +46,9 @@ class WebError(Exception):
 
 
 def _profile() -> Path:
-    base = Path(os.environ.get("JARVIS_DATA_DIR") or Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "JARVIS")
-    p = base / "browser-profile"
+    from jarvis_common.paths import data_dir
+
+    p = data_dir() / "browser-profile"
     p.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -183,18 +185,106 @@ def show_info() -> dict[str, Any]:
                                     for t in pages]}
 
 
-def _page(job: str = "shop") -> dict[str, Any]:
-    """JARVIS's own tab for a job: created once and then followed by id, so welcome pages or tabs the user
-    opens in the window are never driven by mistake."""
-    pages = [t for t in _get("/json/list") if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-    for t in pages:
-        if t.get("id") == _TARGETS.get(job):
-            return t
+_TRACKING_PARAMS = {
+    "fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid",
+    "igshid", "si", "ref", "ref_", "utm_source", "utm_medium",
+    "utm_campaign", "utm_term", "utm_content", "utm_id",
+}
+
+
+def normalize_url(url: str) -> dict[str, Any]:
+    """Normalize a URL for deterministic duplicate-tab matching."""
+    raw = (url or "").strip()
+    if not raw:
+        return {"scheme": "", "host": "", "path": "/", "query": (), "is_http": False, "is_root": True}
+    if "://" not in raw and re.match(r"^[\w-]+(\.[\w-]+)+(/.*)?$", raw):
+        raw = "https://" + raw
+    parts = urllib.parse.urlsplit(raw)
+    scheme = (parts.scheme or "").lower()
+    is_http = scheme in ("http", "https")
+    if not is_http:
+        return {"scheme": scheme, "host": (parts.netloc or "").lower(), "path": parts.path or "/", "query": (), "is_http": False, "is_root": False}
+
+    host = (parts.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    port = parts.port
+    if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        host = f"{host}:{port}"
+
+    path = re.sub(r"/+", "/", parts.path or "/")
+    if len(path) > 1:
+        path = path.rstrip("/")
+    query_pairs = tuple(sorted(
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        if not (k.lower() in _TRACKING_PARAMS or k.lower().startswith("utm_"))
+    ))
+    return {
+        "scheme": scheme,
+        "host": host,
+        "path": path,
+        "query": query_pairs,
+        "is_http": True,
+        "is_root": path == "/" and not query_pairs,
+    }
+
+
+def url_match_score(existing_url: str, target_url: str) -> int:
+    """Score URL match: 3 for exact page match, 1 for same-host match when root domain requested, 0 otherwise."""
+    a = normalize_url(existing_url)
+    b = normalize_url(target_url)
+    if not a["is_http"] or not b["is_http"]:
+        return 3 if a["scheme"] and existing_url.strip() == target_url.strip() else 0
+    if not a["host"] or a["host"] != b["host"]:
+        return 0
+    if a["path"] == b["path"] and a["query"] == b["query"]:
+        return 3
+    if b["is_root"]:
+        return 1
+    return 0
+
+
+def urls_match(existing_url: str, target_url: str) -> bool:
+    return url_match_score(existing_url, target_url) > 0
+
+
+def find_matching_tab(pages: list[dict[str, Any]], url: str, preferred_id: str | None = None) -> dict[str, Any] | None:
+    """Pick the best matching existing CDP tab for `url`, preferring exact normalized matches."""
+    best: dict[str, Any] | None = None
+    best_rank = (-1, -1, -999999)
+    for idx, t in enumerate(pages):
+        score = url_match_score(str(t.get("url") or ""), url)
+        if score <= 0:
+            continue
+        is_pref = 1 if preferred_id and t.get("id") == preferred_id else 0
+        rank = (score, is_pref, -idx)
+        if best is None or rank > best_rank:
+            best = t
+            best_rank = rank
+    return best
+
+
+def _list_pages() -> list[dict[str, Any]]:
+    return [t for t in _get("/json/list") if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+
+
+def _create_page_tab(job: str = "shop") -> dict[str, Any]:
     t = _get("/json/new?about:blank", method="PUT")
     _TARGETS[job] = t.get("id")
     if not t.get("webSocketDebuggerUrl"):
         raise WebError("JARVIS's background browser did not open a tab.")
     return t
+
+
+def _page(job: str = "shop") -> dict[str, Any]:
+    """JARVIS's own tab for a job: created once and then followed by id, so welcome pages or tabs the user
+    opens in the window are never driven by mistake."""
+    pages = _list_pages()
+    for t in pages:
+        if t.get("id") == _TARGETS.get(job):
+            return t
+    return _create_page_tab(job)
 
 
 class _Tab:
@@ -344,10 +434,37 @@ def _settled(timeout: float = 25.0, job: str = "shop") -> dict[str, Any]:
     raise WebError(f"The page did not finish loading in time ({last}).")
 
 
-def open_page(url: str, job: str = "shop", front: bool = True) -> dict[str, Any]:
+def open_page(
+    url: str,
+    job: str = "shop",
+    front: bool = True,
+    reuse_existing: bool = True,
+    new_tab: bool = False,
+) -> dict[str, Any]:
     if not re.match(r"^https?://", url, re.I):
         raise WebError(f"'{url}' is not a web address.")
     ensure_browser()
+
+    if reuse_existing and not new_tab:
+        pages = _list_pages()
+        match = find_matching_tab(pages, url, preferred_id=_TARGETS.get(job))
+        if match is not None:
+            tab_id = str(match.get("id") or "")
+            if tab_id:
+                _TARGETS[job] = tab_id
+                try:
+                    _get(f"/json/activate/{tab_id}")
+                except WebError:
+                    pass
+            with _Tab(job) as t:
+                if front:
+                    t.send("Page.bringToFront")
+            settled = _settled(60, job)
+            return {**settled, "reused_existing_tab": True, "tab_id": tab_id or None}
+
+    if new_tab:
+        _create_page_tab(job)
+
     with _Tab(job) as t:
         if front:
             t.send("Page.bringToFront")
@@ -355,7 +472,8 @@ def open_page(url: str, job: str = "shop", front: bool = True) -> dict[str, Any]
             t.send("Page.navigate", {"url": url})
         except WebError:
             pass  # the tab swapped processes while navigating; _settled reconnects
-    return _settled(60, job)
+    settled = _settled(60, job)
+    return {**settled, "reused_existing_tab": False, "tab_id": _TARGETS.get(job)}
 
 
 def read_page(find: str = "", offset: int = 0) -> dict[str, Any]:

@@ -29,6 +29,167 @@ log = logging.getLogger("jarvis.speech")
 STEP_S = 0.05  # one level value per 50 ms
 BATCH = 5  # values per event: four events a second
 
+_INPUT_DEVICE = ""
+_OUTPUT_DEVICE = ""
+_HOSTAPI_ORDER = {
+    "Windows WASAPI": 0,
+    "Windows DirectSound": 1,
+    "MME": 2,
+}
+
+
+def pcm_rms(pcm: bytes) -> float:
+    """Compute RMS amplitude of 16-bit signed mono PCM samples cleanly in pure stdlib."""
+    samples = array.array("h", pcm)
+    if not samples:
+        return 0.0
+    return math.sqrt(sum(x * x for x in samples) / len(samples))
+
+
+def set_devices(input_name: str = "", output_name: str = "") -> None:
+    """Set preferred PortAudio device names (empty string uses OS default WASAPI shared device)."""
+    global _INPUT_DEVICE, _OUTPUT_DEVICE
+    _INPUT_DEVICE = str(input_name or "").strip()
+    _OUTPUT_DEVICE = str(output_name or "").strip()
+
+
+def _hostapi_info(sd: Any) -> dict[int, dict[str, Any]]:
+    try:
+        apis = list(sd.query_hostapis())
+    except Exception:  # noqa: BLE001 - fake/mock sounddevice in tests may omit query_hostapis
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    for i, a in enumerate(apis):
+        name = str(a.get("name", "")).strip()
+        out[i] = {
+            "name": name,
+            "rank": _HOSTAPI_ORDER.get(name, 99),
+            "default_input": a.get("default_input_device", -1),
+            "default_output": a.get("default_output_device", -1),
+        }
+    return out
+
+
+def _same_device_name(existing_low: str, candidate_low: str) -> bool:
+    """Match exact names or 31-character MME-truncated duplicates of a full WASAPI device name."""
+    if existing_low == candidate_low:
+        return True
+    shorter, longer = (candidate_low, existing_low) if len(candidate_low) <= len(existing_low) else (existing_low, candidate_low)
+    return len(shorter) >= 24 and longer.startswith(shorter)
+
+
+def _enumerate_kind(sd: Any, kind: str) -> list[dict[str, Any]]:
+    """Return deduplicated audio devices ranked by Windows WASAPI -> DirectSound -> MME (excluding WDM-KS)."""
+    apis = _hostapi_info(sd)
+    chan_key = "max_input_channels" if kind == "input" else "max_output_channels"
+    def_key = "default_input" if kind == "input" else "default_output"
+    try:
+        devs = list(sd.query_devices())
+    except Exception:  # noqa: BLE001
+        return []
+
+    raw: list[dict[str, Any]] = []
+    for i, d in enumerate(devs):
+        if int(d.get(chan_key, 0) or 0) <= 0:
+            continue
+        name = str(d.get("name", "")).strip()
+        low_n = name.lower()
+        if not name or low_n.startswith("microsoft sound mapper") or low_n in ("primary sound capture driver", "primary sound driver"):
+            continue
+        ha_idx = int(d.get("hostapi", 0) or 0)
+        ha = apis.get(ha_idx, {"name": "default", "rank": 0, def_key: -1})
+        raw.append({
+            "index": i,
+            "name": name,
+            "host_api": ha["name"],
+            "rank": ha["rank"],
+            "is_default": ha.get(def_key) == i,
+            "default_samplerate": float(d.get("default_samplerate") or 48000.0),
+            "channels": int(d.get(chan_key) or 1),
+            "is_wasapi": ha["name"] == "Windows WASAPI",
+        })
+
+    # Prefer WASAPI / DirectSound / MME; only fall back to WDM-KS if nothing else exists at all.
+    preferred = [r for r in raw if r["rank"] < 99]
+    pool = preferred if preferred else raw
+    pool.sort(key=lambda r: (r["rank"], 0 if r["is_default"] else 1, r["index"]))
+
+    deduped: list[dict[str, Any]] = []
+    seen_lows: list[str] = []
+    for entry in pool:
+        low = entry["name"].lower().strip()
+        if any(_same_device_name(s, low) for s in seen_lows):
+            continue
+        seen_lows.append(low)
+        deduped.append(entry)
+    return deduped
+
+
+def resolve_device_info(name: str, kind: str) -> dict[str, Any]:
+    """Resolve explicit device name or host default, preferring Windows WASAPI shared mode."""
+    wanted = str(name or "").strip().lower()
+    fallback = {
+        "index": None,
+        "name": name or "default",
+        "host_api": "default",
+        "default_samplerate": 16000.0 if kind == "input" else 24000.0,
+        "channels": 1,
+        "is_wasapi": False,
+    }
+    try:
+        import sounddevice as sd
+    except Exception:  # noqa: BLE001
+        return fallback
+
+    entries = _enumerate_kind(sd, kind)
+    if not entries:
+        return fallback
+    if not wanted:
+        # Pick highest-ranked host API's default (e.g., Windows WASAPI default device)
+        picked = next((e for e in entries if e["is_default"] and e["is_wasapi"]), None)
+        if picked is None:
+            picked = next((e for e in entries if e["is_default"]), entries[0])
+        return picked
+
+    exact = next((e for e in entries if e["name"].lower() == wanted), None)
+    if exact is not None:
+        return exact
+    pref = next((e for e in entries if _same_device_name(e["name"].lower(), wanted) or wanted in e["name"].lower()), None)
+    if pref is not None:
+        return pref
+    return fallback
+
+
+def resolve_device(name: str, kind: str) -> int | None:
+    """Resolve a user-chosen audio device name to its WASAPI-preferred sounddevice index, or None for default."""
+    return resolve_device_info(name, kind).get("index")
+
+
+def list_devices() -> dict[str, Any]:
+    """Enumerate deduplicated available audio input/output devices preferring Windows WASAPI."""
+    inputs: list[str] = []
+    outputs: list[str] = []
+    try:
+        import sounddevice as sd
+
+        inputs = [e["name"] for e in _enumerate_kind(sd, "input")]
+        outputs = [e["name"] for e in _enumerate_kind(sd, "output")]
+    except Exception:  # noqa: BLE001
+        pass
+    return {"inputs": inputs, "outputs": outputs, "input": _INPUT_DEVICE, "output": _OUTPUT_DEVICE}
+
+
+def _wasapi_shared_extra(sd: Any, is_wasapi: bool, auto_convert: bool = True) -> Any:
+    if not is_wasapi or not hasattr(sd, "WasapiSettings"):
+        return None
+    try:
+        return sd.WasapiSettings(exclusive=False, auto_convert=auto_convert)
+    except TypeError:
+        try:
+            return sd.WasapiSettings(exclusive=False)
+        except Exception:  # noqa: BLE001
+            return None
+
 
 class Levels:
     """Turns audio into 0..1 loudness values and sends them in small batches."""
@@ -130,16 +291,99 @@ class Piper:
 
 
 def open_output(rate: int) -> Any:
-    """A started output stream on Windows' current default device. It goes through the Sound Mapper, which
-    resolves the default each time a stream opens, so after Bluetooth earbuds switch mode or headphones are
-    plugged in, reopening reaches the new device instead of one that no longer exists."""
+    """A started shared-mode output stream on configured WASAPI device or best host fallback."""
     import sounddevice as sd
 
-    mapper = next((i for i, d in enumerate(sd.query_devices())
-                   if d["max_output_channels"] and d["name"].startswith("Microsoft Sound Mapper")), None)
-    out = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16", latency="high", device=mapper)
-    out.start()
-    return out
+    info = resolve_device_info(_OUTPUT_DEVICE, "output")
+    dev = info.get("index")
+    is_wasapi = bool(info.get("is_wasapi"))
+    extra = _wasapi_shared_extra(sd, is_wasapi, auto_convert=True)
+    latency = "low" if is_wasapi else "high"
+    attempts: list[dict[str, Any]] = [
+        {"samplerate": rate, "channels": 1, "dtype": "int16", "latency": latency, "device": dev,
+         **({"extra_settings": extra} if extra is not None else {})},
+        {"samplerate": rate, "channels": 1, "dtype": "int16", "latency": "high", "device": dev},
+    ]
+    if dev is not None:
+        attempts.append({"samplerate": rate, "channels": 1, "dtype": "int16", "latency": "high", "device": None})
+    last_err: Exception | None = None
+    for kw in attempts:
+        try:
+            out = sd.RawOutputStream(**kw)
+            out.start()
+            return out
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    raise last_err if last_err is not None else RuntimeError("Could not open audio output stream.")
+
+
+def open_input_stream(target_rate: int = 16000, frame_ms: int = 20, preferred_name: str = "") -> tuple[Any, dict[str, Any]]:
+    """Open shared-mode WASAPI input stream (auto-convert or native sample rate fallback) without exclusive lock."""
+    import sounddevice as sd
+
+    info = resolve_device_info(preferred_name or _INPUT_DEVICE, "input")
+    dev = info.get("index")
+    is_wasapi = bool(info.get("is_wasapi"))
+    native_sr = int(round(float(info.get("default_samplerate") or target_rate)))
+    max_ch = max(1, int(info.get("channels") or 1))
+    extra = _wasapi_shared_extra(sd, is_wasapi, auto_convert=True)
+    latency = "low" if is_wasapi else "high"
+
+    target_block = max(160, int(target_rate * frame_ms // 1000))
+    native_block = max(160, int(native_sr * frame_ms // 1000))
+    configs: list[tuple[int, int, int, Any, str, int | None]] = [
+        (target_rate, 1, target_block, extra, latency, dev),
+    ]
+    if native_sr != target_rate or extra is not None:
+        configs.append((native_sr, 1, native_block, None, latency, dev))
+        if max_ch >= 2:
+            configs.append((native_sr, 2, native_block, None, latency, dev))
+    if dev is not None:
+        configs.append((target_rate, 1, target_block, None, "high", None))
+
+    last_err: Exception | None = None
+    for sr, ch, bs, ext, lat, d_idx in configs:
+        kw: dict[str, Any] = {
+            "samplerate": sr,
+            "channels": ch,
+            "dtype": "int16",
+            "blocksize": bs,
+            "latency": lat,
+            "device": d_idx,
+        }
+        if ext is not None:
+            kw["extra_settings"] = ext
+        try:
+            stream = sd.RawInputStream(**kw)
+            meta = {
+                "host_api": info.get("host_api", "default"),
+                "device": info.get("name", "default"),
+                "device_index": d_idx,
+                "native_sr": sr,
+                "channels": ch,
+                "blocksize": bs,
+                "target_sr": target_rate,
+                "frame_ms": frame_ms,
+                "is_wasapi": is_wasapi,
+            }
+            return stream, meta
+        except TypeError:
+            # Test fakes/mocks without WasapiSettings/latency extra args
+            stream = sd.RawInputStream(samplerate=target_rate, channels=1, dtype="int16", blocksize=target_block, device=d_idx)
+            return stream, {
+                "host_api": info.get("host_api", "default"),
+                "device": info.get("name", "default"),
+                "device_index": d_idx,
+                "native_sr": target_rate,
+                "channels": 1,
+                "blocksize": target_block,
+                "target_sr": target_rate,
+                "frame_ms": frame_ms,
+                "is_wasapi": is_wasapi,
+            }
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    raise last_err if last_err is not None else RuntimeError("Could not open audio input stream.")
 
 
 def _close(stream: Any) -> None:

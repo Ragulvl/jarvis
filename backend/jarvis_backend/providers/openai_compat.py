@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from .base import NETWORK_ERROR, NETWORK_EXCEPTIONS, Provider, ProviderError, Step, ToolCall, ToolSession, json_instruction, merge_turns, parse_json_loose
+from .base import NETWORK_ERROR, NETWORK_EXCEPTIONS, Provider, ProviderError, Step, ToolCall, ToolSession, json_instruction, parse_json_loose
 from .base import rejects, split_system, stub, usage_of, with_context
 
 _REASONING = re.compile(r"(^|/)(o\d|gpt-5)", re.I)

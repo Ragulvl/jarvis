@@ -5,7 +5,8 @@ import BackupCard from "./BackupCard";
 import DeveloperCard from "./DeveloperCard";
 import { LANGS, setLang, t as tr } from "../i18n";
 import { THEMES, setTheme, useTheme } from "../theme";
-import { ApiError, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceStatus, enrollVoice, forgetVoice, getModels, getProviders, getSettings, getVoice, putSettings, setVoice, setVoiceMode, startGateway } from "../api";
+import { ApiError, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, enrollVoice, forgetVoice, getModels, getProviders, getSettings, getVoice, getVoiceDevices, kiroConnect, kiroDisconnect, kiroStatus, putSettings, setVoice, setVoiceMode, startGateway } from "../api";
+import { MicIcon, RefreshIcon, StarIcon, WaveformIcon } from "../components/Icons";
 import type { Connection } from "../shell";
 
 type Note = { tone: "ok" | "bad"; text: string } | null;
@@ -35,7 +36,9 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const [loadingModels, setLoadingModels] = useState(false);
   const [notes, setNotes] = useState<Record<Section, Note>>({ provider: null, model: null, profile: null, voice: null });
   const [voice, setVoiceStatus] = useState<VoiceStatus | null>(null);
+  const [devices, setDevices] = useState<VoiceDevices | null>(null);
   const [voiceBusy, setVoiceBusy] = useState(false);
+  const [kiroInfo, setKiroInfo] = useState<KiroStatus | null>(null);
   const note = (k: Section, n: Note) => setNotes((prev) => ({ ...prev, [k]: n }));
   const [tab, setTab] = useState<Tab>(() => {
     try {
@@ -60,7 +63,8 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const load = useCallback(async () => {
     if (!conn) return;
     try {
-      const [fresh, ps] = await Promise.all([getSettings(conn), getProviders(conn)]);
+      const [fresh, ps, ks] = await Promise.all([getSettings(conn), getProviders(conn), kiroStatus(conn).catch(() => null)]);
+      if (ks) setKiroInfo(ks);
       setS(fresh);
       setPresets(ps);
       setName(fresh.user_name);
@@ -88,10 +92,16 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
     load();
   }, [load]);
 
+  const loadDevices = useCallback(() => {
+    if (!conn) return;
+    getVoiceDevices(conn).then(setDevices).catch(() => {});
+  }, [conn]);
+
   useEffect(() => {
     if (!conn) return;
     getVoice(conn).then(setVoiceStatus).catch((e) => note("voice", { tone: "bad", text: (e as Error).message }));
-  }, [conn]);
+    loadDevices();
+  }, [conn, loadDevices]);
 
   const [enrolling, setEnrolling] = useState(0); // seconds left while recording the user's voice
   const teachVoice = async () => {
@@ -179,12 +189,15 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   if (!conn) return <div className="view-msg">Waiting for the backend to come online…</div>;
   if (!s || !preset) return <div className="view-msg">Loading settings…</div>;
 
-  // Only the gateway, the provider in use and providers with a saved key are listed; the rest sit behind "Use another provider".
-  const shown = presets.filter((p) => p.id === "gateway" || p.id === s.provider || s.providers_with_keys.includes(p.id));
-  const hidden = presets.filter((p) => !shown.includes(p));
+  // Cloud-first: hide ollama unless already active; keep gateway, current provider, saved keys, and key-free featured providers visible.
+  const visiblePresets = presets.filter((p) => p.id !== "ollama" || p.id === s.provider);
+  const shown = visiblePresets.filter((p) => p.id === "gateway" || p.id === s.provider || s.providers_with_keys.includes(p.id) || (p.featured && !p.needs_key && !p.base_url));
+  const hidden = visiblePresets.filter((p) => !shown.includes(p));
   const showBaseUrl = ["ollama", "custom", "gateway"].includes(preset.id);
   const showKey = preset.needs_key || ["custom", "gateway"].includes(preset.id);
-  const canConnect = !busy && (preset.needs_key ? !!key.trim() || (s.has_api_key && baseUrl !== s.base_url) : !!baseUrl.trim());
+  // Kiro has needs_key=false and no base_url — it's always connectable (uses kiro-cli login)
+  const isKiro = preset.id === "kiro";
+  const canConnect = !busy && (isKiro ? true : preset.needs_key ? !!key.trim() || (s.has_api_key && baseUrl !== s.base_url) : !!baseUrl.trim());
   const Note = ({ k }: { k: Section }) => (notes[k] ? <p className={notes[k]!.tone}>{notes[k]!.text}</p> : null);
 
   return (
@@ -216,8 +229,9 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
           </section>
           <section className="card">
             <h2>{tr("Language")}</h2>
-            <p className="dim small">{tr("The interface, JARVIS's replies and the offline voice.")} Hindi speech needs two more voice files:
-              see Voice setup in the README.</p>
+            <p className="dim small">
+              {tr("The interface, JARVIS's replies and the offline voice.")} Defaults to English across chat and Gemini Live; Hindi voice also supports Gemini Live natively.
+            </p>
             <div className="chips">
               {LANGS.map((l) => (
                 <button key={l.id} className={(s.language ?? "en") === l.id ? "on" : ""} disabled={busy}
@@ -317,11 +331,11 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                   onClick={() => (p.id === "gateway" ? pickGateway() : p.id !== s.provider && save("provider", { provider: p.id }, `Switched to ${p.name}.`, true))}
                 >
                   <span>
-                    {p.featured && <b className="star">★</b>}
+                    {p.featured && <StarIcon size={12} className="star" />}
                     {p.name}
                     {p.badge && <em className="badge">{p.badge}</em>}
                   </span>
-                  {s.providers_with_keys.includes(p.id) && <i title="Key saved">●</i>}
+                  {s.providers_with_keys.includes(p.id) && <span className="status-dot on" title="Key saved" aria-label="Key saved" />}
                 </button>
               ))}
             </div>
@@ -372,7 +386,21 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
               )}
               <button
                 disabled={!canConnect}
-                onClick={() => {
+                onClick={async () => {
+                  if (preset.id === "kiro") {
+                    // Kiro: install agent profile + set defaultAgent, then switch provider
+                    setBusy(true);
+                    try {
+                      await kiroConnect(conn);
+                      await save("provider", { provider: "kiro" }, "Connected to Kiro (Amazon Q via ACP).", true);
+                      kiroStatus(conn).then(setKiroInfo).catch(() => {});
+                    } catch (e) {
+                      note("provider", { tone: "bad", text: e instanceof ApiError ? e.message : String(e) });
+                    } finally {
+                      setBusy(false);
+                    }
+                    return;
+                  }
                   const body: SettingsUpdate = { provider: preset.id };
                   if (key.trim()) body.api_key = key.trim();
                   if (showBaseUrl) body.base_url = baseUrl.trim();
@@ -387,7 +415,30 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                 </button>
               )}
             </div>
-            <p className={connected ? "ok small" : "dim small"}>{connected ? `● Connected · ${s.chat_model}` : "○ Not connected yet"}</p>
+            {isKiro && kiroInfo ? (
+              <div className="kiro-status small">
+                <p className={`status-line ${kiroInfo.logged_in && kiroInfo.lockdown_active ? "ok" : "dim"}`}>
+                  <span className={`status-dot ${kiroInfo.logged_in ? "on" : "off"}`} aria-hidden="true" />
+                  <span>
+                    {kiroInfo.logged_in ? kiroInfo.account : "Not signed in to Kiro CLI — run kiro-cli login"}
+                    {kiroInfo.lockdown_active ? " · lockdown active" : ""}
+                  </span>
+                </p>
+                {s.provider === "kiro" && (
+                  <button className="ghost small" disabled={busy} onClick={async () => {
+                    setBusy(true);
+                    try { await kiroDisconnect(conn); await save("provider", { provider: "gemini" }, "Disconnected from Kiro.", true); }
+                    catch (e) { note("provider", { tone: "bad", text: String(e) }); }
+                    finally { setBusy(false); }
+                  }}>DISCONNECT KIRO</button>
+                )}
+              </div>
+            ) : (
+              <p className={`status-line small ${connected ? "ok" : "dim"}`}>
+                <span className={`status-dot ${connected ? "on" : "off"}`} aria-hidden="true" />
+                <span>{connected ? `Connected · ${s.chat_model}` : "Not connected yet"}</span>
+              </p>
+            )}
             <Note k="provider" />
           </section>
           <section className="card">
@@ -411,23 +462,52 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                     ))}
                   </select>
                 </label>
-                <label>
-                  <span>Memory search</span>
-                  <select
-                    value={s.embed_model}
-                    disabled={busy}
-                    onChange={(e) =>
-                      save("model", { embed_model: e.target.value }, e.target.value ? `Embedding model set to ${e.target.value}.` : "Memory will use keyword search.")
-                    }
-                  >
-                    <option value="">Keyword search (no embeddings)</option>
-                    {models.embed.map((m) => (
-                      <option key={m.name} value={m.name}>
-                        Semantic · {m.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {preset.embeddings ? (
+                  <label>
+                    <span>Memory search</span>
+                    <select
+                      value={s.embed_model}
+                      disabled={busy}
+                      onChange={(e) =>
+                        save("model", { embed_model: e.target.value }, e.target.value ? `Embedding model set to ${e.target.value}.` : "Memory will use keyword search.")
+                      }
+                    >
+                      <option value="">Keyword search (no embeddings)</option>
+                      {models.embed.map((m) => (
+                        <option key={m.name} value={m.name}>
+                          Semantic · {m.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : (
+                  <label>
+                    <span>Semantic memory fallback</span>
+                    <select
+                      value={s.embed_provider ?? ""}
+                      disabled={busy}
+                      onChange={(e) =>
+                        save(
+                          "model",
+                          { embed_provider: e.target.value },
+                          e.target.value
+                            ? `Semantic memory uses ${e.target.value} embeddings (when a key is saved).`
+                            : "Semantic memory will auto-detect a saved key or use keyword search.",
+                        )
+                      }
+                    >
+                      <option value="">Auto / keyword search</option>
+                      {presets
+                        .filter((p) => p.embeddings && p.id !== "ollama")
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                            {s.providers_with_keys.includes(p.id) ? " (key saved)" : ""}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                )}
               </div>
             )}
             <Note k="model" />
@@ -437,11 +517,10 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
         {tab === "voice" && (
           <>
           <section className="card">
-            <h2>Voice</h2>
-            <label className="switch">
-              <input type="checkbox" checked={!!voice?.enabled} disabled={voiceBusy || !voice} onChange={(e) => toggleVoice(e.target.checked)} />
-              <span>Wake when I say “Jarvis” (e.g. “Jarvis, open Spotify”), then answer out loud</span>
-            </label>
+            <h2 className="card-title-row"><WaveformIcon size={16} /><span>Live voice (Gemini Live)</span></h2>
+            <p className="dim small">
+              Real-time speech-to-speech over Gemini Live. No local voice downloads are required in Live mode.
+            </p>
             <div className="chips" role="radiogroup" aria-label="Voice engine">
               {(["live", "local"] as const).map((m) => (
                 <button
@@ -461,48 +540,165 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                 </button>
               ))}
             </div>
+            <label>
+              <span>Interruption mode (barge-in)</span>
+              <select
+                value={s.barge_in_mode ?? (s.voice_barge_in === false ? "manual" : "auto")}
+                disabled={busy}
+                onChange={(e) => {
+                  const mode = e.target.value as "auto" | "sensitive" | "conservative" | "manual";
+                  const msg =
+                    mode === "auto"
+                      ? "Auto interruption: calibrates headset vs. laptop speaker coupling automatically."
+                      : mode === "sensitive"
+                        ? "Headphones (Sensitive): fast low-threshold interruption while JARVIS speaks."
+                        : mode === "conservative"
+                          ? "Speakers (Conservative): strict laptop-speaker rejection to prevent self-interruption."
+                          : "Manual only: wait for JARVIS to finish or tap Stop to interrupt.";
+                  save("voice", { barge_in_mode: mode, voice_barge_in: mode !== "manual" }, msg);
+                }}
+              >
+                <option value="auto">Auto (Recommended)</option>
+                <option value="sensitive">Headphones (Sensitive)</option>
+                <option value="conservative">Speakers (Conservative)</option>
+                <option value="manual">Manual Only (Tap / Stop)</option>
+              </select>
+            </label>
             <p className="dim small">
-              {!voice
-                ? "Checking voice…"
-                : voice.ready
-                  ? `Offline mode runs entirely on this PC: openWakeWord hears “Hey JARVIS”, ${voice.asr?.startsWith("NVIDIA") ? "NVIDIA Parakeet" : "Whisper"} turns speech into text, Piper speaks (British voice).`
-                  : `Voice files still downloading or missing: ${voice.missing.join(", ") || "programs not unpacked yet"}.`}
+              {(s.barge_in_mode ?? (s.voice_barge_in === false ? "manual" : "auto")) === "conservative"
+                ? "Strict speaker bleed protection during playback; zero self-interruption even at high laptop volume."
+                : (s.barge_in_mode ?? "auto") === "sensitive"
+                  ? "Optimized for headsets: interrupts quickly (~100 ms) when you start speaking."
+                  : (s.barge_in_mode ?? (s.voice_barge_in === false ? "manual" : "auto")) === "manual"
+                    ? "Automatic voice interruption disabled; mic stays gated while JARVIS speaks."
+                    : "Calibrates speaker-to-mic coupling on each reply (~300 ms onset) to pick headphones or speaker protection automatically."}
             </p>
-            {voice?.speaker_model && (
-              <div className="enroll">
-                <div className="enroll-head">
-                  <strong>Only my voice</strong>
-                  <span className={`badge ${voice.voiceprint ? "ok" : ""}`}>{voice.voiceprint ? "ON" : "NOT SET UP"}</span>
-                </div>
-                {enrolling > 0 ? (
-                  <blockquote className="enroll-read">
-                    <span className="enroll-count">{enrolling}s · read this aloud, normally, close to the mic</span>
-                    The quick brown fox jumps over the lazy dog. I am setting up my assistant so that it listens to me and
-                    nobody else. Today I might ask it to check the weather, play some music, read my messages or open a file
-                    on my computer. One, two, three, four, five, six, seven, eight, nine, ten.
-                  </blockquote>
-                ) : (
-                  <p className="dim small">
-                    {voice.voiceprint
-                      ? "JARVIS answers only your voice: other people, the TV and background talk are ignored, even if they say “Jarvis”."
-                      : "Teach JARVIS your voice (15 seconds of reading aloud) so it ignores everyone else. Stays on this PC."}
-                  </p>
-                )}
-                <div className="field-row">
-                  <button disabled={enrolling > 0 || voiceBusy} onClick={teachVoice}>
-                    {enrolling > 0 ? "LISTENING…" : voice.voiceprint ? "RE-TEACH MY VOICE" : "TEACH JARVIS MY VOICE"}
-                  </button>
-                  {voice.voiceprint && enrolling === 0 && (
-                    <button className="ghost" onClick={forget}>FORGET</button>
+            <div className="card-head">
+              <span className="dim small">Audio devices</span>
+              <button type="button" className="ghost small-btn icon-btn" onClick={loadDevices}>
+                <RefreshIcon size={13} />
+                <span>Refresh devices</span>
+              </button>
+            </div>
+            <div className="grid2">
+              <label>
+                <span>Microphone input</span>
+                <select
+                  value={s.audio_input_device ?? ""}
+                  disabled={busy}
+                  onChange={(e) =>
+                    save(
+                      "voice",
+                      { audio_input_device: e.target.value },
+                      e.target.value ? `Microphone set to ${e.target.value}.` : "Using system default microphone.",
+                    )
+                  }
+                >
+                  <option value="">System default microphone</option>
+                  {s.audio_input_device && !(devices?.inputs ?? []).includes(s.audio_input_device) && (
+                    <option value={s.audio_input_device}>{s.audio_input_device} (saved)</option>
                   )}
-                </div>
-              </div>
-            )}
+                  {(devices?.inputs ?? []).map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>Speaker output</span>
+                <select
+                  value={s.audio_output_device ?? ""}
+                  disabled={busy}
+                  onChange={(e) =>
+                    save(
+                      "voice",
+                      { audio_output_device: e.target.value },
+                      e.target.value ? `Speaker set to ${e.target.value}.` : "Using system default speaker.",
+                    )
+                  }
+                >
+                  <option value="">System default speaker</option>
+                  {s.audio_output_device && !(devices?.outputs ?? []).includes(s.audio_output_device) && (
+                    <option value={s.audio_output_device}>{s.audio_output_device} (saved)</option>
+                  )}
+                  {(devices?.outputs ?? []).map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
             <Note k="voice" />
           </section>
+
+          <details className="card optional-panel" open={(s.voice_mode ?? "live") === "local" || !!voice?.enabled}>
+            <summary>
+              <span className="card-title-row">
+                <MicIcon size={15} />
+                <span>Optional offline voice &amp; wake word</span>
+              </span>
+              <span className={`badge ${voice?.ready ? "ok" : ""}`}>
+                {!voice ? "Checking" : voice.ready ? "Installed" : (s.voice_mode ?? "live") === "local" ? "Missing files" : "Optional"}
+              </span>
+            </summary>
+            <div className="optional-body">
+              <label className="switch">
+                <input type="checkbox" checked={!!voice?.enabled} disabled={voiceBusy || !voice} onChange={(e) => toggleVoice(e.target.checked)} />
+                <span>Wake when I say “Jarvis” (e.g. “Jarvis, open Spotify”), then answer out loud</span>
+              </label>
+              <p className="dim small">
+                {!voice
+                  ? "Checking optional offline voice…"
+                  : voice.ready
+                    ? `Offline mode runs on this PC: openWakeWord hears “Hey JARVIS”, ${voice.asr?.startsWith("NVIDIA") ? "NVIDIA Parakeet" : "Whisper"} transcribes speech, Piper speaks.`
+                    : (s.voice_mode ?? "live") === "live"
+                      ? "Optional local models are not installed — Cloud Gemini Live voice works without them."
+                      : `Offline voice files still missing: ${voice.missing.join(", ") || "models not unpacked yet"}.`}
+              </p>
+              {voice?.speaker_model && (
+                <div className="enroll">
+                  <div className="enroll-head">
+                    <strong>Only my voice</strong>
+                    <span className={`badge ${voice.voiceprint ? "ok" : ""}`}>{voice.voiceprint ? "ON" : "NOT SET UP"}</span>
+                  </div>
+                  {enrolling > 0 ? (
+                    <blockquote className="enroll-read">
+                      <span className="enroll-count">{enrolling}s · read this aloud, normally, close to the mic</span>
+                      The quick brown fox jumps over the lazy dog. I am setting up my assistant so that it listens to me and
+                      nobody else. Today I might ask it to check the weather, play some music, read my messages or open a file
+                      on my computer. One, two, three, four, five, six, seven, eight, nine, ten.
+                    </blockquote>
+                  ) : (
+                    <p className="dim small">
+                      {voice.voiceprint
+                        ? "JARVIS answers only your voice: other people, the TV and background talk are ignored, even if they say “Jarvis”."
+                        : "Teach JARVIS your voice (15 seconds of reading aloud) so it ignores everyone else. Stays on this PC."}
+                    </p>
+                  )}
+                  <div className="field-row">
+                    <button disabled={enrolling > 0 || voiceBusy} onClick={teachVoice}>
+                      {enrolling > 0 ? "LISTENING…" : voice.voiceprint ? "RE-TEACH MY VOICE" : "TEACH JARVIS MY VOICE"}
+                    </button>
+                    {voice.voiceprint && enrolling === 0 && (
+                      <button className="ghost" onClick={forget}>FORGET</button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </details>
           </>
         )}
-        {tab === "permissions" && <PermissionsCard conn={conn} fullControl={!!s.full_control} onChanged={() => { onChanged(); load(); }} />}
+        {tab === "permissions" && (
+          <PermissionsCard
+            conn={conn}
+            fullControl={!!s.full_control}
+            autonomyLevel={s.autonomy_level ?? "standard"}
+            onChanged={() => { onChanged(); load(); }}
+          />
+        )}
         {tab === "system" && <SystemCard conn={conn} />}
       </div>
     </div>

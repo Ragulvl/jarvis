@@ -13,15 +13,18 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
+import urllib.parse
+from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
-from . import win
-from .actions import ActionError, _out_of_the_way, _str, action
+from . import webdrive, win
+from .actions import ActionError, _out_of_the_way, _str, action, close_resolved_windows, resolve_window_candidates
 
 user32 = ctypes.windll.user32
 
@@ -47,6 +50,7 @@ foreach ($e in $all) {
   $r = $c.BoundingRectangle
   if ($r.IsEmpty -or $r.Width -le 1 -or $r.Height -le 1) { continue }
   $found += [pscustomobject]@{ el = $e; name = $c.Name; type = $c.ControlType.ProgrammaticName.Replace('ControlType.', '');
+    automation_id = [string]$c.AutomationId; help_text = [string]$c.HelpText; is_password = [bool]$c.IsPassword;
     x = [int]$r.X; y = [int]$r.Y; w = [int]$r.Width; h = [int]$r.Height; enabled = $c.IsEnabled; exact = ($n -eq $q) }
   if ($found.Count -ge 80) { break }
 }
@@ -58,12 +62,18 @@ if ($a.mode -eq 'type') {
   if ($fields.Count -eq 0) { $out.done = 'none' }
   else {
     $pick = $fields[[Math]::Min([int]$a.index, $fields.Count - 1)]
-    $out.picked = @{ name = $pick.name; type = $pick.type; x = $pick.x; y = $pick.y; w = $pick.w; h = $pick.h }
-    $p = $null
-    if ($pick.el.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$p) -and -not $p.Current.IsReadOnly) {
-      $p.SetValue([string]$a.value); $out.done = 'set'
+    $out.picked = @{ name = $pick.name; type = $pick.type; automation_id = $pick.automation_id; help_text = $pick.help_text;
+      is_password = $pick.is_password; x = $pick.x; y = $pick.y; w = $pick.w; h = $pick.h }
+    $secretRx = '(?i)pass(word|code)?|card|cvv|cvc|expir|otp|one-time|upi|vpa|\bpin\b|cc-'
+    if ($pick.is_password -or $pick.name -match $secretRx -or $pick.automation_id -match $secretRx -or $pick.help_text -match $secretRx) {
+      $out.done = 'secret_field'
     } else {
-      try { $pick.el.SetFocus(); $out.done = 'focused' } catch { $out.done = 'point' }
+      $p = $null
+      if ($pick.el.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$p) -and -not $p.Current.IsReadOnly) {
+        $p.SetValue([string]$a.value); $out.done = 'set'
+      } else {
+        try { $pick.el.SetFocus(); $out.done = 'focused' } catch { $out.done = 'point' }
+      }
     }
   }
 } elseif ($a.mode -eq 'click') {
@@ -121,6 +131,74 @@ $stream.Dispose()
 @{ lines = $lines } | ConvertTo-Json -Depth 4 -Compress
 """
 
+_BROWSER_TAB_INSPECT_SCRIPT = _PS_PRELUDE + r"""
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$AE = [Windows.Automation.AutomationElement]
+$CT = [Windows.Automation.ControlType]
+$tabCond = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::TabItem)
+$editCond = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)
+$wins = @()
+foreach ($h in $a.hwnds) {
+  $entry = @{ hwnd = [long]$h; active_url = ''; tabs = @() }
+  try {
+    $w = $AE::FromHandle([IntPtr][long]$h)
+    if ($w) {
+      $edits = $w.FindAll([Windows.Automation.TreeScope]::Descendants, $editCond)
+      $checked = 0
+      foreach ($ed in $edits) {
+        $checked++
+        if ($checked -gt 6) { break }
+        $vp = $null
+        if ($ed.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+          $val = [string]$vp.Current.Value
+          if ($val -and ($val -match '^https?://' -or $val -match '^[\w-]+(\.[\w-]+)+(/.*)?$')) {
+            $entry.active_url = $val
+            break
+          }
+        }
+      }
+      $tabs = $w.FindAll([Windows.Automation.TreeScope]::Descendants, $tabCond)
+      $i = 0
+      foreach ($tb in $tabs) {
+        if ($i -ge 40) { break }
+        $i++
+        $c = $tb.Current
+        if (-not $c.Name) { continue }
+        $sel = $false
+        $sp = $null
+        if ($tb.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) {
+          $sel = [bool]$sp.Current.IsSelected
+        }
+        $entry.tabs += @{ name = $c.Name; selected = $sel }
+      }
+    }
+  } catch {}
+  $wins += $entry
+}
+@{ windows = $wins } | ConvertTo-Json -Depth 5 -Compress
+"""
+
+_BROWSER_TAB_SELECT_SCRIPT = _PS_PRELUDE + r"""
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$AE = [Windows.Automation.AutomationElement]
+$CT = [Windows.Automation.ControlType]
+$tabCond = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::TabItem)
+$w = $AE::FromHandle([IntPtr][long]$a.hwnd)
+$tabs = $w.FindAll([Windows.Automation.TreeScope]::Descendants, $tabCond)
+$picked = $false
+foreach ($tb in $tabs) {
+  if ([string]$tb.Current.Name -eq [string]$a.tab_name) {
+    $p = $null
+    if ($tb.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) {
+      $p.Select(); $picked = $true; break
+    } elseif ($tb.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {
+      $p.Invoke(); $picked = $true; break
+    }
+  }
+}
+@{ selected = $picked } | ConvertTo-Json -Compress
+"""
+
 _EXPLORER_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $a = $env:JARVIS_ARG | ConvertFrom-Json
@@ -175,37 +253,8 @@ def _ps(script: str, arg: dict[str, Any], timeout: float = 30.0) -> dict[str, An
 # ---------------- windows ----------------
 
 def _windows() -> list[dict[str, Any]]:
-    """Visible top-level app windows, front to back."""
-    jarvis = int(os.environ.get("JARVIS_PARENT_PID", "0") or 0)
-    fg = user32.GetForegroundWindow()
-    out: list[dict[str, Any]] = []
-
-    def cb(hwnd: int, _: int) -> bool:
-        rect = wintypes.RECT()
-        if not user32.IsWindowVisible(hwnd) or user32.GetWindowLongW(hwnd, win.GWL_EXSTYLE) & win.WS_EX_TOOLWINDOW:
-            return True
-        n = user32.GetWindowTextLengthW(hwnd)
-        minimized = bool(user32.IsIconic(hwnd))
-        if not n or not (minimized or user32.GetWindowRect(hwnd, ctypes.byref(rect)) and rect.right - rect.left > 100):
-            return True
-        buf = ctypes.create_unicode_buffer(n + 1)
-        user32.GetWindowTextW(hwnd, buf, n + 1)
-        pid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if buf.value in ("Program Manager", "Windows Input Experience"):
-            return True
-        try:
-            import psutil
-
-            app = psutil.Process(pid.value).name().removesuffix(".exe")
-        except Exception:  # noqa: BLE001 - a process that just exited
-            app = ""
-        out.append({"hwnd": hwnd, "title": buf.value, "app": app, "minimized": minimized, "active": hwnd == fg,
-                    "jarvis": pid.value == jarvis})
-        return True
-
-    user32.EnumWindows(win._WNDENUMPROC(cb), 0)
-    return out
+    """Visible top-level app windows, front to back, with concrete identity and JARVIS-launch metadata."""
+    return win.inspect_windows(include_jarvis=True)
 
 
 def _target(title: str = "") -> dict[str, Any]:
@@ -230,13 +279,8 @@ def _rect(hwnd: int) -> tuple[int, int, int, int]:
     return rect.left, rect.top, rect.right, rect.bottom
 
 
-def _bring_up(hwnd: int) -> None:
-    if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    user32.keybd_event(0x12, 0, 0, 0)  # a tap of Alt lets this process move another window to the front
-    user32.SetForegroundWindow(hwnd)
-    user32.keybd_event(0x12, 0, 2, 0)
-    time.sleep(0.25)
+def _bring_up(hwnd: int, timeout: float = 0.6) -> bool:
+    return win.focus_window(hwnd, timeout=timeout)
 
 
 def snapshot() -> Any:
@@ -263,36 +307,530 @@ def _click_point(x: int, y: int, button: str = "left", double: bool = False) -> 
         time.sleep(0.25)
 
 
+_DESKTOP_BROWSERS = {
+    "brave": "brave.exe",
+    "chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "msedge": "msedge.exe",
+    "firefox": "firefox.exe",
+    "opera": "opera.exe",
+    "vivaldi": "vivaldi.exe",
+    "arc": "arc.exe",
+}
+_BROWSER_EXES = set(_DESKTOP_BROWSERS.values())
+_BROWSER_NAMES = {e.removesuffix(".exe") for e in _BROWSER_EXES} | set(_DESKTOP_BROWSERS.keys())
+_BROWSER_SUFFIX_RE = re.compile(
+    r"\s*(?:-|—|\|)\s*(?:brave|google chrome|microsoft edge|mozilla firefox|opera|vivaldi|arc)(?:\s+and\s+\d+\s+more\s+pages?)?\s*$",
+    re.I,
+)
+_GENERIC_TLD = {"co", "com", "org", "net", "edu", "gov", "io", "in", "uk", "us", "ai", "app", "dev", "www"}
+_GENERIC_PATH_TOKENS = {"watch", "search", "results", "index", "home", "page", "view", "post", "status"}
+
+
+def _tab_title_matches_url(title: str, target_url: str) -> bool:
+    """Conservatively check whether a browser tab or window title clearly matches `target_url`."""
+    clean_title = _BROWSER_SUFFIX_RE.sub("", (title or "").strip()).lower()
+    if not clean_title:
+        return False
+    norm = webdrive.normalize_url(target_url)
+    host = norm.get("host") or ""
+    if not norm.get("is_http") or not host:
+        return False
+    bare_host = host.split(":", 1)[0]
+    if bare_host in clean_title and norm["is_root"]:
+        return True
+
+    host_parts = [p for p in bare_host.split(".") if len(p) >= 2 and p not in _GENERIC_TLD]
+    if not host_parts:
+        host_parts = [bare_host.split(".")[0]]
+    primary_host = host_parts[-1] if len(host_parts) > 1 and host_parts[0] in {"m", "mobile", "en", "docs"} else host_parts[0]
+    host_hit = bare_host in clean_title or (
+        len(primary_host) >= 3 and bool(re.search(rf"\b{re.escape(primary_host)}\b", clean_title))
+    )
+    if norm["is_root"]:
+        return host_hit
+
+    path_parts = [
+        tok for seg in norm["path"].strip("/").split("/")
+        for tok in re.split(r"[-_.\s]+", urllib.parse.unquote(seg).lower())
+        if len(tok) >= 3 and tok not in _GENERIC_PATH_TOKENS
+    ]
+    query_parts = [
+        tok for _k, v in norm["query"]
+        for tok in re.split(r"[-_.\s+]+", v.lower())
+        if len(tok) >= 3
+    ]
+    specific = path_parts + query_parts
+    if not specific:
+        return False
+    return all(tok in clean_title for tok in specific) and (host_hit or len(specific) >= 2)
+
+
+def _inspect_desktop_browser_tabs(hwnds: list[int], timeout: float = 2.5) -> dict[int, dict[str, Any]]:
+    """Bounded UIA inspection of open desktop browser tabs and active address bars."""
+    if not hwnds:
+        return {}
+    try:
+        out = _ps(_BROWSER_TAB_INSPECT_SCRIPT, {"hwnds": hwnds}, timeout=max(0.5, min(timeout, 5.0)))
+    except Exception:
+        return {}
+    by_hwnd: dict[int, dict[str, Any]] = {}
+    for entry in out.get("windows") or []:
+        if entry.get("hwnd") is not None:
+            by_hwnd[int(entry["hwnd"])] = entry
+    return by_hwnd
+
+
+def _select_desktop_browser_tab(hwnd: int, tab_name: str, timeout: float = 2.0) -> bool:
+    """Activate an inactive UIA TabItem inside a desktop browser window."""
+    try:
+        out = _ps(_BROWSER_TAB_SELECT_SCRIPT, {"hwnd": hwnd, "tab_name": tab_name}, timeout=max(0.5, min(timeout, 4.0)))
+        return bool(out.get("selected"))
+    except Exception:
+        return False
+
+
+def find_or_focus_browser_tab(url: str, browser: str = "", timeout: float = 2.5) -> dict[str, Any] | None:
+    """Find an existing matching desktop browser tab/window, select/focus it, and return match details."""
+    wins = [w for w in _windows() if not w.get("jarvis")]
+    bq = browser.strip().lower()
+    if bq:
+        target_exe = _DESKTOP_BROWSERS.get(bq, bq if bq.endswith(".exe") else f"{bq}.exe")
+        stem = target_exe.removesuffix(".exe")
+        browser_wins = [
+            w for w in wins
+            if str(w.get("process_name") or "").lower() == target_exe
+            or str(w.get("app") or "").lower() in (bq, stem)
+        ]
+    else:
+        browser_wins = [
+            w for w in wins
+            if str(w.get("process_name") or "").lower() in _BROWSER_EXES
+            or str(w.get("app") or "").lower() in _BROWSER_NAMES
+        ]
+    if not browser_wins:
+        return None
+
+    uia = _inspect_desktop_browser_tabs([int(w["hwnd"]) for w in browser_wins[:6]], timeout=timeout)
+
+    for w in browser_wins:
+        hwnd = int(w["hwnd"])
+        info = uia.get(hwnd) or {}
+        active_url = str(info.get("active_url") or "").strip()
+        if active_url and webdrive.urls_match(active_url, url):
+            focused = _bring_up(hwnd)
+            return {
+                "hwnd": hwnd,
+                "app": w.get("app", ""),
+                "process_name": w.get("process_name", ""),
+                "title": w.get("title", ""),
+                "matched_by": "active_url",
+                "focused": focused,
+            }
+
+    for w in browser_wins:
+        hwnd = int(w["hwnd"])
+        info = uia.get(hwnd) or {}
+        for tab in info.get("tabs") or []:
+            tname = str(tab.get("name") or "")
+            if not tname:
+                continue
+            if webdrive.urls_match(tname, url) or _tab_title_matches_url(tname, url):
+                if not tab.get("selected"):
+                    _select_desktop_browser_tab(hwnd, tname, timeout=min(timeout, 2.0))
+                focused = _bring_up(hwnd)
+                return {
+                    "hwnd": hwnd,
+                    "app": w.get("app", ""),
+                    "process_name": w.get("process_name", ""),
+                    "title": tname,
+                    "window_title": w.get("title", ""),
+                    "matched_by": "uia_tab",
+                    "focused": focused,
+                }
+
+    for w in browser_wins:
+        hwnd = int(w["hwnd"])
+        info = uia.get(hwnd) or {}
+        if info.get("active_url") or info.get("tabs"):
+            continue
+        if _tab_title_matches_url(str(w.get("title") or ""), url):
+            focused = _bring_up(hwnd)
+            return {
+                "hwnd": hwnd,
+                "app": w.get("app", ""),
+                "process_name": w.get("process_name", ""),
+                "title": w.get("title", ""),
+                "matched_by": "window_title",
+                "focused": focused,
+            }
+
+    return None
+
+
+def _poll_window_state(
+    hwnd: int,
+    predicate: Callable[[dict[str, Any]], bool],
+    *,
+    timeout: float = 1.2,
+    interval: float = 0.06,
+) -> tuple[bool, dict[str, Any]]:
+    deadline = time.monotonic() + max(0.05, timeout)
+    state = win.get_window_state(hwnd)
+    while True:
+        if predicate(state):
+            return True, state
+        if time.monotonic() >= deadline:
+            return False, state
+        time.sleep(interval)
+        state = win.get_window_state(hwnd)
+
+
+def _candidate_summary(w: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "hwnd": w["hwnd"],
+        "pid": w.get("pid", 0),
+        "process_name": w.get("process_name", ""),
+        "app": w.get("app", ""),
+        "title": w.get("title", ""),
+        "state": w.get("state", "normal"),
+        "is_fullscreen": bool(w.get("is_fullscreen")),
+        "launched_by_jarvis": bool(w.get("launched_by_jarvis")),
+    }
+
+
 @action
 def list_windows(_: dict[str, Any]) -> dict[str, Any]:
-    wins = [{k: v for k, v in w.items() if k not in ("hwnd", "jarvis")} for w in _windows() if not w["jarvis"]]
+    wins = [{k: v for k, v in w.items() if k != "jarvis"} for w in _windows() if not w["jarvis"]]
     return {"windows": wins[:40], "count": len(wins)}
 
 
 @action
 def window_control(args: dict[str, Any]) -> dict[str, Any]:
-    """minimize, maximize, restore, focus or close a window found by title or app name."""
+    """Focus, minimize, maximize, restore, enter/exit fullscreen, or safely close a window with state verification."""
     what = _str(args, "action").lower()
-    w = _target(_str(args, "window", False) or "")
-    hwnd = w["hwnd"]
+    window_arg = _str(args, "window", False) or ""
+    title_arg = _str(args, "title", False) or ""
+    hwnd_arg = args.get("hwnd")
+    only_jarvis_opened = bool(args.get("only_jarvis_opened") or args.get("newly_opened"))
+    latest = bool(args.get("latest") or args.get("most_recent"))
+    poll_timeout = float(args["timeout"]) if args.get("timeout") is not None else 1.2
+    focus_timeout = float(args["focus_timeout"]) if args.get("focus_timeout") is not None else 0.6
+
+    if what == "close":
+        all_windows = [w for w in _windows() if not w.get("jarvis")]
+        close_timeout = float(args["timeout"]) if args.get("timeout") is not None else 3.5
+        candidates, query_label = resolve_window_candidates(
+            all_windows,
+            window=window_arg,
+            title=title_arg,
+            hwnd=int(hwnd_arg) if hwnd_arg is not None else None,
+            only_jarvis_opened=only_jarvis_opened,
+            latest=latest,
+        )
+        return close_resolved_windows(candidates, all_windows, query_label, close_timeout=close_timeout)
+
     if what in ("focus", "switch", "show", "activate"):
-        _bring_up(hwnd)
+        mode = "focus"
     elif what in ("minimize", "minimise"):
-        user32.ShowWindow(hwnd, 6)
+        mode = "minimize"
     elif what in ("maximize", "maximise"):
-        user32.ShowWindow(hwnd, 3)
-        _bring_up(hwnd)
+        mode = "maximize"
     elif what == "restore":
-        user32.ShowWindow(hwnd, 9)
-    elif what == "close":
-        user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE: the app may still ask to save
-        time.sleep(0.6)
-        still = bool(user32.IsWindow(hwnd)) and bool(user32.IsWindowVisible(hwnd))
-        return {"window": w["title"], "app": w["app"], "closed": not still,
-                **({"note": "It is still open; it may be asking whether to save."} if still else {})}
+        mode = "restore"
+    elif what in ("enter_fullscreen", "fullscreen_enter"):
+        mode = "enter_fullscreen"
+    elif what in ("exit_fullscreen", "fullscreen_exit", "unfullscreen", "leave_fullscreen"):
+        mode = "exit_fullscreen"
+    elif what in ("fullscreen", "toggle_fullscreen"):
+        mode = "fullscreen"
     else:
-        raise ActionError("action must be focus, minimize, maximize, restore or close.")
-    return {"window": w["title"], "app": w["app"], "done": what}
+        raise ActionError(
+            "action must be focus, minimize, maximize, restore, enter_fullscreen, exit_fullscreen, fullscreen or close."
+        )
+
+    wins = [w for w in _windows() if not w.get("jarvis")]
+    if hwnd_arg is not None or only_jarvis_opened or window_arg or title_arg:
+        candidates, query_label = resolve_window_candidates(
+            wins,
+            window=window_arg,
+            title=title_arg,
+            hwnd=int(hwnd_arg) if hwnd_arg is not None else None,
+            only_jarvis_opened=only_jarvis_opened,
+            latest=latest,
+        )
+        if not candidates:
+            raise ActionError(f"No open window matches '{query_label}'.")
+        if len(candidates) > 1:
+            return {
+                "status": "ambiguous",
+                "done": False,
+                "action": what,
+                "match_count": len(candidates),
+                "candidates": [_candidate_summary(c) for c in candidates],
+                "message": (
+                    f"Multiple windows match '{query_label}' ({len(candidates)}); "
+                    "specify hwnd, title, or only_jarvis_opened=true."
+                ),
+            }
+        w = candidates[0]
+    else:
+        if mode == "restore" and wins:
+            w = next((x for x in wins if not x.get("minimized")), wins[0])
+        else:
+            w = _target("")
+
+    prev_fg = win.get_foreground_window_info(wins)
+    hwnd = int(w["hwnd"])
+    base = {
+        "window": w["title"],
+        "app": w.get("app", ""),
+        "hwnd": hwnd,
+        "pid": w.get("pid", 0),
+        "process_name": w.get("process_name", ""),
+        "launched_by_jarvis": bool(w.get("launched_by_jarvis")),
+        "action": what,
+        "previous_hwnd": prev_fg["hwnd"] if prev_fg else None,
+        "previous_title": prev_fg["title"] if prev_fg else "",
+        "previous_process": prev_fg["process_name"] if prev_fg else "",
+    }
+    before = win.get_window_state(hwnd)
+    effective_mode = ("exit_fullscreen" if before.get("is_fullscreen") else "enter_fullscreen") if mode == "fullscreen" else mode
+    res = _execute_window_control(what, effective_mode, hwnd, w, base, before, poll_timeout=poll_timeout, focus_timeout=focus_timeout)
+    before_st = res.get("before_state") or {}
+    after_st = res.get("after_state") or {}
+    win.JOURNAL.record(
+        f"window_control:{effective_mode}",
+        target=w["title"],
+        before={
+            "hwnd": hwnd,
+            "state": before_st.get("state"),
+            "previous_hwnd": base["previous_hwnd"],
+            "previous_title": base["previous_title"],
+        },
+        after={
+            "hwnd": hwnd,
+            "state": after_st.get("state", res.get("state")),
+            "is_foreground": after_st.get("is_foreground"),
+        },
+        verified=bool(res.get("verified", True)),
+        status=str(res.get("status") or "ok"),
+    )
+    return res
+
+
+def _execute_window_control(
+    what: str,
+    effective_mode: str,
+    hwnd: int,
+    w: dict[str, Any],
+    base: dict[str, Any],
+    before: dict[str, Any],
+    *,
+    poll_timeout: float,
+    focus_timeout: float,
+) -> dict[str, Any]:
+    if effective_mode == "exit_fullscreen":
+        if not before.get("is_fullscreen"):
+            return {
+                **base,
+                "status": "already_not_fullscreen",
+                "done": what,
+                "verified": True,
+                "keys_sent": [],
+                "before_state": before,
+                "after_state": before,
+                "state": before.get("state", "normal"),
+                "is_fullscreen": False,
+                "window_rect": before.get("window_rect"),
+                "monitor_rect": before.get("monitor_rect"),
+            }
+        if not _bring_up(hwnd, timeout=focus_timeout):
+            return {
+                **base,
+                "status": "focus_failed",
+                "done": False,
+                "verified": False,
+                "keys_sent": [],
+                "before_state": before,
+                "after_state": before,
+                "state": before.get("state", "fullscreen"),
+                "is_fullscreen": True,
+                "message": f"Failed to focus '{w['title']}' before sending fullscreen exit keys.",
+            }
+        keys_sent: list[str] = ["f11"]
+        win.press("f11")
+        ok, after = _poll_window_state(hwnd, lambda s: not s.get("is_fullscreen"), timeout=poll_timeout)
+        if not ok:
+            if not _bring_up(hwnd, timeout=focus_timeout):
+                return {
+                    **base,
+                    "status": "focus_failed",
+                    "done": False,
+                    "verified": False,
+                    "keys_sent": keys_sent,
+                    "before_state": before,
+                    "after_state": after,
+                    "state": after.get("state", "fullscreen"),
+                    "is_fullscreen": bool(after.get("is_fullscreen")),
+                    "message": f"Lost focus on '{w['title']}' before Escape fallback.",
+                }
+            keys_sent.append("esc")
+            win.press("esc")
+            ok, after = _poll_window_state(hwnd, lambda s: not s.get("is_fullscreen"), timeout=poll_timeout)
+        return {
+            **base,
+            "status": "exited_fullscreen" if ok else "unchanged",
+            "done": what if ok else False,
+            "verified": ok,
+            "keys_sent": keys_sent,
+            "before_state": before,
+            "after_state": after,
+            "state": after.get("state", "normal"),
+            "is_fullscreen": bool(after.get("is_fullscreen")),
+            "window_rect": after.get("window_rect"),
+            "monitor_rect": after.get("monitor_rect"),
+            **({} if ok else {"message": f"'{w['title']}' remained fullscreen after F11 and Escape."}),
+        }
+
+    if effective_mode == "enter_fullscreen":
+        if before.get("is_fullscreen"):
+            return {
+                **base,
+                "status": "already_fullscreen",
+                "done": what,
+                "verified": True,
+                "keys_sent": [],
+                "before_state": before,
+                "after_state": before,
+                "state": before.get("state", "fullscreen"),
+                "is_fullscreen": True,
+                "window_rect": before.get("window_rect"),
+                "monitor_rect": before.get("monitor_rect"),
+            }
+        if not _bring_up(hwnd, timeout=focus_timeout):
+            return {
+                **base,
+                "status": "focus_failed",
+                "done": False,
+                "verified": False,
+                "keys_sent": [],
+                "before_state": before,
+                "after_state": before,
+                "state": before.get("state", "normal"),
+                "is_fullscreen": False,
+                "message": f"Failed to focus '{w['title']}' before entering fullscreen.",
+            }
+        win.press("f11")
+        ok, after = _poll_window_state(hwnd, lambda s: bool(s.get("is_fullscreen")), timeout=poll_timeout)
+        return {
+            **base,
+            "status": "entered_fullscreen" if ok else "unchanged",
+            "done": what if ok else False,
+            "verified": ok,
+            "keys_sent": ["f11"],
+            "before_state": before,
+            "after_state": after,
+            "state": after.get("state", "normal"),
+            "is_fullscreen": bool(after.get("is_fullscreen")),
+            "window_rect": after.get("window_rect"),
+            "monitor_rect": after.get("monitor_rect"),
+            **({} if ok else {"message": f"'{w['title']}' did not enter fullscreen after F11."}),
+        }
+
+    if effective_mode == "focus":
+        ok = bool(_bring_up(hwnd, timeout=focus_timeout))
+        after = win.get_window_state(hwnd)
+        verified = bool(ok and after.get("is_foreground", ok))
+        return {
+            **base,
+            "status": "focused" if verified else "focus_failed",
+            "done": what if verified else False,
+            "verified": verified,
+            "before_state": before,
+            "after_state": after,
+            "state": after.get("state", before.get("state", "normal")),
+            "is_fullscreen": bool(after.get("is_fullscreen")),
+        }
+
+    if effective_mode == "minimize":
+        if before.get("state") == "minimized" or before.get("placement") == "minimized":
+            return {
+                **base,
+                "status": "already_minimized",
+                "done": what,
+                "verified": True,
+                "before_state": before,
+                "after_state": before,
+                "state": "minimized",
+                "is_fullscreen": False,
+            }
+        user32.ShowWindow(hwnd, 6)
+        ok, after = _poll_window_state(
+            hwnd, lambda s: s.get("state") == "minimized" or s.get("placement") == "minimized", timeout=poll_timeout
+        )
+        return {
+            **base,
+            "status": "minimized" if ok else "unchanged",
+            "done": what if ok else False,
+            "verified": ok,
+            "before_state": before,
+            "after_state": after,
+            "state": after.get("state", before.get("state", "normal")),
+            "is_fullscreen": bool(after.get("is_fullscreen")),
+        }
+
+    if effective_mode == "maximize":
+        if before.get("state") == "maximized" and not before.get("is_fullscreen"):
+            return {
+                **base,
+                "status": "already_maximized",
+                "done": what,
+                "verified": True,
+                "before_state": before,
+                "after_state": before,
+                "state": "maximized",
+                "is_fullscreen": False,
+            }
+        user32.ShowWindow(hwnd, 3)
+        _bring_up(hwnd, timeout=focus_timeout)
+        ok, after = _poll_window_state(
+            hwnd, lambda s: s.get("state") == "maximized" and not s.get("is_fullscreen"), timeout=poll_timeout
+        )
+        return {
+            **base,
+            "status": "maximized" if ok else "unchanged",
+            "done": what if ok else False,
+            "verified": ok,
+            "before_state": before,
+            "after_state": after,
+            "state": after.get("state", before.get("state", "normal")),
+            "is_fullscreen": bool(after.get("is_fullscreen")),
+        }
+
+    if before.get("state") == "normal":
+        return {
+            **base,
+            "status": "already_normal",
+            "done": what,
+            "verified": True,
+            "before_state": before,
+            "after_state": before,
+            "state": "normal",
+            "is_fullscreen": False,
+        }
+    user32.ShowWindow(hwnd, 9)
+    ok, after = _poll_window_state(hwnd, lambda s: s.get("state") == "normal", timeout=poll_timeout)
+    return {
+        **base,
+        "status": "restored" if ok else "unchanged",
+        "done": what if ok else False,
+        "verified": ok,
+        "before_state": before,
+        "after_state": after,
+        "state": after.get("state", before.get("state", "normal")),
+        "is_fullscreen": bool(after.get("is_fullscreen")),
+    }
 
 
 # ---------------- controls by text ----------------
@@ -367,6 +905,27 @@ def _click_text(w: dict[str, Any], text: str, index: int, button: str, double: b
     return {"window": w["title"], "clicked": hit["text"], "via": "ocr", "other_matches": len(hits) - 1}
 
 
+_SECRET_FIELD_MSG = (
+    "That field asks for a password, card, OTP, PIN or UPI detail. "
+    "JARVIS never fills those; the user must type it."
+)
+
+
+def _is_secret_field(label: str, picked: dict[str, Any] | None = None) -> bool:
+    """Return True if the requested label or inspected UIA control is a sensitive credential/payment field."""
+    rx = webdrive.SECRET_FIELD
+    if label and rx.search(label):
+        return True
+    if not picked:
+        return False
+    if picked.get("is_password"):
+        return True
+    return any(
+        rx.search(str(picked.get(k) or ""))
+        for k in ("name", "automation_id", "help_text")
+    )
+
+
 @action
 def type_into(args: dict[str, Any]) -> dict[str, Any]:
     """Type into a field found by its label (e.g. 'Email', 'Search', 'Message'): set through UI Automation where the
@@ -375,11 +934,29 @@ def type_into(args: dict[str, Any]) -> dict[str, Any]:
 
     label = _str(args, "label").strip()
     value = str(args.get("text") or "")
+    if _is_secret_field(label):
+        return {
+            "ok": False,
+            "status": "blocked",
+            "reason": "secret_field",
+            "field": label,
+            "error": _SECRET_FIELD_MSG,
+        }
     w = _target(_str(args, "window", False) or "")
     _bring_up(w["hwnd"])
     out = _ps(_UIA_SCRIPT, {"hwnd": w["hwnd"], "text": label, "mode": "type", "value": value,
                             "index": max(0, int(args.get("index") or 0))}, timeout=40)
     done = out.get("done")
+    picked = out.get("picked") if isinstance(out.get("picked"), dict) else None
+    if done == "secret_field" or _is_secret_field(label, picked):
+        return {
+            "ok": False,
+            "status": "blocked",
+            "reason": "secret_field",
+            "window": w["title"],
+            "field": (picked or {}).get("name") or label,
+            "error": _SECRET_FIELD_MSG,
+        }
     if done == "none":
         raise ActionError(f"No field labelled '{label}' in {w['title'] or w['app']}. Try find_controls to see the field names.")
     if done in ("focused", "point"):

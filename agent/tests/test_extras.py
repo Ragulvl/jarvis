@@ -32,3 +32,21 @@ class Downloads(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EmergencyHotkeyTests(unittest.TestCase):
+    def test_trigger_stops_speaking_and_reports_to_backend(self) -> None:
+        stopped: list[tuple[str, dict]] = []
+        reported: list[dict] = []
+        h = extras.EmergencyHotkey(reported.append)
+        with mock.patch("jarvis_agent.actions.run", side_effect=lambda name, args: stopped.append((name, args))):
+            h.trigger()
+        self.assertEqual(stopped, [("stop_speaking", {})])  # the agent's own voice stops first
+        self.assertEqual(reported, [{"event": "emergency_stop"}])  # then the backend stops tasks and approvals
+
+    def test_trigger_still_reports_when_stopping_speech_fails(self) -> None:
+        reported: list[dict] = []
+        h = extras.EmergencyHotkey(reported.append)
+        with mock.patch("jarvis_agent.actions.run", side_effect=RuntimeError("no audio device")):
+            h.trigger()
+        self.assertEqual(reported, [{"event": "emergency_stop"}])  # the backend still hears it

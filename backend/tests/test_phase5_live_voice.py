@@ -1,0 +1,1095 @@
+"""Phase 5 tests: 20+ turn Gemini Live stability, resumption, decoupling from offline/briefing, interruptions, and permissions."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import sys
+import tempfile
+import time
+import types as pytypes
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import httpx
+from fastapi import FastAPI
+
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[2] / "common")]
+
+from google.genai import types  # noqa: E402
+
+from jarvis_backend import api as api_mod  # noqa: E402
+from jarvis_backend import live  # noqa: E402
+from jarvis_backend.agents import Agents  # noqa: E402
+from jarvis_backend.apps import Apps  # noqa: E402
+from jarvis_backend.automations import Automations  # noqa: E402
+from jarvis_backend.backup import Backup  # noqa: E402
+from jarvis_backend.bridge import AgentBridge, AgentError  # noqa: E402
+from jarvis_backend.calendars import Calendar  # noqa: E402
+from jarvis_backend.connectors import Connectors  # noqa: E402
+from jarvis_backend.db import DB  # noqa: E402
+from jarvis_backend.heartbeat import Heartbeat  # noqa: E402
+from jarvis_backend.llm import LLM  # noqa: E402
+from jarvis_backend.memory import MemoryStore  # noqa: E402
+from jarvis_backend.monitor import Monitor  # noqa: E402
+from jarvis_backend.plugins import Plugins  # noqa: E402
+from jarvis_backend.reminders import Reminders  # noqa: E402
+from jarvis_backend.settings import SettingsStore  # noqa: E402
+from jarvis_backend.skills import Skills  # noqa: E402
+from jarvis_backend.tasks import Tasks  # noqa: E402
+from jarvis_backend.workflows import Workflows  # noqa: E402
+
+
+def _make_backend_app(td: str, bridge: AgentBridge | None = None):
+    db = DB(Path(td) / "jarvis.db")
+    try:
+        settings = SettingsStore(Path(td) / "settings.dat")
+        llm = LLM(settings)
+        if bridge is None:
+            bridge = AgentBridge()
+        mem = MemoryStore(db, llm)
+        rem = Reminders(db, bridge)
+        busy = lambda: False  # noqa: E731
+        svc = api_mod.Services(
+            settings=settings,
+            llm=llm,
+            db=db,
+            memory=mem,
+            bridge=bridge,
+            reminders=rem,
+            monitor=Monitor(bridge, settings),
+            tasks=Tasks(db),
+            skills=Skills(db),
+            connectors=Connectors(settings),
+            automations=Automations(db),
+            calendar=Calendar(db, settings, bridge),
+            heartbeat=Heartbeat(settings, db, away=lambda: False, busy=busy),
+        )
+        svc.plugins = Plugins(db, svc.skills, settings)
+        svc.apps = Apps(settings)
+        svc.agents = Agents(db, busy=busy)
+        svc.workflows = Workflows(db, llm)
+        svc.backup = Backup(
+            settings=settings, db=db, memory=svc.memory, skills=svc.skills,
+            automations=svc.automations, calendar=svc.calendar, plugins=svc.plugins,
+        )
+        app = FastAPI()
+        app.include_router(api_mod.build_router(svc, lambda: None))
+        return app, svc
+    except Exception:
+        db.close()
+        raise
+
+
+def _content(**kw) -> types.LiveServerMessage:
+    return types.LiveServerMessage(server_content=types.LiveServerContent(**kw))
+
+
+def _audio_msg(nbytes: int = 4800) -> types.LiveServerMessage:
+    return _content(
+        model_turn=types.Content(
+            parts=[types.Part(inline_data=types.Blob(data=b"\x01\x02" * (nbytes // 2), mime_type="audio/pcm;rate=24000"))]
+        )
+    )
+
+
+class _ActionSession:
+    def __init__(self, steps: list) -> None:
+        self.steps = steps
+        self.sent_audio: list[bytes] = []
+        self.texts: list[str] = []
+        self.tool_responses: list = []
+
+    async def send_realtime_input(self, audio=None, text=None) -> None:
+        if audio is not None:
+            self.sent_audio.append(audio.data)
+        if text:
+            self.texts.append(text)
+
+    async def send_tool_response(self, function_responses=None, **_) -> None:
+        self.tool_responses.append(function_responses)
+
+    async def receive(self):
+        for step in self.steps:
+            if callable(step):
+                await step()
+                continue
+            await asyncio.sleep(0.002)
+            if isinstance(step, Exception):
+                raise step
+            yield step
+        await asyncio.sleep(3600)
+
+
+class _ConnectPool:
+    def __init__(self, sessions: list[_ActionSession]) -> None:
+        self.sessions = list(sessions)
+        self.configs: list = []
+
+    def __call__(self, model, config):
+        self.configs.append(config)
+        session = self.sessions.pop(0)
+
+        class CM:
+            async def __aenter__(self_inner):
+                return session
+
+            async def __aexit__(self_inner, *a):
+                return None
+
+        return CM()
+
+
+class MultiTurnAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_22_consecutive_turns_with_tools_and_gap_survive_without_slowline(self) -> None:
+        turns = 22
+        tool_turns = {4, 9, 15, 20}
+        steps: list = []
+        for i in range(1, turns + 1):
+            steps.append(_content(input_transcription=types.Transcription(text=f"turn {i} request")))
+            if i in tool_turns:
+                steps.append(types.LiveServerMessage(
+                    tool_call=types.LiveServerToolCall(
+                        function_calls=[types.FunctionCall(id=f"c{i}", name="get_time", args={})]
+                    )
+                ))
+            steps.append(_content(output_transcription=types.Transcription(text=f"reply {i}.")))
+            steps.append(_audio_msg(4800))
+            if i == 12:
+                # Gap > 1.5s between bursts in one reply resets SlowLine window rather than accumulating stall time.
+                steps.append(lambda: asyncio.sleep(1.55))
+                steps.append(_audio_msg(2400))
+            steps.append(_content(turn_complete=True))
+
+        session = _ActionSession(steps)
+        connect = _ConnectPool([session])
+        client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        events, saved, slow_calls, tool_calls = [], [], [], []
+        mic_payload = base64.b64encode(b"\x00" * 640).decode()
+
+        async def push(_):
+            return None
+
+        async def call(*a, **k):
+            return {"mic": True}
+
+        async def run_tool(name: str, args: dict):
+            tool_calls.append(name)
+            return {"ok": True, "result": {"time": "10:00"}}
+
+        v = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=push,
+            call_agent=call,
+            emit=events.append,
+            system_prompt=lambda: "Base prompt.",
+            tools=[{"name": "get_time", "description": "Get time", "parameters": {"type": "object", "properties": {}}}],
+            run_tool=run_tool,
+            save_turn=lambda c, u, r, label=None: (saved.append((u, r)) or "conv-22"),
+            on_slow=lambda *a: slow_calls.append(a),
+        )
+        with mock.patch("google.genai.Client", return_value=client), \
+                mock.patch.object(live, "IDLE_S", 0.5), \
+                mock.patch.object(live, "SLOW_CHECK_S", 0.2):
+            await v.start("button")
+            for _ in range(5):
+                v.feed(mic_payload)
+                await asyncio.sleep(0.01)
+            await asyncio.wait_for(v._task, 15)
+
+        self.assertEqual(v.turns, turns)
+        self.assertEqual(len(saved), turns)
+        self.assertEqual(tool_calls, ["get_time"] * len(tool_turns))
+        self.assertEqual(len(session.tool_responses), len(tool_turns))
+        self.assertEqual(slow_calls, [])
+        self.assertGreater(len(session.sent_audio), 0)
+        names = [e["event"] for e in events]
+        self.assertNotIn("error", names)
+        self.assertIn("live_idle", names)
+        self.assertEqual(names[-1], "live_end")
+
+    async def test_slow_tool_call_does_not_trigger_stall_or_idle_timeout(self) -> None:
+        session = _ActionSession([
+            _content(input_transcription=types.Transcription(text="check hardware")),
+            _content(output_transcription=types.Transcription(text="Checking ")),
+            types.LiveServerMessage(
+                tool_call=types.LiveServerToolCall(
+                    function_calls=[types.FunctionCall(id="c1", name="slow_tool", args={})]
+                )
+            ),
+            _content(output_transcription=types.Transcription(text="done.")),
+            _content(turn_complete=True),
+        ])
+        connect = _ConnectPool([session])
+        client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        events, saved = [], []
+
+        async def push(_):
+            return None
+
+        async def call(*a, **k):
+            return {}
+
+        async def run_tool(_name: str, _args: dict):
+            await asyncio.sleep(0.35)  # exceeds both patched STALL_S (0.15s) and IDLE_S (0.2s)
+            return {"ok": True}
+
+        v = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=push,
+            call_agent=call,
+            emit=events.append,
+            system_prompt=lambda: "",
+            tools=[{"name": "slow_tool", "description": "Slow", "parameters": {"type": "object", "properties": {}}}],
+            run_tool=run_tool,
+            save_turn=lambda c, u, r, label=None: (saved.append(r) or "conv-tool"),
+        )
+        with mock.patch("google.genai.Client", return_value=client), \
+                mock.patch.object(live, "STALL_S", 0.15), \
+                mock.patch.object(live, "IDLE_S", 0.25):
+            await v.start("button")
+            await asyncio.wait_for(v._task, 10)
+
+        self.assertEqual(v.turns, 1)
+        self.assertEqual(saved, ["Checking done."])
+        self.assertEqual(len(session.tool_responses), 1)
+        self.assertNotIn("error", [e["event"] for e in events])
+
+    async def test_go_away_and_7_transient_drops_across_20_turns_recover_cleanly(self) -> None:
+        # RECONNECTS is 5, so surviving 1 proactive go_away + 7 transient drops separated by healthy turns
+        # proves healthy turns reset the transient reconnect counter and resumption handles carry across.
+        sessions: list[_ActionSession] = []
+        turn_idx = 0
+        for seg in range(9):
+            steps: list = [
+                types.LiveServerMessage(
+                    session_resumption_update=types.LiveServerSessionResumptionUpdate(new_handle=f"h-{seg}", resumable=True)
+                )
+            ]
+            batch = 3 if seg < 7 else 2
+            for _ in range(batch):
+                turn_idx += 1
+                steps.extend([
+                    _content(input_transcription=types.Transcription(text=f"u{turn_idx}")),
+                    _content(output_transcription=types.Transcription(text=f"a{turn_idx}")),
+                    _content(turn_complete=True),
+                ])
+            if seg == 0:
+                steps.append(types.LiveServerMessage(go_away=types.LiveServerGoAway(time_left="10s")))
+            elif seg < 8:
+                steps.append(RuntimeError("1006 transient drop"))
+            sessions.append(_ActionSession(steps))
+
+        connect = _ConnectPool(sessions)
+        client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        events, saved, slow_calls = [], [], []
+
+        async def push(_):
+            return None
+
+        async def call(*a, **k):
+            return {}
+
+        v = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=push,
+            call_agent=call,
+            emit=events.append,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda c, u, r, label=None: (saved.append((u, r)) or "conv-resumed"),
+            on_slow=lambda *a: slow_calls.append(a),
+        )
+        with mock.patch("google.genai.Client", return_value=client), mock.patch.object(live, "IDLE_S", 0.3):
+            await v.start("button")
+            await asyncio.wait_for(v._task, 15)
+
+        self.assertGreaterEqual(v.turns, 23)
+        self.assertEqual(len(saved), v.turns)
+        self.assertEqual(slow_calls, [])
+        self.assertEqual(connect.configs[1].session_resumption.handle, "h-0")
+        self.assertEqual(connect.configs[8].session_resumption.handle, "h-7")
+        names = [e["event"] for e in events]
+        self.assertNotIn("error", names)
+        self.assertEqual(names[-1], "live_end")
+
+    async def test_spoken_stop_and_cancel_barge_flush_immediately(self) -> None:
+        for phrase in ("stop", "cancel please"):
+            session = _ActionSession([
+                _audio_msg(9600),
+                _content(output_transcription=types.Transcription(text="Long answer part one.")),
+                _content(input_transcription=types.Transcription(text=phrase)),
+                _audio_msg(4800),  # must be suppressed once _barged is set
+                _content(turn_complete=True),
+            ])
+            connect = _ConnectPool([session])
+            client = pytypes.SimpleNamespace(
+                aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+                models=pytypes.SimpleNamespace(list=lambda: []),
+            )
+            pushed, events, interrupts = [], [], []
+
+            async def push(msg):
+                pushed.append(msg)
+
+            async def call(*a, **k):
+                return {}
+
+            v = live.LiveVoice(
+                api_key=lambda: "k",
+                push_agent=push,
+                call_agent=call,
+                emit=events.append,
+                system_prompt=lambda: "",
+                tools=[],
+                run_tool=None,
+                save_turn=lambda c, u, r, label=None: "conv-int",
+                on_interrupt=lambda: interrupts.append(True),
+            )
+            with mock.patch("google.genai.Client", return_value=client), mock.patch.object(live, "IDLE_S", 0.25):
+                await v.start("button")
+                await asyncio.wait_for(v._task, 5)
+
+            self.assertGreaterEqual(len(interrupts), 1, phrase)
+            self.assertIn({"type": "speaker_flush"}, pushed, phrase)
+            self.assertIn("interrupted", [e["event"] for e in events], phrase)
+            speaker_pushes = [m for m in pushed if m.get("type") == "speaker"]
+            self.assertEqual(len(speaker_pushes), 1, phrase)
+
+
+class OfflineDecouplingBriefingAndPermissionsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_local_deps_never_lock_out_live_or_switch_agent_local(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, svc = _make_backend_app(td)
+            calls: list[tuple[str, dict]] = []
+
+            async def fake_call(action: str, args: dict | None = None, timeout: float = 20.0):
+                calls.append((action, dict(args or {})))
+                if action == "voice_status":
+                    return {
+                        "enabled": True, "mode": "live", "piper_ready": False,
+                        "stt_ready": False, "offline_ready": False,
+                        "piper": False, "whisper": False, "missing": ["piper", "whisper"],
+                    }
+                return {"ok": True}
+
+            svc.bridge.call = fake_call  # type: ignore[assignment]
+            svc.settings.update_profile({"voice_mode": "live", "voice_enabled": True})
+            svc.live.on_slow("too slow", "open spotify", False, "button")
+            await asyncio.sleep(0.05)
+
+            self.assertEqual(svc.offline_voice_until, 0.0)
+            self.assertEqual(svc.voice_mode(), "live")
+            self.assertFalse(any(a == "voice_set" and c.get("mode") == "local" for a, c in calls))
+            ev_names = [e["event"] for e in svc.bridge.voice_events]
+            self.assertIn("idle", ev_names)
+            svc.db.close()
+
+    async def test_manual_voice_listen_clears_stale_offline_cooldown_and_flushes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, svc = _make_backend_app(td)
+            pushed: list[dict] = []
+            calls: list[tuple[str, dict]] = []
+
+            async def fake_push(msg: dict):
+                pushed.append(msg)
+
+            async def fake_call(action: str, args: dict | None = None, timeout: float = 20.0):
+                calls.append((action, dict(args or {})))
+                return {"ok": True}
+
+            svc.bridge.push = fake_push  # type: ignore[assignment]
+            svc.bridge.call = fake_call  # type: ignore[assignment]
+            svc.settings.update_profile({"voice_mode": "live", "voice_enabled": True})
+            svc.offline_voice_until = time.time() + 120.0
+            svc.live.start = mock.AsyncMock(return_value={"live": True})  # type: ignore[assignment]
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                r = await client.post("/api/voice/listen")
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json(), {"live": True})
+
+            self.assertEqual(svc.offline_voice_until, 0.0)
+            self.assertIn({"type": "speaker_flush"}, pushed)
+            self.assertTrue(any(a == "stop_speaking" for a, _ in calls))
+            self.assertTrue(any(a == "voice_set" and c.get("mode") == "live" for a, c in calls))
+            svc.live.start.assert_awaited_once_with("button")
+            svc.db.close()
+
+    async def test_briefing_without_piper_or_with_speak_error_never_sticks_speaking_or_locks_live(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, svc = _make_backend_app(td)
+            svc.settings.set_api_key("gemini", "")
+
+            async def fake_call_no_piper(action: str, args: dict | None = None, timeout: float = 20.0):
+                if action == "voice_status":
+                    return {"piper_ready": False, "stt_ready": False, "offline_ready": False, "piper": False, "missing": ["piper"]}
+                raise AgentError("not installed")
+
+            svc.bridge.call = fake_call_no_piper  # type: ignore[assignment]
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                r1 = await client.post("/api/briefing?force=true")
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.json()["mode"], "text")
+
+            events_after_no_piper = [e["event"] for e in svc.bridge.voice_events]
+            self.assertNotIn("briefing", events_after_no_piper)
+            self.assertEqual(svc.offline_voice_until, 0.0)
+
+            async def fake_call_speak_fails(action: str, args: dict | None = None, timeout: float = 20.0):
+                if action == "voice_status":
+                    return {"piper_ready": True, "piper": True, "missing": []}
+                if action == "speak":
+                    raise AgentError("audio device busy")
+                return {}
+
+            svc.bridge.call = fake_call_speak_fails  # type: ignore[assignment]
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                r2 = await client.post("/api/briefing?force=true")
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(r2.json()["mode"], "text")
+
+            events_after_err = [e["event"] for e in svc.bridge.voice_events]
+            self.assertEqual(events_after_err[-2:], ["briefing", "idle"])
+
+            # Briefing SlowLine never locks out user mic.
+            svc.live.on_slow("slow briefing", "", False, "briefing")
+            await asyncio.sleep(0.02)
+            self.assertEqual(svc.offline_voice_until, 0.0)
+            svc.db.close()
+
+    async def test_voice_stop_and_emergency_stop_flush_audio_and_emit_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, svc = _make_backend_app(td)
+            pushed: list[dict] = []
+
+            async def fake_push(msg: dict):
+                pushed.append(msg)
+
+            async def fake_call(action: str, args: dict | None = None, timeout: float = 20.0):
+                return {"stopped": True}
+
+            svc.bridge.push = fake_push  # type: ignore[assignment]
+            svc.bridge.call = fake_call  # type: ignore[assignment]
+            svc.live.stop = mock.AsyncMock()  # type: ignore[assignment]
+            with mock.patch.object(type(svc.live), "active", new_callable=mock.PropertyMock, return_value=True):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    r_stop = await client.post("/api/voice/stop")
+                    self.assertEqual(r_stop.status_code, 200)
+                    r_em = await client.post("/api/emergency-stop")
+                    self.assertEqual(r_em.status_code, 200)
+
+            self.assertGreaterEqual(svc.live.stop.await_count, 2)
+            self.assertGreaterEqual(pushed.count({"type": "speaker_flush"}), 2)
+            names = [e["event"] for e in svc.bridge.voice_events]
+            self.assertIn("idle", names)
+            self.assertIn("emergency_stop", names)
+            svc.db.close()
+
+    async def test_live_tool_call_enforces_permissions_and_clears_pending_on_interrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, svc = _make_backend_app(td)
+            try:
+                called: list[tuple[str, dict]] = []
+
+                async def fake_call(action: str, args: dict | None = None, timeout: float = 20.0):
+                    called.append((action, dict(args or {})))
+                    return {"ok": True}
+
+                svc.bridge.call = fake_call  # type: ignore[assignment]
+                # Erase command triggers locked HIGH capability `erase_data` (always `ask`).
+                res1 = await svc.live.run_tool("run_command", {"command": "Remove-Item C:\\tmp\\demo"})
+                self.assertFalse(res1["ok"])
+                self.assertTrue(res1.get("needs_confirmation"))
+                self.assertEqual(called, [])
+
+                # Saying "stop" / interrupt clears voice_pending, so a later "yes" will not execute the cancelled ask.
+                svc.live.on_interrupt()
+                svc.live.turns += 1
+                svc.live.heard = "yes go ahead"
+                res2 = await svc.live.run_tool("run_command", {"command": "Remove-Item C:\\tmp\\demo"})
+                self.assertFalse(res2["ok"])
+                self.assertTrue(res2.get("needs_confirmation"))
+                self.assertEqual(called, [])
+            finally:
+                svc.db.close()
+
+
+class Phase9LiveBargeAndAudioSettingsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mid_reply_barge_cancels_captions_and_preserves_session_for_next_turn(self) -> None:
+        barged_ready = asyncio.Event()
+        proceed_after_barge = asyncio.Event()
+
+        async def wait_barge():
+            barged_ready.set()
+            await asyncio.wait_for(proceed_after_barge.wait(), 5)
+
+        session = _ActionSession([
+            _content(input_transcription=types.Transcription(text="tell me a story")),
+            _audio_msg(48000),  # 1.0s queued output delays caption until barge cancels it
+            _content(output_transcription=types.Transcription(text="Here is a very long story")),
+            wait_barge,
+            _content(turn_complete=True),
+            _content(input_transcription=types.Transcription(text="what is two plus two")),
+            _content(output_transcription=types.Transcription(text="Four.")),
+            _content(turn_complete=True),
+        ])
+        connect = _ConnectPool([session])
+        client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        events, pushed, saved = [], [], []
+
+        async def push(msg: dict):
+            pushed.append(msg)
+
+        async def call(*_a, **_k):
+            return {}
+
+        v = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=push,
+            call_agent=call,
+            emit=events.append,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda c, u, r, label=None: (saved.append((u, r)) or "conv-barge"),
+        )
+        with mock.patch("google.genai.Client", return_value=client), \
+                mock.patch.object(live, "IDLE_S", 0.25):
+            await v.start("button")
+            await asyncio.wait_for(barged_ready.wait(), 5)
+            await v.barge()
+            # Ensure scheduled caption timer was dropped and never emitted
+            await asyncio.sleep(0.05)
+            self.assertNotIn("jarvis_text", [e["event"] for e in events])
+            proceed_after_barge.set()
+            await asyncio.wait_for(v._task, 10)
+            # Also confirm calling stop() then starting a fresh session resets _barged
+            await v.stop()
+            self.assertTrue(v._barged)
+
+        self.assertIn({"type": "speaker_flush"}, pushed)
+        names = [e["event"] for e in events]
+        self.assertIn("interrupted", names)
+        self.assertIn("live_idle", names)
+        self.assertEqual(v.turns, 2)
+        self.assertEqual(saved[0], ("tell me a story", "Here is a very long story ..."))
+        self.assertEqual(saved[1], ("what is two plus two", "Four."))
+        self.assertNotIn("error", names)
+
+    async def test_audio_settings_persist_and_voice_devices_endpoint_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, svc = _make_backend_app(td)
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    r_dev = await client.get("/api/voice/devices")
+                    self.assertEqual(r_dev.status_code, 200)
+                    self.assertEqual(r_dev.json(), {"inputs": [], "outputs": [], "input": "", "output": ""})
+
+                    called: list[tuple[str, dict]] = []
+
+                    async def fake_call(action: str, args: dict | None = None, timeout: float = 20.0):
+                        called.append((action, dict(args or {})))
+                        if action == "audio_devices":
+                            return {"inputs": ["Studio Mic"], "outputs": ["Headphones"], "input": "Studio Mic", "output": "Headphones"}
+                        return {"ok": True}
+
+                    svc.bridge.call = fake_call  # type: ignore[assignment]
+                    svc.bridge.attach(object(), {})  # type: ignore[arg-type] - simulate active agent socket
+                    r_put = await client.put("/api/settings", json={
+                        "voice_barge_in": False,
+                        "audio_input_device": "Studio Mic",
+                        "audio_output_device": "Headphones",
+                    })
+                    self.assertEqual(r_put.status_code, 200)
+                    body = r_put.json()
+                    self.assertFalse(body["voice_barge_in"])
+                    self.assertEqual(body["audio_input_device"], "Studio Mic")
+                    self.assertEqual(body["audio_output_device"], "Headphones")
+                    self.assertIn(("audio_config", {
+                        "barge_in": False,
+                        "input_device": "Studio Mic",
+                        "output_device": "Headphones",
+                    }), called)
+
+                    r_dev2 = await client.get("/api/voice/devices")
+                    self.assertEqual(r_dev2.status_code, 200)
+                    self.assertEqual(r_dev2.json()["inputs"], ["Studio Mic"])
+                    self.assertEqual(r_dev2.json()["outputs"], ["Headphones"])
+            finally:
+                svc.db.close()
+
+
+class Phase10TurnSyncAndTraceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_config_enables_context_window_compression_with_fallback(self) -> None:
+        async def noop(*_a, **_k):
+            return {}
+
+        v = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=noop,
+            call_agent=noop,
+            emit=lambda _e: None,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda *_a: "conv",
+        )
+        cfg = v._config(types, voice=True, resume=False, steady=True)
+        self.assertIsNotNone(cfg.context_window_compression)
+        self.assertIsNotNone(cfg.context_window_compression.sliding_window)
+
+    async def test_sleep_ask_flow_nonblocking_topic_switch_and_expiry(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": td}):
+            from jarvis_common import voice_trace
+
+            voice_trace.close_trace_handlers()
+            app, svc = _make_backend_app(td)
+            try:
+                executed: list[str] = []
+
+                async def fake_call(action: str, args: dict | None = None, timeout: float = 20.0):
+                    executed.append(action)
+                    return {"sleeping": True}
+
+                svc.bridge.call = fake_call  # type: ignore[assignment]
+                # Turn 0: user says "make the system sleep" -> `ask` without blocking, emits voice_confirm
+                svc.live.turns = 0
+                svc.live.heard = "make the system sleep"
+                r1 = await svc.live.run_tool("sleep_pc", {})
+                self.assertFalse(r1["ok"])
+                self.assertTrue(r1.get("needs_confirmation"))
+                self.assertEqual(executed, [])
+                self.assertTrue(any(e.get("event") == "voice_confirm" for e in svc.bridge.voice_events))
+
+                # Suppose user declines out loud on next turn
+                svc.live.turns = 1
+                svc.live.heard = "no cancel"
+                r_cancel = await svc.live.run_tool("sleep_pc", {})
+                self.assertFalse(r_cancel["ok"])
+                self.assertTrue(r_cancel.get("cancelled"))
+                self.assertEqual(executed, [])
+
+                # Ask again on Turn 1, then move on for 3 unrelated turns ("hello", etc.) -> expires automatically
+                svc.live.heard = "make the system sleep"
+                r2 = await svc.live.run_tool("sleep_pc", {})
+                self.assertTrue(r2.get("needs_confirmation"))
+                svc.live.turns = 4  # 3 turns later: old pending sleep ask must be expired
+                svc.live.heard = "yes okay"
+                r_expired = await svc.live.run_tool("sleep_pc", {})
+                self.assertTrue(r_expired.get("needs_confirmation"))
+                self.assertEqual(executed, [])
+
+                # Confirm right on Turn 5 -> runs once
+                svc.live.turns = 5
+                svc.live.heard = "yes do it"
+                r_ok = await svc.live.run_tool("sleep_pc", {})
+                self.assertTrue(r_ok["ok"])
+                self.assertEqual(executed, ["sleep_pc"])
+
+                # Verify merged trace via /api/voice/trace and resolve_log_paths("voice_trace")
+                voice_trace.trace_event("agent", "mic_speech_start", turn_id=1, data={"mic_rms": 1200.0})
+                from jarvis_common import logs
+
+                paths = logs.resolve_log_paths("voice_trace")
+                self.assertEqual(len(paths), 2)
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    tr = await client.get("/api/voice/trace?n=50")
+                    self.assertEqual(tr.status_code, 200)
+                    evs = tr.json()["events"]
+                    stages = [e["stage"] for e in evs]
+                    self.assertIn("permission_wait_start", stages)
+                    self.assertIn("permission_wait_end", stages)
+                    self.assertIn("mic_speech_start", stages)
+                    self.assertIn("backend", [e["component"] for e in evs])
+                    self.assertIn("agent", [e["component"] for e in evs])
+            finally:
+                voice_trace.close_trace_handlers()
+                svc.db.close()
+
+    async def test_barge_cancels_slow_tool_and_discards_stale_response_then_answers_hello(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": td}):
+            from jarvis_common import voice_trace
+
+            voice_trace.close_trace_handlers()
+            tool_started = asyncio.Event()
+            release_tool = asyncio.Event()
+
+            async def release_wait():
+                await asyncio.wait_for(tool_started.wait(), 5)
+                # While slow tool is blocked, barge fires immediately without deadlock!
+                await v.barge()
+                release_tool.set()
+
+            session = _ActionSession([
+                _content(input_transcription=types.Transcription(text="make the system sleep")),
+                types.LiveServerMessage(
+                    tool_call=types.LiveServerToolCall(
+                        function_calls=[types.FunctionCall(id="t1", name="slow_tool", args={})]
+                    )
+                ),
+                release_wait,
+                # Subsequent turn ("hello") still gets matched and answered promptly
+                _content(input_transcription=types.Transcription(text="hello")),
+                _content(output_transcription=types.Transcription(text="Hello sir, how can I help?")),
+                _content(turn_complete=True),
+            ])
+            connect = _ConnectPool([session])
+            client = pytypes.SimpleNamespace(
+                aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+                models=pytypes.SimpleNamespace(list=lambda: []),
+            )
+            events, saved = [], []
+
+            async def push(_m):
+                return None
+
+            async def call(*_a, **_k):
+                return {}
+
+            async def slow_tool(_name: str, _args: dict):
+                tool_started.set()
+                await asyncio.wait_for(release_tool.wait(), 5)
+                return {"ok": True}
+
+            v = live.LiveVoice(
+                api_key=lambda: "k",
+                push_agent=push,
+                call_agent=call,
+                emit=events.append,
+                system_prompt=lambda: "",
+                tools=[{"name": "slow_tool", "description": "Slow", "parameters": {"type": "object", "properties": {}}}],
+                run_tool=slow_tool,
+                save_turn=lambda c, u, r, label=None: (saved.append((u, r)) or "conv-sync"),
+            )
+            try:
+                with mock.patch("google.genai.Client", return_value=client), mock.patch.object(live, "IDLE_S", 0.25):
+                    await v.start("button")
+                    await asyncio.wait_for(v._task, 10)
+                # Superseded slow tool response was discarded, never sent late into turn 2!
+                self.assertEqual(session.tool_responses, [])
+                self.assertTrue(any("Hello sir, how can I help?" in r for _u, r in saved))
+                trace_evs = voice_trace.read_voice_trace(100)
+                self.assertIn("stale_event_discarded", [e["stage"] for e in trace_evs])
+            finally:
+                voice_trace.close_trace_handlers()
+
+
+class Phase105ReconnectAndSendTests(unittest.IsolatedAsyncioTestCase):
+    async def test_per_turn_receive_break_on_tool_turn_stays_connected_and_delivers_answer(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": td}):
+            from jarvis_common import voice_trace
+
+            voice_trace.close_trace_handlers()
+            # Mimics real google-genai AsyncSession.receive(): yields Turn 1 up to turn_complete and exits iterator;
+            # second receive() call on SAME connection delivers Turn 2 spoken response cleanly.
+            turns_batches = [
+                [
+                    _content(input_transcription=types.Transcription(text="What are you up to?")),
+                    types.LiveServerMessage(
+                        tool_call=types.LiveServerToolCall(
+                            function_calls=[types.FunctionCall(id="c1", name="calendar_events", args={})]
+                        )
+                    ),
+                    _content(turn_complete=True),
+                ],
+                [
+                    _content(output_transcription=types.Transcription(text="Just checking your calendar, sir.")),
+                    _audio_msg(9600),
+                    _content(turn_complete=True),
+                ],
+            ]
+
+            class PerTurnSession:
+                def __init__(self) -> None:
+                    self.sent_audio: list[bytes] = []
+                    self.tool_responses: list = []
+
+                async def send_realtime_input(self, audio=None, text=None) -> None:
+                    if audio is not None:
+                        self.sent_audio.append(audio.data)
+
+                async def send_tool_response(self, function_responses=None, **_) -> None:
+                    self.tool_responses.append(function_responses)
+
+                async def receive(self):
+                    if turns_batches:
+                        for item in turns_batches.pop(0):
+                            await asyncio.sleep(0.005)
+                            yield item
+                        return
+                    await asyncio.sleep(3600)
+
+            session = PerTurnSession()
+            connect = _ConnectPool([session])
+            client = pytypes.SimpleNamespace(
+                aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+                models=pytypes.SimpleNamespace(list=lambda: []),
+            )
+            events, saved, call_args = [], [], []
+
+            async def push(_m):
+                return None
+
+            async def call(action: str, args: dict | None = None, **_k):
+                call_args.append((action, dict(args or {})))
+                return {}
+
+            v = live.LiveVoice(
+                api_key=lambda: "k",
+                push_agent=push,
+                call_agent=call,
+                emit=events.append,
+                system_prompt=lambda: "",
+                tools=[{"name": "calendar_events", "description": "Calendar", "parameters": {"type": "object", "properties": {}}}],
+                run_tool=lambda _n, _a: asyncio.sleep(0.01, result={"ok": True, "events": []}),
+                save_turn=lambda c, u, r, label=None: (saved.append((u, r)) or "conv-perturn"),
+            )
+            try:
+                with mock.patch("google.genai.Client", return_value=client), mock.patch.object(live, "IDLE_S", 0.35):
+                    await v.start("button")
+                    await asyncio.wait_for(v._task, 10)
+                # Zero premature reconnects on the same open session!
+                self.assertEqual(len(connect.configs), 1)
+                self.assertEqual(len(session.tool_responses), 1)
+                self.assertTrue(any("Just checking your calendar, sir." in r for _u, r in saved))
+                ev_names = [e["event"] for e in events]
+                self.assertIn("live_tool", ev_names)
+                self.assertIn("live_thinking", ev_names)
+                self.assertIn("live_idle", ev_names)
+                mic_on_call = next(a for act, a in call_args if act == "live_mic" and a.get("on") is True)
+                self.assertTrue(bool(mic_on_call.get("session_id")))
+                trace_stages = [e["stage"] for e in voice_trace.read_voice_trace(100)]
+                self.assertNotIn("live_session_reconnect", trace_stages)
+            finally:
+                voice_trace.close_trace_handlers()
+
+    async def test_send_coalescing_and_timeout_recovery(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": td}):
+            from jarvis_common import voice_trace
+
+            voice_trace.close_trace_handlers()
+            sent_packets: list[bytes] = []
+            send_calls = 0
+
+            class StallThenRecoverSession:
+                def __init__(self, should_stall: bool) -> None:
+                    self.should_stall = should_stall
+                    self.tool_responses: list = []
+
+                async def send_realtime_input(self, audio=None, text=None) -> None:
+                    nonlocal send_calls
+                    if audio is not None:
+                        send_calls += 1
+                        if self.should_stall:
+                            await asyncio.sleep(5.0)
+                        sent_packets.append(audio.data)
+
+                async def send_tool_response(self, **_k) -> None:
+                    return None
+
+                async def receive(self):
+                    if self.should_stall:
+                        await asyncio.sleep(5.0)
+                    yield _content(output_transcription=types.Transcription(text="Recovered."))
+                    yield _content(turn_complete=True)
+                    await asyncio.sleep(3600)
+
+            s1 = StallThenRecoverSession(should_stall=True)
+            s2 = StallThenRecoverSession(should_stall=False)
+            connect = _ConnectPool([s1, s2])
+            client = pytypes.SimpleNamespace(
+                aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+                models=pytypes.SimpleNamespace(list=lambda: []),
+            )
+            events, saved = [], []
+
+            async def push(_m):
+                return None
+
+            async def call(*_a, **_k):
+                return {}
+
+            v = live.LiveVoice(
+                api_key=lambda: "k",
+                push_agent=push,
+                call_agent=call,
+                emit=events.append,
+                system_prompt=lambda: "",
+                tools=[],
+                run_tool=None,
+                save_turn=lambda c, u, r, label=None: (saved.append(r) or "conv-coalesce"),
+            )
+            orig_wait_for = asyncio.wait_for
+
+            async def fast_wait_for(coro, timeout):
+                # Shorten only send_realtime_input 3.0s timeout during test so suite finishes quickly
+                return await orig_wait_for(coro, 0.15 if timeout == 3.0 else timeout)
+
+            try:
+                with mock.patch("google.genai.Client", return_value=client), \
+                        mock.patch.object(live, "IDLE_S", 0.3), \
+                        mock.patch("jarvis_backend.live.asyncio.wait_for", side_effect=fast_wait_for):
+                    await v.start("button")
+                    # Feed three 20 ms chunks immediately so they coalesce, stalling on first connection then recovering
+                    b64 = base64.b64encode(b"\x01\x00" * 320).decode()
+                    for _ in range(3):
+                        v.feed(b64)
+                    await asyncio.sleep(0.25)
+                    for _ in range(3):
+                        v.feed(b64)
+                    await asyncio.wait_for(v._task, 10)
+                self.assertEqual(len(connect.configs), 2)
+                self.assertIn("Recovered.", saved)
+                self.assertTrue(any(len(p) >= 1280 for p in sent_packets), f"expected coalesced packets, got {[len(p) for p in sent_packets]}")
+                stages = [e["stage"] for e in voice_trace.read_voice_trace(100)]
+                self.assertIn("send_stalled", stages)
+            finally:
+                voice_trace.close_trace_handlers()
+
+
+class ArchitectureFSMAndSettingsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_voice_session_fsm_transitions_epoch_fencing_and_interrupt_source(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": td}):
+            from jarvis_common import voice_trace
+
+            voice_trace.close_trace_handlers()
+            barge_gate = asyncio.Event()
+            proceed = asyncio.Event()
+
+            async def pause_mid_reply():
+                barge_gate.set()
+                await asyncio.wait_for(proceed.wait(), 5)
+
+            session = _ActionSession([
+                _content(input_transcription=types.Transcription(text="Check system")),
+                types.LiveServerMessage(
+                    tool_call=types.LiveServerToolCall(
+                        function_calls=[types.FunctionCall(id="tc1", name="ask_tool", args={})]
+                    )
+                ),
+                _content(turn_complete=True),
+                _audio_msg(48000),  # queue 1.0s playback first so caption delays until barge cancels it
+                _content(output_transcription=types.Transcription(text="Confirming action now.")),
+                pause_mid_reply,
+                _content(turn_complete=True),
+            ])
+            connect = _ConnectPool([session])
+            client = pytypes.SimpleNamespace(
+                aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+                models=pytypes.SimpleNamespace(list=lambda: []),
+            )
+            events, pushed = [], []
+
+            async def push(m: dict):
+                pushed.append(m)
+
+            async def call(*_a, **_k):
+                return {}
+
+            async def ask_tool(_n: str, _a: dict):
+                return {"ok": False, "needs_confirmation": True, "error": "Ask user"}
+
+            v = live.LiveVoice(
+                api_key=lambda: "k",
+                push_agent=push,
+                call_agent=call,
+                emit=events.append,
+                system_prompt=lambda: "",
+                tools=[{"name": "ask_tool", "description": "Ask", "parameters": {"type": "object", "properties": {}}}],
+                run_tool=ask_tool,
+                save_turn=lambda c, u, r, label=None: "conv-fsm",
+            )
+            try:
+                with mock.patch("google.genai.Client", return_value=client), mock.patch.object(live, "IDLE_S", 0.25):
+                    await v.start("button")
+                    await asyncio.wait_for(barge_gate.wait(), 5)
+                    pre_epoch = v.fsm.epoch
+                    await v.barge(source="spoken_stop_word")
+                    self.assertGreater(v.fsm.epoch, pre_epoch)
+                    self.assertEqual(v.fsm.last_interrupt_source, "spoken_stop_word")
+                    await asyncio.sleep(0.04)
+                    # Caption scheduled on old epoch must have been discarded cleanly
+                    self.assertNotIn("jarvis_text", [e["event"] for e in events])
+                    proceed.set()
+                    await asyncio.wait_for(v._task, 10)
+
+                fsm_states = [e.get("fsm_state") for e in events if e.get("fsm_state")]
+                for expected in ("CONNECTING", "LISTENING", "WORKING", "AWAITING_CONFIRMATION", "SPEAKING", "FLUSHING", "IDLE"):
+                    self.assertIn(expected, fsm_states)
+                interrupted_ev = next(e for e in events if e.get("event") == "interrupted")
+                self.assertEqual(interrupted_ev.get("interrupt_source"), "spoken_stop_word")
+                speaker_msgs = [p for p in pushed if p.get("type") == "speaker"]
+                self.assertTrue(all("epoch" in p and p["epoch"] == p["gen"] for p in speaker_msgs))
+                trace_evs = voice_trace.read_voice_trace(200)
+                stages = [e["stage"] for e in trace_evs]
+                self.assertIn("fsm_transition", stages)
+                self.assertEqual(v.fsm.state, live.VoiceState.IDLE)
+            finally:
+                voice_trace.close_trace_handlers()
+
+    async def test_barge_in_mode_persists_syncs_and_maps_voice_barge_in(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, svc = _make_backend_app(td)
+            try:
+                called: list[tuple[str, dict]] = []
+
+                async def fake_call(action: str, args: dict | None = None, timeout: float = 20.0):
+                    called.append((action, dict(args or {})))
+                    return {"ok": True}
+
+                svc.bridge.call = fake_call  # type: ignore[assignment]
+                svc.bridge.attach(object(), {})  # type: ignore[arg-type]
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    r1 = await client.put("/api/settings", json={"barge_in_mode": "conservative"})
+                    self.assertEqual(r1.status_code, 200)
+                    b1 = r1.json()
+                    self.assertEqual(b1["barge_in_mode"], "conservative")
+                    self.assertTrue(b1["voice_barge_in"])
+                    self.assertEqual(called[-1][0], "audio_config")
+                    self.assertEqual(called[-1][1]["barge_in_mode"], "conservative")
+
+                    r2 = await client.put("/api/settings", json={"barge_in_mode": "manual"})
+                    self.assertEqual(r2.status_code, 200)
+                    self.assertEqual(r2.json()["barge_in_mode"], "manual")
+                    self.assertFalse(r2.json()["voice_barge_in"])
+
+                    r3 = await client.put("/api/settings", json={"voice_barge_in": True})
+                    self.assertEqual(r3.status_code, 200)
+                    self.assertEqual(r3.json()["barge_in_mode"], "auto")
+                    self.assertTrue(r3.json()["voice_barge_in"])
+            finally:
+                svc.db.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

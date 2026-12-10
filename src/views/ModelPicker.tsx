@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { CpuChipIcon } from "../components/Icons";
 import { ModelStatus, getModelStatus, putSettings, testModel } from "../api";
 import type { Connection } from "../shell";
 
@@ -55,7 +56,7 @@ export default function ModelPicker({ conn, onChanged }: { conn: Connection | nu
   return (
     <div className="model-picker" ref={box}>
       <button className="model-btn" onClick={() => setOpen((o) => !o)} title="The model JARVIS thinks with" aria-expanded={open}>
-        <span className="model-glyph" aria-hidden>◈</span>
+        <span className="model-glyph"><CpuChipIcon size={14} /></span>
         {current ? short(current) : "model"}
       </button>
       {open && (

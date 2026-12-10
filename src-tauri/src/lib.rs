@@ -1,4 +1,4 @@
-mod supervisor;
+﻿mod supervisor;
 
 use std::sync::Arc;
 use supervisor::{ConnInfo, Status, Supervisor};
@@ -6,8 +6,6 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
-/// Until the Settings screen exists, closing the window quits the app (and
-/// stops the backend and agent). The tray menu still offers Show / Quit.
 const CLOSE_TO_TRAY: bool = false;
 
 #[tauri::command]
@@ -33,18 +31,70 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-pub fn run() {
-    let sup = Arc::new(Supervisor::new());
-    let sup_for_setup = sup.clone();
-    let sup_for_exit = sup.clone();
+/// Display a visible error for a packaging/GUI build and exit.
+///
+/// - On Windows: `MessageBoxW` is always visible, even when the binary was
+///   built with `#![windows_subsystem = "windows"]` (no console window).
+/// - On other platforms: stderr is sufficient.
+fn show_lock_error_and_exit(msg: &str) -> ! {
+    eprintln!("JARVIS: {}", msg);
 
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        unsafe {
+            let title: Vec<u16> = OsStr::new("JARVIS – Already Running")
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let body = format!(
+                "{}\n\nOnly one JARVIS instance can run per data directory.\n\
+                 If this appears in error, delete:\n  %LOCALAPPDATA%\\JARVIS\\instance.lock",
+                msg
+            );
+            let body_wide: Vec<u16> = OsStr::new(&body)
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            MessageBoxW(
+                std::ptr::null_mut(),
+                body_wide.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+
+    std::process::exit(1);
+}
+
+pub fn run() {
+    // ORDER MATTERS: build the Tauri runtime first so that
+    // tauri_plugin_single_instance can intercept a duplicate launch (the
+    // common double-click case) and focus the existing window without ever
+    // touching the lock or the backend.  The instance lock is acquired inside
+    // .setup() which runs after plugin initialisation but before the supervisor
+    // thread starts.  Any case the plugin does not handle (bypassed, crashed
+    // primary, different data dir, etc.) hits the lock in setup() and shows
+    // the MessageBox before the tray or backend exist.
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // A second launch of the same exe: just focus the existing window.
             show_main(app);
         }))
-        .manage(sup)
         .invoke_handler(tauri::generate_handler![get_status, get_connection, restart_services])
-        .setup(move |app| {
+        .setup(|app| {
+            // Acquire the data-dir instance lock BEFORE the supervisor thread,
+            // before runtime.json deletion, and before any backend spawn.
+            let sup = match Supervisor::new() {
+                Ok(s) => Arc::new(s),
+                Err(msg) => show_lock_error_and_exit(&msg),
+            };
+            // Store in managed state so RunEvent::Exit can retrieve it.
+            app.manage(sup.clone());
+
             let show = MenuItem::with_id(app, "show", "Show JARVIS", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit JARVIS", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
@@ -72,7 +122,10 @@ pub fn run() {
             }
             tray.build(app)?;
 
-            sup_for_setup.start(app.handle().clone());
+            // Supervisor::start() spawns the background thread.  The supervisor
+            // (and therefore the InstanceLock) lives in managed state for the
+            // full application lifetime.
+            sup.start(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -85,9 +138,13 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("failed to build the JARVIS application")
-        .run(move |_app, event| {
+        .run(|app, event| {
             if let RunEvent::Exit = event {
-                sup_for_exit.shutdown();
+                // Retrieve the supervisor from managed state and shut it down.
+                // This kills the backend/agent cleanly before the OS drops the lock.
+                if let Some(sup) = app.try_state::<Arc<Supervisor>>() {
+                    sup.shutdown();
+                }
             }
         });
 }

@@ -99,12 +99,19 @@ class Reminders:
         rid = self._insert(label, time.time() + seconds, "timer")
         return {"id": rid, "timer": _duration(seconds), "label": label, "rings_at": _clock(time.time() + seconds)}
 
-    def pending(self) -> list[dict[str, Any]]:
-        rows = self.db.all("SELECT * FROM reminders WHERE status='pending' ORDER BY due_at")
+    def pending(self, within_s: float | None = None) -> list[dict[str, Any]]:
+        """Pending reminders, soonest first. within_s: only those due within that window (the chat
+        context asks for the next two hours; anything still pending past its time is still included)."""
+        sql, args = "SELECT * FROM reminders WHERE status='pending'", []
+        if within_s is not None:
+            sql += " AND due_at <= ?"
+            args.append(time.time() + within_s)
+        rows = self.db.all(sql + " ORDER BY due_at", args)
         out = []
         for r in rows:
             item = {"id": r["id"], "kind": r.get("kind") or "reminder", "text": r["text"],
-                    "due": datetime.fromtimestamp(r["due_at"]).strftime("%a %d %b %H:%M")}
+                    "due": datetime.fromtimestamp(r["due_at"]).strftime("%a %d %b %H:%M"),
+                    "due_at": r["due_at"]}
             if item["kind"] == "timer":
                 item["left"] = _duration(max(0.0, r["due_at"] - time.time()))
             out.append(item)
@@ -144,7 +151,9 @@ class Reminders:
                     log.warning("could not mention missed reminders yet: %s", e)
                     await asyncio.sleep(10)
                     continue  # keep them for the next pass; don't also try them one by one as if just due
-            due = self.db.all("SELECT * FROM reminders WHERE status='pending' AND due_at <= ?", [time.time()])
+            now = time.time()
+            upcoming = self.db.all("SELECT * FROM reminders WHERE status='pending' AND due_at <= ?", [now + 15])
+            due = [r for r in upcoming if r["due_at"] <= now]
             for r in due:
                 try:
                     await self.bridge.call("speak", {"text": spoken(r), "queue": True}, timeout=20)
@@ -152,5 +161,4 @@ class Reminders:
                     log.info("reminder delivered", extra={"fields": {"id": r["id"], "kind": r.get("kind")}})
                 except (AgentUnavailable, AgentError) as e:
                     log.warning("reminder %s not delivered yet: %s", r["id"], e)
-            await asyncio.sleep(2 if any((r.get("kind") == "timer") for r in self.db.all(
-                "SELECT kind FROM reminders WHERE status='pending' AND due_at <= ?", [time.time() + 15])) else 10)
+            await asyncio.sleep(2 if any(r.get("kind") == "timer" for r in upcoming) else 10)

@@ -81,12 +81,10 @@ def _presence() -> dict:
     if _meter is None:
         _meter = win.PlaybackMeter()
     out = {"idle_s": round(idle, 1) if idle is not None else None, "locked": bool(locked), "audio_playing": _meter.peak() > 0.02}
-    try:  # the app the user is looking at (behind JARVIS if JARVIS is in front), for "this file" / "that page"
-        from .uictl import _windows
-
-        front = next((w for w in _windows() if not w["jarvis"] and not w["minimized"]), None)
+    try:  # lightweight top-window lookup stops at the first non-JARVIS window
+        front = win.top_foreground_app()
         if front:
-            out.update(front_app=front["app"], front_title=front["title"][:120])
+            out.update(front)
     except Exception:  # noqa: BLE001 - optional
         pass
     return out
@@ -172,10 +170,10 @@ async def _session(url: str, token: str, log: logging.Logger) -> None:
             async for raw in ws:
                 msg = json.loads(raw)
                 if msg.get("type") == "speaker":
-                    live.play(msg.get("pcm", ""))
+                    live.play(msg.get("pcm", ""), gen=msg.get("gen"), turn_id=msg.get("turn_id"))
                     continue
                 if msg.get("type") == "speaker_flush":
-                    live.flush()
+                    live.flush(reason=str(msg.get("reason") or "flush"), min_gen=msg.get("gen"))
                     continue
                 if msg.get("type") == "call":
                     t = asyncio.create_task(_handle_call(ws, msg, log))

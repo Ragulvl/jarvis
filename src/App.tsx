@@ -1,10 +1,12 @@
-import { ReactNode, useCallback, useEffect, useState } from "react";
+import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { CloseIcon, CustomizeIcon, GlobeIcon, HistoryIcon, MemoryIcon, PlusIcon, SettingsIcon, SystemIcon } from "./components/Icons";
 import Reactor from "./Reactor";
 import type { Activity } from "./fx/activity";
 import { useTelemetry } from "./telemetry";
 import { setTheme } from "./theme";
 import { Connection, Overall, ShellStatus, getConnection, getStatus, insideShell, onStatus } from "./shell";
 import { BROWSER_TOOLS, Quota, VoiceEvent, getQuota, getSettings, getVoiceEvents, getVoiceSeq, startBriefing, stopSpeaking, toggleBrowserPanel } from "./api";
+import EmergencyStop from "./components/EmergencyStop";
 import TaskPanel from "./views/TaskPanel";
 import ModelPicker from "./views/ModelPicker";
 import Onboarding from "./views/Onboarding";
@@ -36,21 +38,11 @@ const COLOR: Record<Overall, string> = {
 };
 
 const ICONS: Record<Exclude<Drawer, null>, ReactNode> = {
-  history: <path d="M4 6h16M4 12h10M4 18h13" />,
-  memory: (
-    <>
-      <circle cx="12" cy="12" r="3" />
-      <path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3" />
-    </>
-  ),
-  customize: <path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1M15 4v4M9 10v4M17 16v4" />,
-  system: <path d="M3 12h4l3-8 4 16 3-8h4" />,
-  settings: (
-    <>
-      <circle cx="12" cy="12" r="3.2" />
-      <path d="M12 2.5v3M12 18.5v3M4.2 6.5l2.6 1.5M17.2 16l2.6 1.5M4.2 17.5l2.6-1.5M17.2 8l2.6-1.5" />
-    </>
-  ),
+  history: <HistoryIcon size={19} />,
+  memory: <MemoryIcon size={19} />,
+  customize: <CustomizeIcon size={19} />,
+  system: <SystemIcon size={19} />,
+  settings: <SettingsIcon size={19} />,
 };
 
 const TITLES: Record<Exclude<Drawer, null>, string> = {
@@ -85,17 +77,34 @@ const kilo = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ?
 function QuotaStrip({ conn, activity }: { conn: Connection | null; activity: Activity }) {
   const [q, setQ] = useState<Quota | null>(null);
   const [open, setOpen] = useState(false);
+  const lastJson = useRef("");
   const busy = activity === "thinking" || activity === "speaking";
 
   useEffect(() => {
     if (!conn) return;
     let alive = true;
-    const load = () => getQuota(conn).then((v) => alive && setQ(v)).catch(() => {});
-    load();
-    const id = window.setInterval(load, busy ? 5000 : 30000);
+    const load = (force = false) => {
+      if (!alive || (document.hidden && !force)) return;
+      getQuota(conn)
+        .then((v) => {
+          if (!alive) return;
+          const raw = JSON.stringify(v);
+          if (raw === lastJson.current) return;
+          lastJson.current = raw;
+          setQ(v);
+        })
+        .catch(() => {});
+    };
+    const onVis = () => {
+      if (!document.hidden) load(true);
+    };
+    load(true);
+    const id = window.setInterval(() => load(false), busy ? 5000 : 30000);
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [conn, busy]);
 
@@ -138,7 +147,20 @@ function QuotaStrip({ conn, activity }: { conn: Connection | null; activity: Act
   );
 }
 
-export type VoiceState = "off" | "listening" | "transcribing" | "speaking" | "connecting" | "live";
+export type VoiceState = "off" | "listening" | "transcribing" | "thinking" | "working" | "awaiting_confirm" | "reconnecting" | "speaking" | "connecting" | "live";
+
+const FSM_TO_VOICE: Record<string, VoiceState> = {
+  IDLE: "off",
+  CONNECTING: "connecting",
+  RECONNECTING: "reconnecting",
+  LISTENING: "live",
+  THINKING: "thinking",
+  WORKING: "working",
+  AWAITING_CONFIRMATION: "awaiting_confirm",
+  SPEAKING: "speaking",
+  FLUSHING: "live",
+  STOPPING: "off",
+};
 
 const SPEAKING_CPS = 15; // live voice speaks about this many characters a second
 
@@ -224,6 +246,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
     if (!conn) return;
     const ctrl = new AbortController();
     let after = -1;
+    let inLive = false;
     const put = (s: VoiceState) => {
       setState(s);
       onState(s);
@@ -273,45 +296,85 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
             put("off");
             window.dispatchEvent(new CustomEvent("jarvis:voice-text", { detail: e.text }));
           } else if (e.event === "emergency_stop") {
+            inLive = false;
             setCaption("");
             subs.show("");
             setNote("Stopped everything");
             put("off");
           } else if (e.event === "idle") {
+            inLive = false;
             setCaption("");
             subs.show("");
             if (e.reason && e.reason !== "spoken" && e.reason !== "interrupted") setNote(e.reason);
             put("off");
-          } else if (e.event === "live_connecting") {
+          } else if (e.event === "interrupted" || e.event === "barge") {
             setCaption("");
             subs.show("");
+            put(inLive ? (FSM_TO_VOICE[e.fsm_state ?? ""] ?? "live") : "off");
+          } else if (e.event === "live_connecting") {
+            inLive = true;
+            const reconnecting = e.origin === "reconnect" || e.fsm_state === "RECONNECTING";
+            const msg = reconnecting ? "Reconnecting…" : "";
+            setCaption(msg);
+            subs.show(msg);
             setNote(null);
-            put("connecting");
-          } else if (e.event === "live_start") put("live");
-          else if (e.event === "user_text" && e.text) {
+            put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? (reconnecting ? "reconnecting" : "connecting"));
+          } else if (e.event === "live_start") {
+            inLive = true;
+            put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? "live");
+          } else if (e.event === "live_thinking") {
+            if (inLive) {
+              setCaption("Thinking…");
+              subs.show("Thinking…");
+              put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? "thinking");
+            }
+          } else if (e.event === "live_speaking") {
+            if (inLive) put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? "speaking");
+          } else if (e.event === "live_state") {
+            if (inLive && e.fsm_state && FSM_TO_VOICE[e.fsm_state]) {
+              put(FSM_TO_VOICE[e.fsm_state]);
+            }
+          } else if (e.event === "voice_confirm" && e.question) {
+            const promptText = `Confirm: ${e.question} (say Yes or Cancel)`;
+            setCaption(promptText);
+            subs.show(promptText);
+            if (inLive) put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? "awaiting_confirm");
+          } else if (e.event === "user_text" && e.text) {
             setCaption(`You: ${e.text}`);
             subs.show(`You: ${e.text}`);
-            put("live");
+            if (inLive) put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? "live");
           } else if (e.event === "jarvis_text" && e.text) {
             // live voice: the reply so far, sent as its audio starts playing; new words are revealed at speaking pace
+            if (!inLive) continue;
             subs.follow(e.text);
             setCaption(e.text);
-            put("speaking");
+            put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? "speaking");
           } else if (e.event === "live_tool") {
             if (e.tool && BROWSER_TOOLS[e.tool]) toggleBrowserPanel(BROWSER_TOOLS[e.tool] === "show");
             const working = `Working on it… (${(e.tool ?? "").replace(/_/g, " ")})`;
             setCaption(working);
             subs.show(working);
+            if (inLive) put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? "working");
           }
           else if (e.event === "live_turn" && e.conversation_id) {
             onTurn(e.conversation_id);
-            put("live");
+          } else if (e.event === "live_idle") {
+            if (e.conversation_id) onTurn(e.conversation_id);
+            if (e.fsm_state !== "AWAITING_CONFIRMATION") {
+              setCaption("");
+              subs.show("");
+            }
+            put(inLive ? (FSM_TO_VOICE[e.fsm_state ?? ""] ?? "live") : "off");
           } else if (e.event === "live_end") {
+            inLive = false;
             setCaption("");
             subs.show("");
             if (e.conversation_id) onTurn(e.conversation_id);
             put("off");
           } else if (e.event === "error") {
+            inLive = false;
+            setCaption("");
+            subs.show("");
             setNote(e.message ?? "voice error");
             put("off");
           }
@@ -331,11 +394,15 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
   }, [heard, note]);
 
   if (state === "off" && !heard && !note) return null;
-  const live = state === "connecting" || state === "live" || (state === "speaking" && !!caption);
+  const live = state === "connecting" || state === "reconnecting" || state === "thinking" || state === "working" || state === "awaiting_confirm" || state === "live" || (state === "speaking" && !!caption);
   const plain = live || state === "speaking"; // subtitles: just the words, no box
   const spoken = plain && subText ? nowSaying(subText) : "";
   const label =
     state === "connecting" ? "Connecting"
+    : state === "reconnecting" ? "Reconnecting…"
+    : state === "awaiting_confirm" ? (spoken || caption || "Awaiting confirmation…")
+    : state === "working" ? (spoken || caption || "Working…")
+    : state === "thinking" ? "Thinking…"
     : spoken ? spoken
     : state === "live" ? "Live · listening"
     : state === "listening" ? "Listening" : state === "transcribing" ? "Understanding" : "";  // speaking: only the words as they're said
@@ -369,8 +436,18 @@ export default function App() {
   const [activity, setActivity] = useState<Activity>("idle");
   const [conversation, setConversation] = useState<string | null>(null);
   const [historyVersion, setHistoryVersion] = useState(0);
-  const tel = useTelemetry(conn, "backend");
+  const tel = useTelemetry(conn, "backend", drawer === "system");
   const [wake, setWake] = useState(1);
+
+  useEffect(() => {
+    const syncVis = () => document.documentElement.classList.toggle("app-hidden", document.hidden);
+    syncVis();
+    document.addEventListener("visibilitychange", syncVis);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVis);
+      document.documentElement.classList.remove("app-hidden");
+    };
+  }, []);
   const [voice, setVoiceState] = useState<VoiceState>("off");
   const [reload, setReload] = useState(0);
   const onTurn = useCallback((id: string) => {
@@ -442,8 +519,8 @@ export default function App() {
   const overall: Overall = status?.overall ?? "starting";
   const baseActivity: Activity = overall === "failed" ? "offline" : overall !== "online" && activity === "idle" ? "thinking" : activity;
   const coreActivity: Activity =
-    voice === "listening" || voice === "live" ? "listening"
-    : voice === "transcribing" || voice === "connecting" ? "thinking"
+    voice === "listening" || voice === "live" || voice === "awaiting_confirm" ? "listening"
+    : voice === "transcribing" || voice === "connecting" || voice === "reconnecting" || voice === "thinking" || voice === "working" ? "thinking"
     : voice === "speaking" ? "speaking" : baseActivity;
   const s = tel.agent?.stats ?? {};
 
@@ -461,6 +538,7 @@ export default function App() {
           <span className="state">{LABEL[overall]}</span>
         </button>
         <div className="topbar-right">
+          <EmergencyStop conn={conn} />
           <div className="gauges" onClick={() => setDrawer("system")} role="button" tabIndex={0} aria-label="Open system details">
             <Gauge label="CPU" value={s.cpu_percent} />
             <Gauge label="RAM" value={s.ram_percent} />
@@ -474,11 +552,11 @@ export default function App() {
       <nav className="rail" aria-label="Panels">
         {(Object.keys(ICONS) as Exclude<Drawer, null>[]).map((d) => (
           <button key={d} className={drawer === d ? "on" : ""} onClick={() => setDrawer(drawer === d ? null : d)} aria-label={t(TITLES[d])}>
-            <svg viewBox="0 0 24 24">{ICONS[d]}</svg>
+            {ICONS[d]}
           </button>
         ))}
         <button className={browserOpen ? "on" : ""} onClick={() => setBrowserOpen((o) => !o)} aria-label={t("Browser")} title={t("JARVIS's browser")}>
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9s1.3-6.4 3.8-9z" /></svg>
+          <GlobeIcon size={19} />
         </button>
         <button
           className="rail-new"
@@ -489,7 +567,7 @@ export default function App() {
             setWake((w) => w + 1);
           }}
         >
-          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
+          <PlusIcon size={19} />
         </button>
       </nav>
 
@@ -519,7 +597,9 @@ export default function App() {
           <>
             <header className="drawer-head">
               <h2>{t(TITLES[drawer])}</h2>
-              <button className="close" onClick={() => setDrawer(null)} aria-label="Close panel">✕</button>
+              <button className="close" onClick={() => setDrawer(null)} aria-label="Close panel">
+                <CloseIcon size={16} />
+              </button>
             </header>
             <div className="drawer-body">
               {drawer === "history" && (

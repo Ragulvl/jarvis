@@ -17,6 +17,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocke
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from jarvis_common import logs, voice_trace
 from jarvis_common.paths import data_dir, logs_dir, runtime_file
 
 from . import __version__, gateway
@@ -50,6 +51,15 @@ log = logging.getLogger("jarvis.backend")
 def _write_runtime(port: int, token: str) -> None:
     """Publish port/token/pid atomically so the shell (or a second launch) can find us."""
     target = runtime_file()
+    # Stale-file detection: a leftover runtime.json must never block startup.
+    # If another live process claims the file (and it isn't us), note it, then replace the entry.
+    try:
+        prev = json.loads(target.read_text(encoding="utf-8"))
+        prev_pid = int(prev.get("pid") or 0)
+    except (OSError, ValueError):
+        prev_pid = 0
+    if prev_pid and prev_pid != os.getpid() and psutil.pid_exists(prev_pid):
+        log.warning("runtime.json is held by live pid %s; replacing it", prev_pid)
     tmp = target.with_suffix(".tmp")
     tmp.write_text(json.dumps({"port": port, "token": token, "pid": os.getpid()}), encoding="utf-8")
     os.replace(tmp, target)
@@ -156,10 +166,15 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
             _remove_runtime()
             log.info("backend stopped")
 
-    app = FastAPI(title="JARVIS backend", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="JARVIS backend", version=__version__, lifespan=lifespan,
+                  # The schema/docs pages would be served to anyone without a token; nothing uses them.
+                  docs_url=None, redoc_url=None, openapi_url=None)
     app.state.token = token
+    app.state.port = port
     app.state.bridge = bridge
     app.state.server = None  # set by __main__ once uvicorn.Server exists
+    services.port = port
+    app.state.services = services  # for the in-process API tests
 
     app.add_middleware(
         CORSMiddleware,
@@ -256,24 +271,43 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
 
     @app.get("/api/logs", dependencies=[Depends(require_auth)])
     async def logs_tail(file: str = "backend", n: int = 40) -> dict[str, Any]:
-        if file not in {"backend", "agent", "error", "automation"}:
+        if file not in {"backend", "agent", "error", "automation", "voice_trace"}:
             raise HTTPException(status_code=400, detail="Unknown log file.")
         n = max(1, min(n, 200))
-        path = logs_dir() / f"{file}.log"
-        if not path.exists():
+        if file == "voice_trace":
+            events = voice_trace.read_voice_trace(n)
+            lines = [
+                {
+                    "ts": e.get("ts_utc", ""),
+                    "level": str(e.get("component", "")).upper() or "INFO",
+                    "msg": f"[{e.get('stage')}] turn={e.get('turn_id', 0)} {json.dumps(e.get('data') or {}, ensure_ascii=False)}",
+                    **e,
+                }
+                for e in events
+            ]
+            return {"file": file, "lines": lines, "events": events}
+        paths = logs.resolve_log_paths(file)
+        if not paths:
             return {"file": file, "lines": []}
-        with path.open("rb") as f:
-            size = f.seek(0, 2)
-            f.seek(max(0, size - 65536))
-            text = f.read().decode("utf-8", "replace")
         out: list[dict[str, str]] = []
-        for line in [ln for ln in text.splitlines() if ln.strip()][-n:]:
-            try:
-                j = json.loads(line)
-                out.append({"ts": j.get("ts", ""), "level": j.get("level", "INFO"), "msg": j.get("msg", "")})
-            except ValueError:
-                out.append({"ts": "", "level": "INFO", "msg": line})
-        return {"file": file, "lines": out}
+        for path in paths:
+            with path.open("rb") as f:
+                size = f.seek(0, 2)
+                f.seek(max(0, size - 65536))
+                text = f.read().decode("utf-8", "replace")
+            for line in [ln for ln in text.splitlines() if ln.strip()][-n:]:
+                try:
+                    j = json.loads(line)
+                    out.append({"ts": j.get("ts", ""), "level": j.get("level", "INFO"), "msg": j.get("msg", "")})
+                except ValueError:
+                    out.append({"ts": "", "level": "INFO", "msg": line})
+        if len(paths) > 1:
+            out.sort(key=lambda r: r.get("ts", ""))
+        return {"file": file, "lines": out[-n:]}
+
+    @app.get("/api/voice/trace", dependencies=[Depends(require_auth)])
+    async def voice_trace_tail(n: int = 100) -> dict[str, Any]:
+        return await logs_tail(file="voice_trace", n=n)
 
     @app.post("/api/agent/ping", dependencies=[Depends(require_auth)])
     async def agent_ping() -> dict[str, Any]:
@@ -288,9 +322,24 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
         except Exception as e:  # noqa: BLE001
             bridge.voice_event({"type": "voice", "event": "error", "message": str(e)})
 
+    async def _sync_audio_cfg() -> None:
+        try:
+            raw_barge = settings.get("voice_barge_in")
+            await bridge.call("audio_config", {
+                "barge_in": True if raw_barge is None else bool(raw_barge),
+                "barge_in_mode": str(settings.get("barge_in_mode") or "auto"),
+                "input_device": str(settings.get("audio_input_device") or ""),
+                "output_device": str(settings.get("audio_output_device") or ""),
+            }, timeout=10)
+        except Exception:  # noqa: BLE001 - optional
+            pass
+
     async def _restore_voice() -> None:
-        """A restarted agent forgets that the wake word was on; turn it back on."""
+        """A restarted agent forgets voice settings and wake state; sync them cleanly."""
         await asyncio.sleep(1.0)
+        await _sync_audio_cfg()
+        if not settings.get("voice_enabled"):
+            return
         try:
             state = await bridge.call("voice_set", {"language": settings.get("language"), "enabled": True, "mode": services.voice_mode()}, timeout=30)
             log.info("voice restored", extra={"fields": {"enabled": state.get("enabled"), "missing": state.get("missing")}})
@@ -320,8 +369,7 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
             except Exception:  # noqa: BLE001 - old socket may already be dead
                 pass
         log.info("agent connected", extra={"fields": {"agent": bridge.info}})
-        if settings.get("voice_enabled"):
-            asyncio.create_task(_restore_voice())
+        asyncio.create_task(_restore_voice())
         try:
             while True:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=HEARTBEAT_TIMEOUT_S)
@@ -343,7 +391,8 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
                     if msg.get("event") == "wake" and services.live and services.voice_mode() == "live":
                         asyncio.create_task(_start_live("wake", (msg.get("text") or "").strip() or None))
                     elif msg.get("event") == "barge" and services.live:
-                        asyncio.create_task(services.live.barge())
+                        src = str(msg.get("source") or "agent_barge_in")
+                        asyncio.create_task(services.live.barge(source=src))
         except asyncio.TimeoutError:
             log.warning("agent heartbeat timed out; dropping connection")
         except WebSocketDisconnect:

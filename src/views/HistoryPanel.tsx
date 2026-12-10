@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { PencilIcon, PinIcon, PlusIcon, TrashIcon } from "../components/Icons";
 import { Conversation, deleteConversation, listConversations, patchConversation } from "../api";
 import type { Connection } from "../shell";
 
@@ -54,7 +55,7 @@ export default function HistoryPanel({
   return (
     <div className="history">
       <button className="newchat" onClick={() => onOpen(null)}>
-        <span>+</span> New conversation
+        <PlusIcon size={15} /> New conversation
       </button>
       <input className="search" placeholder="Search conversations" value={search} onChange={(e) => setSearch(e.target.value)} />
       {error && <p className="notice bad">{error}</p>}
@@ -84,15 +85,21 @@ export default function HistoryPanel({
               <>
                 <button className="conv" onClick={() => onOpen(c.id)} title={c.title}>
                   <span className="conv-title">
-                    {c.pinned ? <b className="pin">◆</b> : null}
+                    {c.pinned ? <span className="pin"><PinIcon size={12} /></span> : null}
                     {c.title}
                   </span>
                   <span className="conv-when">{ago(c.updated_at)}</span>
                 </button>
                 <span className="conv-actions">
-                  <button title={c.pinned ? "Unpin" : "Pin"} onClick={() => conn && act(() => patchConversation(conn, c.id, { pinned: !c.pinned }))}>◆</button>
-                  <button title="Rename" onClick={() => { setRenaming(c.id); setRenameText(c.title); }}>✎</button>
-                  <button title="Delete" onClick={() => setConfirmDelete(c.id)}>✕</button>
+                  <button title={c.pinned ? "Unpin" : "Pin"} aria-label={c.pinned ? "Unpin" : "Pin"} onClick={() => conn && act(() => patchConversation(conn, c.id, { pinned: !c.pinned }))}>
+                    <PinIcon size={13} />
+                  </button>
+                  <button title="Rename" aria-label="Rename" onClick={() => { setRenaming(c.id); setRenameText(c.title); }}>
+                    <PencilIcon size={13} />
+                  </button>
+                  <button title="Delete" aria-label="Delete" onClick={() => setConfirmDelete(c.id)}>
+                    <TrashIcon size={13} />
+                  </button>
                 </span>
               </>
             )}

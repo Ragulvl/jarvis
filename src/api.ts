@@ -1,6 +1,8 @@
 import type { Connection } from "./shell";
 
 export class ApiError extends Error {}
+/** The stream dropped before its terminal frame: the reply may be incomplete; resync rather than wait. */
+export class ConnectionLostError extends ApiError {}
 
 async function call<T>(conn: Connection, path: string, init: RequestInit = {}): Promise<T> {
   let res: Response;
@@ -28,6 +30,7 @@ export interface Settings {
   proactive_alerts: boolean;
   startup_briefing: boolean;
   full_control: boolean;
+  autonomy_level?: AutonomyLevel;
   presence_greetings: boolean;
   onboarded: boolean;
   followups: boolean;
@@ -43,6 +46,11 @@ export interface Settings {
   has_api_key: boolean;
   ready: boolean;
   voice_mode?: "live" | "local";
+  voice_barge_in?: boolean;
+  barge_in_mode?: BargeInMode;
+  audio_input_device?: string;
+  audio_output_device?: string;
+  embed_provider?: string;
   api_key_hint: string;
   providers_with_keys: string[];
   load_error: string | null;
@@ -65,14 +73,32 @@ export interface ModelInfo {
   kind: "chat" | "embed";
 }
 
-export type SettingsUpdate = Partial<Pick<Settings, "user_name" | "address" | "proactive_alerts" | "startup_briefing" | "full_control" | "permissions" | "presence_greetings" | "followups" | "onboarded" | "instructions" | "language" | "theme" | "calendar_outlook" | "provider" | "base_url" | "chat_model" | "embed_model">> & {
+export type SettingsUpdate = Partial<Pick<Settings, "user_name" | "address" | "proactive_alerts" | "startup_briefing" | "full_control" | "autonomy_level" | "permissions" | "presence_greetings" | "followups" | "onboarded" | "instructions" | "language" | "theme" | "calendar_outlook" | "provider" | "base_url" | "chat_model" | "embed_model" | "embed_provider" | "voice_barge_in" | "barge_in_mode" | "audio_input_device" | "audio_output_device">> & {
   api_key?: string;
 };
+
+export type BargeInMode = "auto" | "sensitive" | "conservative" | "manual";
 
 export const getSettings = (c: Connection) => call<Settings>(c, "/api/settings");
 export const getProviders = (c: Connection) => call<ProviderPreset[]>(c, "/api/providers");
 export const putSettings = (c: Connection, body: SettingsUpdate) =>
   call<Settings>(c, "/api/settings", { method: "PUT", body: JSON.stringify(body) });
+// ---------- Kiro ACP provider ----------
+
+export interface KiroStatus {
+  installed: boolean;
+  logged_in: boolean;
+  account: string;
+  lockdown_active: boolean;
+  is_selected: boolean;
+  note?: string;
+}
+
+export const kiroStatus   = (c: Connection) => call<KiroStatus>(c, "/api/kiro/status");
+export const kiroConnect  = (c: Connection) => call<{ ok: boolean; lockdown_active: boolean }>(c, "/api/kiro/connect", { method: "POST" });
+export const kiroDisconnect = (c: Connection) => call<{ ok: boolean; lockdown_active: boolean }>(c, "/api/kiro/disconnect", { method: "POST" });
+
+
 export interface Alert {
   at: number;
   kind: string;
@@ -108,8 +134,16 @@ export interface VoiceEvent {
   seq: number;
   at: number;
   event:
-    | "listening" | "transcribing" | "transcript" | "speaking" | "idle" | "error"
-    | "live_connecting" | "live_start" | "user_text" | "jarvis_text" | "live_tool" | "live_turn" | "live_end" | "briefing" | "levels" | "emergency_stop" | "saying";
+    | "listening" | "transcribing" | "transcript" | "speaking" | "idle" | "error" | "interrupted" | "barge"
+    | "live_connecting" | "live_start" | "live_thinking" | "live_speaking" | "live_state" | "voice_confirm"
+    | "user_text" | "jarvis_text" | "live_tool" | "live_turn" | "live_idle" | "live_end" | "briefing" | "levels" | "emergency_stop" | "saying";
+  origin?: string;
+  question?: string;
+  fsm_state?: string;
+  epoch?: number;
+  turn_id?: number;
+  source?: string;
+  interrupt_source?: string;
   conversation_id?: string | null;
   duration_s?: number; // "saying": how long this sentence's audio plays
   tool?: string;
@@ -129,6 +163,16 @@ export interface VoiceStatus {
   asr?: string; // offline speech recognizer in use, e.g. "NVIDIA sherpa-onnx-nemo-parakeet..." or "Whisper base"
   speaker_model?: boolean; // the speaker-recognition model is downloaded
   voiceprint?: boolean; // the user's voice is enrolled: only it wakes JARVIS
+  barge_in?: boolean;
+  barge_in_mode?: BargeInMode;
+  input_device?: string;
+  output_device?: string;
+}
+export interface VoiceDevices {
+  inputs: string[];
+  outputs: string[];
+  input: string;
+  output: string;
 }
 export interface Enrollment {
   enrolled: boolean;
@@ -145,6 +189,7 @@ export const listenNow = (c: Connection) => call<{ listening: boolean }>(c, "/ap
 /** The spoken start-up briefing; the backend gives it once per launch. */
 export const startBriefing = (c: Connection) => call<{ started: boolean; mode?: string; text?: string }>(c, "/api/briefing", { method: "POST", body: "{}" });
 export const getVoice = (c: Connection) => call<VoiceStatus>(c, "/api/voice");
+export const getVoiceDevices = (c: Connection) => call<VoiceDevices>(c, "/api/voice/devices");
 export const setVoice = (c: Connection, enabled: boolean) =>
   call<VoiceStatus>(c, "/api/voice", { method: "POST", body: JSON.stringify({ enabled }) });
 /** Records 15 s of the user reading aloud and makes their voiceprint. */
@@ -181,6 +226,15 @@ export const getAutostart = (c: Connection) => call<{ starts_with_windows: boole
 export const setAutostart = (c: Connection, enabled: boolean) =>
   call<{ starts_with_windows: boolean }>(c, "/api/autostart", { method: "PUT", body: JSON.stringify({ enabled }) });
 export const stopEverything = (c: Connection) => call<{ stopped: boolean }>(c, "/api/stop-all", { method: "POST" });
+
+/** What the emergency stop actually ended: the tasks, the pending approvals, the voice. */
+export interface EmergencySummary {
+  stopped: boolean;
+  tasks_stopped: { id: string; goal: string }[];
+  pending_confirmations_cleared: number;
+  voice_stopped: boolean;
+}
+export const emergencyStop = (c: Connection) => call<EmergencySummary>(c, "/api/emergency-stop", { method: "POST", body: "{}" });
 export const startGateway = (c: Connection) =>
   call<{ running: boolean; started?: boolean; error?: string }>(c, "/api/gateway/start", { method: "POST" });
 
@@ -228,14 +282,42 @@ export interface BackgroundJob {
 }
 export const getJobs = (c: Connection) => call<BackgroundJob[]>(c, "/api/jobs");
 
+export type AutonomyLevel = "supervised" | "standard" | "full";
 export type Policy = "allow" | "ask" | "block";
 export interface Permission {
   id: string;
   label: string;
   locked: boolean; // can be blocked, never allowed without asking
+  risk_tier?: "LOW" | "MEDIUM" | "HIGH";
   policy: Policy;
 }
 export const getPermissions = (c: Connection) => call<Permission[]>(c, "/api/permissions");
+
+export interface ActionHistoryEntry {
+  id: number;
+  ts: string;
+  tool_name: string;
+  tool_args: string;
+  capability: string | null;
+  risk_tier: "LOW" | "MEDIUM" | "HIGH" | null;
+  policy: string | null;
+  outcome: string;
+  result_ok: number | null;
+  error_msg: string | null;
+  conversation_id?: string | null;
+  task_id?: string | null;
+}
+export const getActionHistory = (
+  c: Connection,
+  params?: { limit?: number; outcome?: string; risk_tier?: string },
+) => {
+  const qs = new URLSearchParams();
+  if (params?.limit) qs.set("limit", String(params.limit));
+  if (params?.outcome) qs.set("outcome", params.outcome);
+  if (params?.risk_tier) qs.set("risk_tier", params.risk_tier);
+  const query = qs.toString();
+  return call<ActionHistoryEntry[]>(c, `/api/action-history${query ? `?${query}` : ""}`);
+};
 
 export type MySkill = { id: string; name: string; when_to: string; body: string; enabled: boolean; uses: number; updated_at: number };
 export type LearnedSkill = { id: string; goal: string; steps: string[]; successes: number; failures: number; last_used: number };
@@ -373,12 +455,18 @@ export async function streamChat(
   signal: AbortSignal,
   on: ChatHandlers,
 ): Promise<void> {
-  const res = await fetch(`http://127.0.0.1:${c.port}/api/chat`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${c.token}`, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${c.port}/api/chat`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${c.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (e) {
+    if ((e as Error).name === "AbortError") throw e;
+    throw new ConnectionLostError(`Could not reach the backend: ${String(e)}`);
+  }
   if (!res.ok || !res.body) {
     const j = await res.json().catch(() => ({}));
     throw new ApiError(j.message ?? (typeof j.detail === "string" ? j.detail : `Chat failed (HTTP ${res.status}).`));
@@ -386,8 +474,12 @@ export async function streamChat(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
+  let terminal = false; // a done or error frame arrived: the reply is complete (or explained), not just cut off
   for (;;) {
-    const { value, done } = await reader.read();
+    const { value, done } = await reader.read().catch((e: unknown) => {
+      if ((e as Error).name === "AbortError") throw e;
+      throw new ConnectionLostError("The connection was lost before the reply finished.");
+    });
     if (done) break;
     buf += decoder.decode(value, { stream: true });
     let i: number;
@@ -400,10 +492,12 @@ export async function streamChat(
         if (line.startsWith("event: ")) event = line.slice(7);
         else if (line.startsWith("data: ")) data += line.slice(6);
       }
+      if (event === "done" || event === "error") terminal = true;
       const handler = (on as Record<string, ((d: unknown) => void) | undefined>)[event];
       if (handler && data) handler(JSON.parse(data));
     }
   }
+  if (!terminal) throw new ConnectionLostError("The reply stream ended before it was finished.");
 }
 
 // ---------- memory ----------

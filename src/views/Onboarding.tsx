@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ProviderPreset, Settings, getProviders, getSettings, putSettings, setVoice } from "../api";
+import { ProviderPreset, Settings, getProviders, getSettings, kiroConnect, putSettings, setVoice } from "../api";
 import type { Connection } from "../shell";
 
 type Step = "welcome" | "you" | "ai" | "control" | "voice" | "done";
@@ -97,26 +97,38 @@ export default function Onboarding({ conn, onChanged }: { conn: Connection | nul
         {step === "ai" && (
           <>
             <h2>My brain</h2>
-            <p className="dim small">I need an AI service to think with. Bring your own key (Google Gemini has a free tier at aistudio.google.com), or a local or self-hosted one. It's encrypted and stays on this PC.</p>
+            <p className="dim small">I need an AI service to think with. Bring your own cloud AI key (Google Gemini has a free tier at aistudio.google.com), Kiro CLI, or a custom gateway. It's encrypted and stays on this PC.</p>
             <label>
               <span>Service</span>
               <select value={provider} onChange={(e) => { setProvider(e.target.value); setBaseUrl(presets.find((p) => p.id === e.target.value)?.base_url ?? ""); }}>
-                {presets.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                {presets.filter((p) => p.id !== "ollama" || p.id === provider).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
             </label>
-            {preset && !preset.needs_key && (
+            {preset && !preset.needs_key && preset.id !== "kiro" && (
               <label><span>Address</span><input value={baseUrl} spellCheck={false} placeholder="http://127.0.0.1:…/v1" onChange={(e) => setBaseUrl(e.target.value)} /></label>
             )}
-            <label>
-              <span>API key{preset && !preset.needs_key ? " (if it needs one)" : ""}</span>
-              <input type="password" autoComplete="off" spellCheck={false} value={key} onChange={(e) => setKey(e.target.value)}
-                placeholder={s.has_api_key && provider === s.provider ? "A key is already saved" : preset?.key_hint ?? ""} />
-            </label>
+            {preset?.id !== "kiro" && (
+              <label>
+                <span>API key{preset && !preset.needs_key ? " (if it needs one)" : ""}</span>
+                <input type="password" autoComplete="off" spellCheck={false} value={key} onChange={(e) => setKey(e.target.value)}
+                  placeholder={s.has_api_key && provider === s.provider ? "A key is already saved" : preset?.key_hint ?? ""} />
+              </label>
+            )}
             <div className="field-row">
               <button className="ghost" onClick={back}>BACK</button>
               <button className="ghost" onClick={next}>LATER</button>
               <button disabled={busy || (!!preset?.needs_key && !key.trim() && !(s.has_api_key && provider === s.provider))}
-                onClick={() => run(() => putSettings(conn, { provider, ...(key.trim() ? { api_key: key.trim() } : {}), ...(preset && !preset.needs_key ? { base_url: baseUrl.trim() } : {}) }))}>
+                onClick={() => {
+                  if (provider === "kiro") {
+                    // Kiro uses ACP — call kiroConnect, then set the provider
+                    run(async () => {
+                      await kiroConnect(conn);
+                      await putSettings(conn, { provider: "kiro" });
+                    });
+                  } else {
+                    run(() => putSettings(conn, { provider, ...(key.trim() ? { api_key: key.trim() } : {}), ...(preset && !preset.needs_key ? { base_url: baseUrl.trim() } : {}) }));
+                  }
+                }}>
                 {busy ? "CONNECTING…" : "CONNECT"}
               </button>
             </div>

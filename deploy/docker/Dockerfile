@@ -13,7 +13,9 @@ COPY common/jarvis_common ./jarvis_common
 RUN useradd --create-home jarvis && mkdir /data && chown jarvis /data
 USER jarvis
 
-ENV JARVIS_DATA_DIR=/data JARVIS_HOST=0.0.0.0 JARVIS_PORT=8765 PYTHONUNBUFFERED=1
+# JARVIS_ALLOW_REMOTE: inside a container the port must be reachable through the bridge; exposure is
+# still controlled by the operator's -p/--network choice, and every request needs the bearer token.
+ENV JARVIS_DATA_DIR=/data JARVIS_HOST=0.0.0.0 JARVIS_ALLOW_REMOTE=1 JARVIS_PORT=8765 PYTHONUNBUFFERED=1
 VOLUME /data
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health')"

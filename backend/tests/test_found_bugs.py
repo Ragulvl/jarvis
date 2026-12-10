@@ -28,14 +28,14 @@ class FoundBugs(unittest.TestCase):
         self.assertEqual(describe_call(BY_NAME["search_everything"], {"query": "x", "sources": ["memory", "calendar"]}), "Searching everything for x")
 
     def test_system_status_is_measured_once_whatever_the_arguments(self) -> None:  # test 3: 7 readings
-        done = {call_key(call("system_status")): (1, 1, {"ok": True, "result": {"cpu": 28}})}
+        done = {call_key(call("system_status")): (1, 1, 0, {"ok": True, "result": {"cpu": 28}})}
         again = repeat_of(call("system_status", detail=True), done, 2)
         self.assertTrue(again and again["repeated"])
 
     def test_the_same_look_stops_after_a_few_times(self) -> None:  # test 28: the reminder list 7 times
         key = call_key(call("list_reminders"))
-        self.assertIsNone(repeat_of(call("list_reminders"), {key: (1, LOOK_LIMIT - 1, {"ok": True})}, 2))
-        stop = repeat_of(call("list_reminders"), {key: (1, LOOK_LIMIT, {"ok": True})}, 3)
+        self.assertIsNone(repeat_of(call("list_reminders"), {key: (1, LOOK_LIMIT - 1, 0, {"ok": True})}, 2))
+        stop = repeat_of(call("list_reminders"), {key: (1, LOOK_LIMIT, 0, {"ok": True})}, 3)
         self.assertIn("Don't look again", stop["note"])
 
     def test_typing_tells_the_ai_to_type_once_and_check(self) -> None:  # test 8: 12 x 7 = 588

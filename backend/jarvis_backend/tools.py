@@ -38,14 +38,22 @@ TOOLS: list[ToolSpec] = [
              "memory, disk activity % (Task Manager's Disk column), how full each drive is, battery, network, uptime, top "
              "processes and abnormal flags. Call it every time the user asks about these: earlier results are out of date.",
              obj(), agent_action="system_status", timeout=15, label="Checking system status"),
-    ToolSpec("open_app", "Open an installed application by name (fuzzy matched against the Start menu), e.g. 'chrome', 'spotify', 'vs code'.",
-             obj({"name": S}, ["name"]), agent_action="open_app", timeout=40, label="Opening {name}"),
+    ToolSpec("open_app", "Open an installed application by name (fuzzy matched against the Start menu), e.g. 'chrome', 'spotify', 'vs code'. "
+             "Tracks newly opened window identity (hwnd, pid, process_name, title, launched_by_jarvis=true) and reports whether a new "
+             "window opened or an existing one focused.",
+             obj({"name": S, "wait_seconds": {"type": "number"}}, ["name"]), agent_action="open_app", timeout=40, label="Opening {name}"),
     ToolSpec("find_apps", "List installed apps whose names match a query. Use when unsure which app the user means.",
              obj({"query": S}, ["query"]), agent_action="find_apps", timeout=40, label="Looking up apps matching {query}"),
-    ToolSpec("close_app", "Close a running application by its executable name, e.g. 'chrome', 'notepad', 'spotify'. Unsaved work in it may be lost.",
-             obj({"name": S}, ["name"]), risk="confirm", agent_action="close_app", label="Close {name}"),
-    ToolSpec("open_url", "Open a web address in the default browser, or in a specific browser (chrome, edge, firefox, brave, opera).",
-             obj({"url": S, "browser": S}, ["url"]), agent_action="open_url", label="Opening {url}"),
+    ToolSpec("close_app", "Safely close ONE matching application window via WM_CLOSE (never kills all processes of an app). Pass name "
+             "and optionally hwnd, title, only_jarvis_opened=true (to close only the window JARVIS launched), or latest=true. If multiple "
+             "windows match without unique disambiguation, refuses to close any and returns status='ambiguous' with candidates so you "
+             "can ask the user; if blocked (e.g. unsaved dialog), returns status='still_open' without force-killing.",
+             obj({"name": S, "hwnd": I, "title": S, "only_jarvis_opened": B, "newly_opened": B, "latest": B}, []),
+             risk="confirm", agent_action="close_app", label="Close {name}"),
+    ToolSpec("open_url", "Open a web address in the default browser, or in a specific browser (chrome, edge, firefox, brave, opera). "
+             "By default (reuse_existing=true), checks existing desktop browser windows/tabs and focuses a matching open tab instead of "
+             "opening a duplicate; pass new_tab=true to force opening a fresh tab.",
+             obj({"url": S, "browser": S, "reuse_existing": B, "new_tab": B}, ["url"]), agent_action="open_url", label="Opening {url}"),
     ToolSpec("my_location", "Where this PC is right now: coordinates, the area's name, and whether it is exact (Windows location) "
              "or approximate (from the internet connection). Use it for anything 'near me', local weather or time, never the "
              "user's home town from chat or memory.",
@@ -60,8 +68,9 @@ TOOLS: list[ToolSpec] = [
              "of each route. mode: driving (default), walking, transit, bicycling or two-wheeler.",
              obj({"destination": S, "origin": S, "mode": S}, ["destination"]), agent_action="maps_directions", timeout=90,
              label="Getting directions to {destination}"),
-    ToolSpec("web_search", "Open a search results page in the browser for the user to look at. Engines: google, bing, duckduckgo, youtube, github, wikipedia, amazon, maps.",
-             obj({"query": S, "engine": S, "browser": S}, ["query"]), agent_action="web_search", label="Searching for {query}"),
+    ToolSpec("web_search", "Open a search results page in the browser for the user to look at. Engines: google, bing, duckduckgo, youtube, github, wikipedia, amazon, maps. "
+             "Focuses an already-open matching tab by default (reuse_existing=true) unless new_tab=true.",
+             obj({"query": S, "engine": S, "browser": S, "reuse_existing": B, "new_tab": B}, ["query"]), agent_action="web_search", label="Searching for {query}"),
     ToolSpec("web_research", "Search the web yourself and read the top results to answer a factual or current-events question directly, with sources. Use this instead of web_search when the user wants an answer, not a browser tab.",
              obj({"query": S}, ["query"]), timeout=60, label="Researching {query}"),
     ToolSpec("read_webpage", "Read one web page or online PDF the user names or that came up in research, and get the passages "
@@ -75,8 +84,9 @@ TOOLS: list[ToolSpec] = [
              obj(), agent_action="web_hide", label="Hiding the browser"),
     ToolSpec("web_open", "Open a page in JARVIS's background browser (hidden; the user does not see it unless they ask), e.g. a store's search URL: https://www.amazon.in/s?k=..., "
              "https://www.flipkart.com/search?q=..., https://www.swiggy.com/search?query=..., https://www.zomato.com, https://www.dominos.co.in. "
+             "Reuses an already-open matching background tab by default (reuse_existing=true) unless new_tab=true. "
              "Use this (not open_url) when the user wants something bought or ordered.",
-             obj({"url": S}, ["url"]), agent_action="web_open", timeout=45, label="Opening {url}"),
+             obj({"url": S, "reuse_existing": B, "new_tab": B}, ["url"]), agent_action="web_open", timeout=45, label="Opening {url}"),
     ToolSpec("web_read", "Read the background browser's current page: title, some text, and numbered controls (links, buttons, inputs). "
              "Pass find to list only controls whose label contains it (e.g. 'add to cart'); offset pages through more controls.",
              obj({"find": S, "offset": I}), agent_action="web_read", timeout=30, label="Reading the page"),
@@ -141,11 +151,16 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("read_window", "Read all the visible text of a window (by title or app name; default: the frontmost app) with Windows' "
              "built-in OCR. Free and local; use it instead of look_at_screen when only the text matters.",
              obj({"window": S}), agent_action="read_window", timeout=60, label="Reading the window"),
-    ToolSpec("list_windows", "List the open app windows, front to back: title, app, minimized, which one is active.",
+    ToolSpec("list_windows", "List visible top-level app windows front to back: hwnd, pid, process_name, app, title, class_name, "
+             "minimized, active, state ('fullscreen'|'minimized'|'maximized'|'normal'), is_fullscreen, launched_by_jarvis, and opened_at.",
              obj(), agent_action="list_windows", label="Checking open windows"),
-    ToolSpec("window_control", "Bring a window to the front (focus), or minimize, maximize, restore or close it. window is part of "
-             "its title or the app name, e.g. 'chrome', 'Downloads', 'Spotify'.",
-             obj({"action": S, "window": S}, ["action", "window"]), agent_action="window_control", label="{action} {window}"),
+    ToolSpec("window_control", "State-aware window control: focus, minimize, maximize, restore, enter_fullscreen, exit_fullscreen, fullscreen, "
+             "or safely close a window via WM_CLOSE. Target by window (part of its title or app name), title, and/or exact hwnd, optionally "
+             "scoped with only_jarvis_opened=true (or newly_opened=true) or latest=true. Checks and verifies real OS window state before and after "
+             "acting (never blind-toggles fullscreen), verifies foreground focus before keys, returns status='ambiguous' on multiple matches, "
+             "status='still_open' on blocked close, and verified=false on unchanged state or focus failure.",
+             obj({"action": S, "window": S, "title": S, "hwnd": I, "only_jarvis_opened": B, "newly_opened": B, "latest": B}, ["action"]),
+             agent_action="window_control", label="{action} {window}"),
     ToolSpec("wait_for_window", "Wait up to 15 s for a window whose title contains `title` to come to the front (or, with no title, for "
              "the front window to change), e.g. after opening an app or a dialog. Returns what is in front.",
              obj({"title": S, "seconds": I}), agent_action="wait_for_window", timeout=25, label="Waiting for {title}"),

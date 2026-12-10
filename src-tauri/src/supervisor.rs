@@ -5,11 +5,12 @@
 //! /health endpoint answers, and the agent only counts as connected when the
 //! backend itself says it is receiving the agent's heartbeats.
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,6 +65,65 @@ struct Health {
     ui_age_s: Option<f64>,
 }
 
+/// Single-instance lock tied to a data directory.
+///
+/// Uses platform-specific advisory file locking:
+/// - Windows: LockFileEx (exclusive, non-blocking)
+/// - POSIX: flock(LOCK_EX | LOCK_NB)
+///
+/// The OS automatically releases the lock when the process exits or crashes.
+/// Two JARVIS shells using the same data dir cannot both hold this lock.
+#[derive(Debug)]
+struct InstanceLock {
+    // The ONLY field: the locked file handle. There is deliberately no Drop
+    // impl and no lock-file deletion:
+    //
+    //  - Deleting the file and re-creating it on the next launch invites an
+    //    inode-replacement race on POSIX: while the old owner still holds its
+    //    flock on the deleted inode, another process can create a NEW file at
+    //    the same path and lock THAT, and both believe they are the sole
+    //    instance. Keeping one persistent file means everyone competes for the
+    //    same inode forever.
+    //  - The file's EXISTENCE says nothing about whether JARVIS runs (a stale
+    //    file always exists after the first ever launch). Ownership is the
+    //    kernel-level lock state, nothing else.
+    //  - The OS releases the lock when this handle closes: normal Drop,
+    //    process exit, or hard termination all close it.
+    _file: File,
+}
+
+impl InstanceLock {
+    /// Acquire an exclusive lock on {data_dir}/instance.lock.
+    ///
+    /// Returns Ok(lock) if acquired, Err(msg) if another instance holds it or I/O fails.
+    fn acquire(data_dir: &Path) -> Result<Self, String> {
+        let path = data_dir.join("instance.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)  // Preserve existing content (our PID for diagnostics)
+            .open(&path)
+            .map_err(|e| format!("Could not open instance lock file {}: {}", path.display(), e))?;
+
+        // Try to acquire an exclusive, non-blocking lock.
+        // On Windows: LockFileEx with LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+        // On POSIX: flock(LOCK_EX | LOCK_NB)
+        file.try_lock_exclusive()
+            .map_err(|e| {
+                // Lock is held by another process.
+                format!(
+                    "Another JARVIS instance is already running with this data directory.\n\
+                     Lock file: {}\n\
+                     Error: {}",
+                    path.display(),
+                    e
+                )
+            })?;
+
+        Ok(InstanceLock { _file: file })
+    }
+}
+
 pub struct Supervisor {
     status: Mutex<Status>,
     info: Mutex<Option<ConnInfo>>,
@@ -73,16 +133,42 @@ pub struct Supervisor {
     shutdown_flag: AtomicBool,
     restart_requested: AtomicBool,
     data_dir: PathBuf,
+    // LAST field on purpose. Rust drops struct fields in DECLARATION order:
+    // every field above (children, mutexes, flags) is dropped first, and only
+    // then does the InstanceLock handle close. The instance lock is therefore
+    // held throughout the teardown of everything the supervisor owns.
+    _instance_lock: InstanceLock,
 }
 
 impl Supervisor {
-    pub fn new() -> Self {
+    /// Create a new supervisor bound to the canonical data directory
+    /// (%LOCALAPPDATA%\JARVIS, or $TMPDIR/JARVIS outside Windows).
+    ///
+    /// Returns Err if another instance is already running with the same data directory.
+    pub fn new() -> Result<Self, String> {
         let base = std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
-        let data_dir = base.join("JARVIS");
+        Self::new_with_dir(base.join("JARVIS"))
+    }
+
+    /// Create a supervisor bound to an explicit data directory.
+    ///
+    /// Used by `new()` and by tests that need isolated (or contended) data dirs.
+    /// The instance lock is acquired HERE, before runtime.json deletion, port
+    /// selection, or backend spawning could ever run: a supervisor that cannot
+    /// take the lock is never constructed, so it can never touch the backend.
+    pub fn new_with_dir(data_dir: PathBuf) -> Result<Self, String> {
+        let _ = fs::create_dir_all(&data_dir);
         let _ = fs::create_dir_all(data_dir.join("logs"));
-        Supervisor {
+
+        // Acquire the instance lock BEFORE any backend operations.
+        let instance_lock = InstanceLock::acquire(&data_dir)?;
+
+        // Publish the shell's own pid so tools can identify us.
+        let _ = fs::write(data_dir.join("shell.pid"), std::process::id().to_string());
+
+        Ok(Supervisor {
             status: Mutex::new(Status {
                 overall: "starting".into(),
                 backend: "starting".into(),
@@ -102,7 +188,8 @@ impl Supervisor {
             shutdown_flag: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
             data_dir,
-        }
+            _instance_lock: instance_lock,
+        })
     }
 
     pub fn status(&self) -> Status {
@@ -219,8 +306,9 @@ impl Supervisor {
                         });
                     } else if !within_budget(&mut backend_restarts) {
                         let msg = format!(
-                            "Backend failed to stay up after {MAX_RESTARTS} attempts in {}s.",
-                            RESTART_WINDOW.as_secs()
+                            "Backend failed to stay up after {MAX_RESTARTS} attempts in {}s.\n{}",
+                            RESTART_WINDOW.as_secs(),
+                            self.tail_of("backend")
                         );
                         self.log_error("startup", &msg);
                         self.set(&app, |s| {
@@ -340,7 +428,11 @@ impl Supervisor {
         }
 
         if !within_budget(restarts) {
-            let msg = format!("Agent failed to stay up after {MAX_RESTARTS} attempts in {}s.", RESTART_WINDOW.as_secs());
+            let msg = format!(
+                "Agent failed to stay up after {MAX_RESTARTS} attempts in {}s.\n{}",
+                RESTART_WINDOW.as_secs(),
+                self.tail_of("agent")
+            );
             self.log_error("agent", &msg);
             self.set(app, |s| {
                 s.agent = "failed".into();
@@ -394,12 +486,7 @@ impl Supervisor {
     }
 
     fn pick_port(&self) -> Result<u16, String> {
-        for port in PORT_FIRST..=PORT_LAST {
-            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-                return Ok(port);
-            }
-        }
-        Err(format!("No free port between {PORT_FIRST} and {PORT_LAST}."))
+        first_free_port(PORT_FIRST, PORT_LAST)
     }
 
     fn start_backend(&self) -> Result<ConnInfo, String> {
@@ -555,6 +642,11 @@ impl Supervisor {
             return;
         }
         self.log("startup", "shutdown requested");
+        // Drop the pid file if it is still ours (a newer shell may have taken it over).
+        let pid_path = self.data_dir.join("shell.pid");
+        if fs::read_to_string(&pid_path).map(|p| p.trim() == std::process::id().to_string()).unwrap_or(false) {
+            let _ = fs::remove_file(&pid_path);
+        }
         self.kill_agent();
         self.kill_backend();
         self.log("startup", "shutdown complete");
@@ -562,6 +654,18 @@ impl Supervisor {
 }
 
 // ---------- helpers ----------
+
+/// The first port in [first, last] that can be bound on loopback, or an error when all are taken.
+/// Binding is the check: a port nothing is listening on binds instantly, whereas connecting to a
+/// closed port on Windows waits out the connect timeout.
+fn first_free_port(first: u16, last: u16) -> Result<u16, String> {
+    for port in first..=last {
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err(format!("No free port between {first} and {last}."))
+}
 
 fn overall_of(s: &Status) -> String {
     if s.failed {
@@ -593,6 +697,7 @@ fn within_budget(v: &mut Vec<Instant>) -> bool {
     true
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct Launch {
     program: PathBuf,
     args: Vec<String>,
@@ -601,13 +706,55 @@ struct Launch {
     python_path: Option<PathBuf>,
 }
 
-fn launch_for(name: &str) -> Result<Launch, String> {
-    if cfg!(debug_assertions) {
-        // Development: run the Python packages straight from the repository.
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .map(|p| p.to_path_buf())
-            .ok_or("cannot resolve project root")?;
+fn sidecar_exe_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("jarvis-{name}.exe")
+    } else {
+        format!("jarvis-{name}")
+    }
+}
+
+fn resolve_launch(
+    name: &str,
+    is_debug: bool,
+    exe_dir: Option<&Path>,
+    env_dev_mode: Option<&str>,
+    compile_time_root: Option<&Path>,
+) -> Result<Launch, String> {
+    if !matches!(name, "backend" | "agent") {
+        return Err(format!("unknown service {name}"));
+    }
+
+    // Release builds never use the source repository unless an explicit opt-in override
+    // (JARVIS_DEV_MODE=1 or an external side-by-side dev-mode.flag) is intentionally supplied.
+    let explicit_env_dev = env_dev_mode
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let external_flag = exe_dir.map(|d| d.join("dev-mode.flag").exists()).unwrap_or(false);
+    let is_dev = is_debug || explicit_env_dev || external_flag;
+
+    if is_dev {
+        let runtime_root = exe_dir.and_then(|dir| {
+            let flag = dir.join("dev-mode.flag");
+            if flag.exists() {
+                let content = fs::read_to_string(&flag).unwrap_or_default().trim().to_string();
+                if !content.is_empty() {
+                    let p = PathBuf::from(content);
+                    if p.join("backend").exists() {
+                        return Some(p);
+                    }
+                }
+                if dir.join("backend").exists() {
+                    return Some(dir.to_path_buf());
+                }
+            }
+            dir.parent()?.parent()?.parent().map(|p| p.to_path_buf())
+        });
+        let root = runtime_root
+            .filter(|r| r.join("backend").exists())
+            .or_else(|| compile_time_root.filter(|r| r.join("backend").exists()).map(|p| p.to_path_buf()))
+            .ok_or("cannot locate repository root (backend/ directory not found)")?;
+
         let venv_python = root.join(".venv").join("Scripts").join("python.exe");
         let program = if venv_python.exists() { venv_python } else { PathBuf::from("python") };
         let (module, dir) = match name {
@@ -621,16 +768,36 @@ fn launch_for(name: &str) -> Result<Launch, String> {
         }
         Ok(Launch { program, args: vec!["-m".into(), module.into()], cwd, python_path: Some(root.join("common")) })
     } else {
-        // Release: packaged sidecars sit next to the app executable.
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let dir = exe.parent().ok_or("cannot resolve app directory")?.to_path_buf();
-        let program = dir.join(format!("jarvis-{name}")).join(format!("jarvis-{name}.exe"));
-        if !program.exists() {
-            return Err(format!("Missing packaged component: {}", program.display()));
+        // Release: resolve packaged sidecars exclusively relative to the application directory.
+        let dir = exe_dir.ok_or("cannot resolve app directory")?;
+        let exe_file = sidecar_exe_name(name);
+        let onedir = dir.join(format!("jarvis-{name}")).join(&exe_file);
+        if onedir.exists() {
+            let cwd = onedir.parent().unwrap_or(dir).to_path_buf();
+            return Ok(Launch { program: onedir, args: vec![], cwd, python_path: None });
         }
-        let cwd = program.parent().unwrap().to_path_buf();
-        Ok(Launch { program, args: vec![], cwd, python_path: None })
+        let onefile = dir.join(&exe_file);
+        if onefile.exists() {
+            return Ok(Launch { program: onefile, args: vec![], cwd: dir.to_path_buf(), python_path: None });
+        }
+        Err(format!("Missing packaged component: {}", onedir.display()))
     }
+}
+
+fn launch_for(name: &str) -> Result<Launch, String> {
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(|e| e.parent()).map(|p| p.to_path_buf());
+    let env_dev = std::env::var("JARVIS_DEV_MODE").ok();
+    let compile_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|p| p.to_path_buf());
+    resolve_launch(
+        name,
+        cfg!(debug_assertions),
+        exe_dir.as_deref(),
+        env_dev.as_deref(),
+        compile_root.as_deref(),
+    )
 }
 
 #[cfg(windows)]
@@ -697,4 +864,322 @@ fn timestamp() -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if mo <= 2 { 1 } else { 0 };
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}Z")
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_allows_five_then_denies() {
+        let mut v: Vec<Instant> = Vec::new();
+        for _ in 0..MAX_RESTARTS {
+            assert!(within_budget(&mut v), "restart within budget must be allowed");
+        }
+        assert!(!within_budget(&mut v), "sixth restart inside the window must be denied");
+        assert_eq!(v.len(), MAX_RESTARTS, "denied attempt must not grow the budget");
+    }
+
+    #[test]
+    fn budget_recovers_after_window_passes() {
+        // Simulate entries older than the window: they must be pruned, freeing budget.
+        let old = Instant::now() - RESTART_WINDOW - Duration::from_secs(1);
+        let mut v: Vec<Instant> = vec![old; MAX_RESTARTS];
+        assert!(within_budget(&mut v), "expired entries must not count against the budget");
+    }
+
+    #[test]
+    fn overall_reflects_failure_states() {
+        let base = Status {
+            overall: String::new(),
+            backend: "offline".into(),
+            agent: "waiting".into(),
+            port: 0,
+            detail: String::new(),
+            backend_restarts: 0,
+            agent_restarts: 0,
+            attached_to_existing: false,
+            failed: false,
+            ever_online: false,
+        };
+        let mut s = base.clone();
+        s.failed = true;
+        assert_eq!(overall_of(&s), "failed");
+        let mut s = base.clone();
+        s.backend = "online".into();
+        s.agent = "online".into();
+        assert_eq!(overall_of(&s), "online");
+        let mut s = base.clone();
+        s.backend = "online".into();
+        s.agent = "failed".into();
+        assert_eq!(overall_of(&s), "degraded");
+        let mut s = base;
+        s.ever_online = true;
+        assert_eq!(overall_of(&s), "reconnecting");
+    }
+
+    #[test]
+    fn first_free_port_skips_a_held_port() {
+        // Hold an ephemeral port, then ask for a window starting at it: the next port must come back.
+        let held = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral bind");
+        let held_port = held.local_addr().expect("local addr").port();
+        let picked = first_free_port(held_port, held_port + 5).expect("a free port must be found");
+        assert!(picked > held_port && picked <= held_port + 5, "picked {picked} while {held_port} is held");
+    }
+
+    #[test]
+    fn first_free_port_reports_an_exhausted_window() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral bind");
+        let held_port = held.local_addr().expect("local addr").port();
+        assert!(first_free_port(held_port, held_port).is_err(), "a fully held window must be an error");
+    }
+
+    #[test]
+    fn instance_lock_prevents_simultaneous_acquisition() {
+        // Two attempts to acquire the same lock: second must fail.
+        let dir = std::env::temp_dir().join(format!("jarvis-lock-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        let lock_a = InstanceLock::acquire(&dir);
+        assert!(lock_a.is_ok(), "first lock acquisition must succeed");
+
+        let lock_b = InstanceLock::acquire(&dir);
+        assert!(lock_b.is_err(), "second lock acquisition must fail while first is held");
+        assert!(lock_b.unwrap_err().contains("already running"), "error message must indicate another instance");
+
+        drop(lock_a);  // Release first lock
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instance_lock_released_on_drop() {
+        // After the first lock is dropped, a second acquisition must succeed
+        // ON THE SAME PERSISTENT FILE (no deletion/recreation involved).
+        let dir = std::env::temp_dir().join(format!("jarvis-lock-reacquire-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        {
+            let lock_a = InstanceLock::acquire(&dir).expect("first lock");
+            drop(lock_a);  // Explicitly drop: OS releases the flock/lock
+        }
+
+        let lock_b = InstanceLock::acquire(&dir);
+        assert!(lock_b.is_ok(), "second lock after first was dropped must succeed");
+
+        drop(lock_b);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_file_persists_after_release() {
+        // The lock file must NEVER be deleted: after dropping a held lock the
+        // file stays on disk (persistent inode), while the lock itself is free.
+        let dir = std::env::temp_dir().join(format!("jarvis-lock-persist-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let lock_path = dir.join("instance.lock");
+
+        {
+            let lock = InstanceLock::acquire(&dir).expect("acquire");
+            assert!(lock_path.exists(), "lock file must exist while held");
+            drop(lock);
+        }
+
+        assert!(lock_path.exists(),
+                "lock file must REMAIN after the lock is released (persistent file, no deletion)");
+
+        // A new acquire on the same persistent file must succeed.
+        let lock2 = InstanceLock::acquire(&dir).expect("reacquire on persistent file");
+        drop(lock2);
+        assert!(lock_path.exists(), "lock file must still exist after second release");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_distinct_file_objects_same_lock_path_cannot_both_lock() {
+        // Same data dir, two SEPARATE opens of instance.lock (two distinct
+        // file objects / kernel handles). The OS must reject the second
+        // exclusive lock: this is exactly what stops a second process (or a
+        // second handle in the same process) from locking a fresh file while
+        // the original inode is still locked.
+        let dir = std::env::temp_dir().join(format!("jarvis-lock-dual-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let lock_path = dir.join("instance.lock");
+
+        // First handle: lock via the normal acquire path.
+        let lock_a = InstanceLock::acquire(&dir).expect("first handle locks");
+
+        // Second, INDEPENDENT file object on the same path.
+        let second = OpenOptions::new().write(true).open(&lock_path).expect("open second handle");
+        use fs2::FileExt;
+        assert!(second.try_lock_exclusive().is_err(),
+                "a second, distinct file object on the same lock path must NOT get an exclusive lock");
+        drop(second);
+        drop(lock_a);
+
+        // After the first lock is gone, a fresh object CAN lock the same path.
+        let third = OpenOptions::new().write(true).open(&lock_path).expect("open third handle");
+        assert!(third.try_lock_exclusive().is_ok(),
+                "once the owner releases, a new handle on the persistent file must lock");
+        drop(third);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instance_lock_scoped_to_data_dir() {
+        // Locks on different directories must not conflict.
+        let dir_a = std::env::temp_dir().join(format!("jarvis-lock-a-{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("jarvis-lock-b-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir_a);
+        let _ = fs::create_dir_all(&dir_b);
+
+        let lock_a = InstanceLock::acquire(&dir_a).expect("lock on dir A");
+        let lock_b = InstanceLock::acquire(&dir_b).expect("lock on dir B");
+
+        // Both must coexist without conflict.
+        assert!(lock_a._file.metadata().is_ok(), "lock A file must exist");
+        assert!(lock_b._file.metadata().is_ok(), "lock B file must exist");
+
+        drop(lock_a);
+        drop(lock_b);
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    // ------------------------------------------------------------------
+    // Two-Supervisor integration tests (same data directory)
+    // ------------------------------------------------------------------
+    // These construct REAL Supervisor values. Supervisor::new_with_dir
+    // acquires the instance lock during construction, so a supervisor that
+    // would contend for the same data dir can never be built — which means
+    // it can never reach start_backend(), never delete runtime.json, and
+    // never spawn a backend. The first supervisor stays fully functional
+    // (its lock is a held field, not a transient check).
+
+    fn test_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("jarvis-sup-{name}-{}-{}", std::process::id(), name));
+        let _ = fs::create_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn second_supervisor_same_dir_fails_before_touching_runtime_json() {
+        let dir = test_dir("same-a");
+
+        // The first supervisor acquires the lock.
+        let sup_a = Supervisor::new_with_dir(dir.clone()).expect("first supervisor must acquire the lock");
+
+        // Plant a runtime.json that a competing supervisor would delete in
+        // start_backend() (fs::remove_file). If the second supervisor were
+        // ever constructed, this file would be gone.
+        let runtime_marker = dir.join("runtime.json");
+        fs::write(&runtime_marker, r#"{"port": 8765, "token": "marker", "pid": 111}"#).unwrap();
+
+        // The second supervisor on the SAME data dir must fail construction.
+        let sup_b_result = Supervisor::new_with_dir(dir.clone());
+        let err = match sup_b_result {
+            Err(msg) => msg,
+            Ok(_) => panic!("second supervisor on the same data dir must fail"),
+        };
+        assert!(err.contains("already running"), "error must say another instance is running: {err}");
+
+        // It must NOT have modified or deleted runtime.json: it never ran.
+        let content = fs::read_to_string(&runtime_marker).expect("runtime.json must survive a failed second launch");
+        assert!(content.contains("marker"), "runtime.json must be untouched: {content}");
+
+        // No backend was spawned by the failed construction.
+        assert!(sup_a.backend_child.lock().unwrap().is_none(), "no backend may be spawned during construction");
+
+        // The first supervisor is still healthy: its lock is held and usable.
+        let st = sup_a.status();
+        assert_eq!(st.backend, "starting", "first supervisor must remain in normal starting state");
+
+        drop(sup_a);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_released_when_first_supervisor_dropped() {
+        let dir = test_dir("reacquire");
+
+        let sup_a = Supervisor::new_with_dir(dir.clone()).expect("first supervisor");
+        assert!(Supervisor::new_with_dir(dir.clone()).is_err(), "lock must be held while first supervisor lives");
+
+        drop(sup_a); // releases the OS lock via Drop on InstanceLock
+
+        let sup_b = Supervisor::new_with_dir(dir.clone()).expect("lock must be acquirable after the first supervisor is dropped");
+        drop(sup_b);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supervisors_in_different_data_dirs_coexist() {
+        let dir_a = test_dir("coexist-a");
+        let dir_b = test_dir("coexist-b");
+
+        let sup_a = Supervisor::new_with_dir(dir_a.clone()).expect("supervisor A");
+        // A different data directory must acquire its OWN lock independently.
+        let sup_b = Supervisor::new_with_dir(dir_b.clone()).expect("supervisor B must not be blocked by a different data dir's lock");
+
+        // Both hold their own data dirs and report normal starting state.
+        assert_eq!(sup_a.status().backend, "starting");
+        assert_eq!(sup_b.status().backend, "starting");
+
+        // And each data dir has its own lockfile.
+        assert!(dir_a.join("instance.lock").exists(), "dir A lockfile");
+        assert!(dir_b.join("instance.lock").exists(), "dir B lockfile");
+
+        drop(sup_a);
+        drop(sup_b);
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn release_mode_resolves_packaged_sidecars_and_never_uses_repo() {
+        let exe_dir = test_dir("rel-sidecar");
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+
+        // Missing packaged sidecars in release mode must fail honestly rather than falling back to repo.
+        let err = resolve_launch("backend", false, Some(&exe_dir), None, Some(&repo_root)).unwrap_err();
+        assert!(err.contains("Missing packaged component"), "unexpected error: {err}");
+
+        // One-dir sidecar resolution: <exe_dir>/jarvis-backend/jarvis-backend.exe
+        let onedir = exe_dir.join("jarvis-backend");
+        fs::create_dir_all(&onedir).unwrap();
+        let backend_exe = onedir.join(sidecar_exe_name("backend"));
+        fs::write(&backend_exe, b"").unwrap();
+        let l = resolve_launch("backend", false, Some(&exe_dir), None, Some(&repo_root)).unwrap();
+        assert_eq!(l.program, backend_exe);
+        assert!(l.args.is_empty());
+        assert_eq!(l.python_path, None);
+
+        // Single-file sibling fallback: <exe_dir>/jarvis-agent.exe
+        let agent_exe = exe_dir.join(sidecar_exe_name("agent"));
+        fs::write(&agent_exe, b"").unwrap();
+        let la = resolve_launch("agent", false, Some(&exe_dir), None, Some(&repo_root)).unwrap();
+        assert_eq!(la.program, agent_exe);
+        assert_eq!(la.cwd, exe_dir);
+
+        let _ = fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn debug_mode_and_explicit_dev_override_resolve_repo_modules() {
+        let exe_dir = test_dir("dev-override");
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+
+        let dbg = resolve_launch("backend", true, Some(&exe_dir), None, Some(&repo_root)).unwrap();
+        assert_eq!(dbg.args, vec!["-m", "jarvis_backend"]);
+        assert_eq!(dbg.cwd, repo_root.join("backend"));
+        assert_eq!(dbg.python_path, Some(repo_root.join("common")));
+
+        let env_dev = resolve_launch("agent", false, Some(&exe_dir), Some("1"), Some(&repo_root)).unwrap();
+        assert_eq!(env_dev.args, vec!["-m", "jarvis_agent"]);
+        assert_eq!(env_dev.cwd, repo_root.join("agent"));
+
+        let _ = fs::remove_dir_all(&exe_dir);
+    }
 }

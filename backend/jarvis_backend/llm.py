@@ -17,7 +17,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, TypeVar
 from .providers import PRESETS, Provider, ProviderError, make_provider, provider_class
 from .providers.base import NETWORK_ERROR, NO_REPLY, Step, ToolCall, tools_unsupported
 from . import gateway
-from .settings import SettingsStore
+from .settings import KEY_REBIND_S, SettingsStore, redact_key  # noqa: F401 - KEY_REBIND_S re-exported for the settings-save flow
 from .usage import QuotaTracker, next_reset
 
 log = logging.getLogger("jarvis.llm")
@@ -25,6 +25,12 @@ log = logging.getLogger("jarvis.llm")
 T = TypeVar("T")
 _COOLDOWN_S = 120.0
 _MAX_COOLDOWN_S = 1800.0
+# A busy model is retried inside the same reply (honoring the server's Retry-After, or a short
+# doubling wait) before JARVIS moves to the next candidate. The 120 s -> 1800 s exponential backoff
+# above is the cross-request cooldown: how long a model that keeps failing is avoided for.
+_RETRY_TRIES = 2
+_RETRY_BASE_S = 1.0
+_RETRY_MAX_S = 30.0
 FIRST_RESPONSE_TIMEOUT_S = 30.0
 _GONE_S = 6 * 3600.0  # a model the provider says doesn't exist (any more) is skipped this long
 _GONE = re.compile(r"not found|not supported|isn't supported|is not available|no longer available|deprecated|unknown model|"
@@ -128,14 +134,46 @@ class LLM:
             raise LLMNotConfigured("No chat model is selected. Choose one in Settings.")
         return m
 
+    _CLOUD_AUX_FALLBACK = ("gemini", "openai", "openrouter")
+    _DEFAULT_CLOUD_EMBEDS = {"openai": "text-embedding-3-small"}
+
+    def _usable_aux_candidate(self, cand: str) -> bool:
+        if cand not in PRESETS:
+            return False
+        if not PRESETS[cand]["needs_key"]:
+            base = (self.settings.provider_cfg(cand).get("base_url") or PRESETS[cand]["base_url"] or "").strip()
+            return bool(base)
+        return bool(self.settings.api_key(cand))
+
+    def resolve_embed_provider(self) -> tuple[str, str] | None:
+        """Resolve (provider_id, embed_model_or_empty_to_discover) for semantic memory, or None if keyword-only."""
+        pid = self.provider_id
+        if PRESETS[pid]["embeddings"]:
+            m = self.settings.provider_cfg(pid)["embed_model"]
+            if m:
+                return pid, m
+        pref = str(self.settings.get("embed_provider") or "").strip().lower()
+        cands: list[str] = []
+        if pref and pref in PRESETS and PRESETS[pref]["embeddings"]:
+            cands.append(pref)
+        elif pid == "kiro":
+            cands.extend(self._CLOUD_AUX_FALLBACK)
+        for cand in cands:
+            if not self._usable_aux_candidate(cand):
+                continue
+            model = self.settings.provider_cfg(cand).get("embed_model") or self._DEFAULT_CLOUD_EMBEDS.get(cand, "")
+            return cand, model
+        return None
+
     @property
     def embed_model(self) -> str:
-        """Empty when the provider has no embeddings; memory then uses keyword search."""
-        return self.settings.provider_cfg()["embed_model"]
+        """Configured or resolved embedding model, or empty when keyword search applies."""
+        resolved = self.resolve_embed_provider()
+        return resolved[1] if resolved else self.settings.provider_cfg()["embed_model"]
 
     @property
     def can_embed(self) -> bool:
-        return bool(self.embed_model) and PRESETS[self.provider_id]["embeddings"]
+        return self.resolve_embed_provider() is not None
 
     @property
     def ready(self) -> bool:
@@ -144,6 +182,29 @@ class LLM:
         return has_key and bool(self.settings.provider_cfg(pid)["chat_model"])
 
     # ---------- models ----------
+
+    async def validate_key(self, provider_id: str | None = None, api_key: str | None = None,
+                           base_url: str | None = None) -> dict[str, Any]:
+        """A cheap connectivity check (the models list) of a provider/key/URL before it is saved
+        (Requirement 14.5). Never raises: the outcome is {ok, error, status, models}. The key's last
+        four characters are the only part that can reach the error or the log."""
+        pid = provider_id or self.provider_id
+        key = api_key if api_key is not None else self.settings.api_key(pid)
+        base = base_url if base_url is not None else self.settings.provider_cfg(pid)["base_url"]
+        try:
+            p = make_provider(pid, key, base)
+        except ProviderError as e:
+            return {"ok": False, "error": str(e), "status": 400, "models": 0}
+        try:
+            out = await p.validate_key()
+        finally:
+            await p.aclose()
+        if key and out.get("error"):
+            # a provider sometimes echoes the key back inside its error message
+            out["error"] = out["error"].replace(key, redact_key(key))
+            log.warning("provider key check failed", extra={"fields": {"provider": pid, "key": redact_key(key),
+                                                                      "error": out["error"][:200]}})
+        return out
 
     async def list_models(self, provider_id: str | None = None, api_key: str | None = None, base_url: str | None = None) -> list[dict[str, Any]]:
         """Models for the current provider, or for a candidate provider/key/URL being validated."""
@@ -233,6 +294,16 @@ class LLM:
     def _drop(self, model: str, e: ProviderError) -> None:
         log.warning("model unavailable; skipping it", extra={"fields": {"model": model, "error": str(e)[:200]}})
         self._cooldown[model] = time.monotonic() + _GONE_S
+
+    def _retry_wait(self, e: ProviderError, attempt: int) -> float | None:
+        """Seconds to wait before trying a busy model once more inside the same reply; None to move on.
+        The server's Retry-After is honored when present, capped so one reply never blocks for minutes."""
+        msg = str(e).lower()
+        if e.status == 429 and "quota" in msg and "minute" not in msg:
+            return None  # a used-up daily quota does not come back in seconds; skip to the next model
+        if e.status == NETWORK_ERROR or not e.transient or attempt >= _RETRY_TRIES:
+            return None
+        return min(e.retry_after or _RETRY_BASE_S * 2 ** attempt, _RETRY_MAX_S)
 
     def _cool(self, model: str, e: ProviderError) -> None:
         """Back off from a busy model; models that keep failing are avoided for longer."""
@@ -357,10 +428,11 @@ class LLM:
         return self._available(list(dict.fromkeys(n for n in names if n)))
 
     async def _first_success(self, candidates: list[str], call: Callable[[str], Awaitable[T]], timeout: float = FIRST_RESPONSE_TIMEOUT_S,
-                             backup_call: Callable[[Provider, str], Awaitable[T]] | None = None) -> T:
+                             backup_call: Callable[[Provider, str], Awaitable[T]] | None = None,
+                             on_notice: Callable[[str], None] | None = None) -> T:
         last: ProviderError | None = None
         last_model = candidates[0] if candidates else None
-        queue, retried = list(candidates), set()
+        queue, attempts, retried = list(candidates), {}, set()
         while queue:
             model = queue.pop(0)
             try:
@@ -379,13 +451,21 @@ class LLM:
                     queue.insert(0, model)
                     await asyncio.sleep(0.3)
                     continue
+                if (wait := self._retry_wait(e, attempts.get(model, 0))) is not None:
+                    attempts[model] = attempts.get(model, 0) + 1
+                    queue.insert(0, model)
+                    await asyncio.sleep(wait)
+                    continue
                 self._cool(model, e)
                 last, last_model = e, model
         if backup_call and (b := await self.backup()):
             try:
-                return await _timed(backup_call(*b), timeout)
+                out = await _timed(backup_call(*b), timeout)
             except ProviderError as e:
                 log.warning("the gateway could not answer either", extra={"fields": {"error": str(e)[:200]}})
+            else:
+                self._via_backup(on_notice, b[1])
+                return out
         raise describe(last, self.provider_id, last_model) if last else LLMError("No model is available.")
 
     # ---------- operations ----------
@@ -398,7 +478,7 @@ class LLM:
         candidates = await self._chat_candidates()
         last: ProviderError | None = None
         last_model = candidates[0]
-        queue, retried = list(candidates), set()
+        queue, attempts, retried = list(candidates), {}, set()
         while queue:
             model = queue.pop(0)
             started = False
@@ -429,6 +509,11 @@ class LLM:
                     queue.insert(0, model)
                     await asyncio.sleep(0.3)
                     continue
+                if not started and (wait := self._retry_wait(e, attempts.get(model, 0))) is not None:
+                    attempts[model] = attempts.get(model, 0) + 1
+                    queue.insert(0, model)
+                    await asyncio.sleep(wait)
+                    continue
                 self._cool(model, e)
                 last, last_model = e, model
         if b := await self.backup():
@@ -448,27 +533,70 @@ class LLM:
         raise describe(last, self.provider_id, last_model) if last else LLMError("No model is available.")
 
     async def generate_json(self, prompt: str, schema: dict[str, Any]) -> Any:
+        if self.provider_id == "kiro":
+            pref = str(self.settings.get("embed_provider") or "").strip().lower()
+            cands = [p for p in ([pref, *self._CLOUD_AUX_FALLBACK] if pref else list(self._CLOUD_AUX_FALLBACK))]
+            for pid in dict.fromkeys(cands):
+                if not self._usable_aux_candidate(pid):
+                    continue
+                key = self.settings.api_key(pid)
+                base = self.settings.provider_cfg(pid)["base_url"]
+                aux = make_provider(pid, key, base)
+                try:
+                    model = self.settings.provider_cfg(pid).get("chat_model") or ""
+                    if not model:
+                        models = await aux.list_models()
+                        cls = provider_class(pid)
+                        chat = cls.pick_chat(models)
+                        model = cls.pick_utility(models, chat) or chat
+                    if not model:
+                        continue
+                    return await aux.generate_json(model, prompt, schema)
+                except ProviderError as e:
+                    raise describe(e, pid, None) from e
+                finally:
+                    await aux.aclose()
+            raise LLMNotConfigured("No auxiliary cloud model is configured for Kiro JSON extraction.")
         p = self.provider()
         return await self._first_success(await self._utility_candidates(), lambda m: p.generate_json(m, prompt, schema),
                                          backup_call=lambda bp, bm: bp.generate_json(bm, prompt, schema))
 
     async def embed(self, texts: list[str], task: str) -> list[list[float]]:
-        if not self.can_embed:
+        resolved = self.resolve_embed_provider()
+        if resolved is None:
             raise LLMNotConfigured("No embedding model is selected.")
-        p = self.provider()
-        model = self.embed_model
-        for attempt in range(3):
-            try:
-                out = await p.embed(model, texts, task)
-                self._ok(model)
-                break
-            except ProviderError as e:
-                if attempt == 2 or not e.transient:
-                    raise describe(e, self.provider_id, model) from e
-                await asyncio.sleep(1.0 * (attempt + 1))
-        if len(out) != len(texts):
-            raise LLMError(f"The provider returned {len(out)} embeddings for {len(texts)} inputs.")
-        return out
+        target_pid, model = resolved
+        transient = target_pid != self.provider_id
+        p = (
+            make_provider(target_pid, self.settings.api_key(target_pid), self.settings.provider_cfg(target_pid)["base_url"])
+            if transient
+            else self.provider()
+        )
+        try:
+            if not model:
+                try:
+                    models = await p.list_models()
+                except ProviderError as e:
+                    raise describe(e, target_pid, None) from e
+                model = provider_class(target_pid).pick_embed(models)
+                if not model:
+                    raise LLMNotConfigured(f"No embedding model is available for {PRESETS[target_pid]['name']}.")
+                self.settings.set_provider_cfg(target_pid, embed_model=model)
+            for attempt in range(3):
+                try:
+                    out = await p.embed(model, texts, task)
+                    self._ok(model)
+                    break
+                except ProviderError as e:
+                    if attempt == 2 or not e.transient:
+                        raise describe(e, target_pid, model) from e
+                    await asyncio.sleep(1.0 * (attempt + 1))
+            if len(out) != len(texts):
+                raise LLMError(f"The provider returned {len(out)} embeddings for {len(texts)} inputs.")
+            return out
+        finally:
+            if transient:
+                await p.aclose()
 
     async def run_agent(
         self,
@@ -497,7 +625,7 @@ class LLM:
         step: Step | None = None
         last: ProviderError | None = None
         last_model = preferred
-        queue, retried = await self._chat_candidates(), set()
+        queue, attempts, retried = await self._chat_candidates(), {}, set()
         while queue:
             candidate = queue.pop(0)
             try:
@@ -518,6 +646,11 @@ class LLM:
                     retried.add(candidate)
                     queue.insert(0, candidate)
                     await asyncio.sleep(0.3)
+                    continue
+                if (wait := self._retry_wait(e, attempts.get(candidate, 0))) is not None:
+                    attempts[candidate] = attempts.get(candidate, 0) + 1
+                    queue.insert(0, candidate)
+                    await asyncio.sleep(wait)
                     continue
                 self._cool(candidate, e)
                 last, last_model = e, candidate

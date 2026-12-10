@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 from ctypes import wintypes
-from typing import Iterator
+from pathlib import Path
+from typing import Any, Callable, Iterator
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 ole32 = ctypes.WinDLL("ole32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
@@ -72,12 +76,513 @@ def visible_windows_of(pid: int) -> list[int]:
     return found
 
 
+GWL_STYLE = -16
+WS_CAPTION = 0x00C00000
+MONITOR_DEFAULTTONEAREST = 2
+SW_SHOWMINIMIZED = 2
+SW_SHOWMAXIMIZED = 3
+SW_RESTORE = 9
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", wintypes.POINT),
+        ("ptMaxPosition", wintypes.POINT),
+        ("rcNormalPosition", wintypes.RECT),
+    ]
+
+
 user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
 user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+_get_window_long_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+_get_window_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+_get_window_long_ptr.restype = ctypes.c_ssize_t
+user32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+user32.GetWindowPlacement.restype = wintypes.BOOL
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.IsZoomed.argtypes = [wintypes.HWND]
+user32.IsZoomed.restype = wintypes.BOOL
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x80
+WM_CLOSE = 0x0010
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SKIP_WINDOW_TITLES = frozenset({"Program Manager", "Windows Input Experience"})
+
+
+def process_name(pid: int) -> str:
+    """Executable basename (e.g. 'Antigravity.exe') for `pid`, or '' if unavailable."""
+    if not pid:
+        return ""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return Path(buf.value).name
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def window_class_name(hwnd: int) -> str:
+    """Win32 window class name for `hwnd`, or '' if unavailable."""
+    if not hwnd:
+        return ""
+    buf = ctypes.create_unicode_buffer(256)
+    n = user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value[:n] if n > 0 else ""
+
+
+def is_window_alive(hwnd: int) -> bool:
+    """Whether `hwnd` still refers to an existing, visible top-level window."""
+    return bool(hwnd) and bool(user32.IsWindow(hwnd)) and bool(user32.IsWindowVisible(hwnd))
+
+
+def post_wm_close(hwnd: int) -> bool:
+    """Post WM_CLOSE politely to one specific window handle."""
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+    return bool(user32.PostMessageW(hwnd, WM_CLOSE, 0, 0))
+
+
+class WindowTracker:
+    """Thread-safe session tracker for top-level windows launched by JARVIS."""
+
+    def __init__(self, alive_fn: Callable[[int], bool] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._items: dict[int, dict[str, Any]] = {}
+        self._alive_fn = alive_fn
+
+    def _is_alive(self, hwnd: int, alive_fn: Callable[[int], bool] | None = None) -> bool:
+        fn = alive_fn or self._alive_fn or is_window_alive
+        try:
+            return bool(fn(hwnd))
+        except Exception:
+            return False
+
+    def _prune_locked(self, alive_fn: Callable[[int], bool] | None = None) -> int:
+        stale = [h for h in self._items if not self._is_alive(h, alive_fn)]
+        for h in stale:
+            del self._items[h]
+        return len(stale)
+
+    def prune(self, alive_fn: Callable[[int], bool] | None = None) -> int:
+        with self._lock:
+            return self._prune_locked(alive_fn)
+
+    def record(self, hwnd: int, *, pid: int = 0, app_name: str = "", process_name: str = "",
+               title: str = "", opened_at: float | None = None) -> dict[str, Any]:
+        entry = {
+            "hwnd": int(hwnd),
+            "pid": int(pid),
+            "app_name": app_name,
+            "process_name": process_name,
+            "title": title,
+            "opened_at": time.time() if opened_at is None else float(opened_at),
+        }
+        with self._lock:
+            self._items[int(hwnd)] = entry
+            return dict(entry)
+
+    def forget(self, hwnd: int) -> None:
+        with self._lock:
+            self._items.pop(int(hwnd), None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+    def get(self, hwnd: int, *, prune: bool = True, alive_fn: Callable[[int], bool] | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            if prune:
+                self._prune_locked(alive_fn)
+            item = self._items.get(int(hwnd))
+            return dict(item) if item is not None else None
+
+    def snapshot(self, *, prune: bool = True, alive_fn: Callable[[int], bool] | None = None) -> dict[int, dict[str, Any]]:
+        with self._lock:
+            if prune:
+                self._prune_locked(alive_fn)
+            return {h: dict(v) for h, v in self._items.items()}
+
+
+TRACKER = WindowTracker()
+
+
+class ActionJournal:
+    """Thread-safe bounded in-memory log of recent reversible desktop actions for follow-up reverts."""
+
+    def __init__(self, maxlen: int = 20) -> None:
+        self._lock = threading.Lock()
+        self._maxlen = max(1, int(maxlen))
+        self._items: list[dict[str, Any]] = []
+
+    def record(
+        self,
+        action: str,
+        *,
+        target: str = "",
+        before: dict[str, Any] | None = None,
+        after: dict[str, Any] | None = None,
+        verified: bool = True,
+        status: str = "ok",
+        timestamp: float | None = None,
+    ) -> dict[str, Any]:
+        entry = {
+            "action": action,
+            "target": target,
+            "before": dict(before or {}),
+            "after": dict(after or {}),
+            "verified": bool(verified),
+            "status": status,
+            "timestamp": time.time() if timestamp is None else float(timestamp),
+        }
+        with self._lock:
+            self._items.append(entry)
+            if len(self._items) > self._maxlen:
+                del self._items[:-self._maxlen]
+            return dict(entry)
+
+    def recent(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(x) for x in reversed(self._items[-max(1, int(limit)):])]
+
+    def last(self, action_prefix: str | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            for item in reversed(self._items):
+                if not action_prefix or item["action"].startswith(action_prefix):
+                    return dict(item)
+        return None
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+JOURNAL = ActionJournal(maxlen=20)
+
+
+def get_foreground_window_info(windows: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    """Return concrete identity metadata for the current non-JARVIS foreground window, if any."""
+    fg = int(user32.GetForegroundWindow() or 0)
+    if fg and windows:
+        for w in windows:
+            if int(w.get("hwnd") or 0) == fg:
+                if w.get("jarvis"):
+                    break
+                return {
+                    "hwnd": fg,
+                    "pid": int(w.get("pid") or 0),
+                    "process_name": str(w.get("process_name") or ""),
+                    "app": str(w.get("app") or ""),
+                    "title": str(w.get("title") or ""),
+                }
+    if fg and is_window_alive(fg):
+        parent_pid = int(os.environ.get("JARVIS_PARENT_PID", "0") or 0)
+        self_pid = os.getpid()
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if pid.value != self_pid and not (parent_pid and pid.value == parent_pid):
+            n = user32.GetWindowTextLengthW(fg)
+            title = ""
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(fg, buf, n + 1)
+                title = buf.value
+            pname = process_name(pid.value)
+            app = pname[:-4] if pname.lower().endswith(".exe") else pname
+            return {
+                "hwnd": fg,
+                "pid": int(pid.value),
+                "process_name": pname,
+                "app": app,
+                "title": title,
+            }
+    if windows:
+        active = next((w for w in windows if w.get("active") and not w.get("jarvis")), None)
+        if active:
+            return {
+                "hwnd": int(active["hwnd"]),
+                "pid": int(active.get("pid") or 0),
+                "process_name": str(active.get("process_name") or ""),
+                "app": str(active.get("app") or ""),
+                "title": str(active.get("title") or ""),
+            }
+    return None
+
+
+def enum_top_windows() -> list[dict[str, Any]]:
+    """Visible top-level application windows front-to-back with concrete identity metadata."""
+    parent_pid = int(os.environ.get("JARVIS_PARENT_PID", "0") or 0)
+    self_pid = os.getpid()
+    fg = user32.GetForegroundWindow()
+    out: list[dict[str, Any]] = []
+
+    def cb(hwnd: int, _: int) -> bool:
+        rect = wintypes.RECT()
+        if not user32.IsWindowVisible(hwnd) or user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW:
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        minimized = bool(user32.IsIconic(hwnd))
+        if not n or not (minimized or user32.GetWindowRect(hwnd, ctypes.byref(rect)) and rect.right - rect.left > 100):
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        title = buf.value
+        if title in _SKIP_WINDOW_TITLES:
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        pname = process_name(pid.value)
+        app = pname[:-4] if pname.lower().endswith(".exe") else pname
+        out.append({
+            "hwnd": int(hwnd),
+            "pid": int(pid.value),
+            "process_name": pname,
+            "app": app,
+            "title": title,
+            "class_name": window_class_name(hwnd),
+            "minimized": minimized,
+            "active": hwnd == fg,
+            "jarvis": pid.value == self_pid or (bool(parent_pid) and pid.value == parent_pid),
+        })
+        return True
+
+    user32.EnumWindows(_WNDENUMPROC(cb), 0)
+    return out
+
+
+def top_foreground_app() -> dict[str, str] | None:
+    """Return {front_app, front_title} for the topmost non-JARVIS visible window without enumerating all windows."""
+    parent_pid = int(os.environ.get("JARVIS_PARENT_PID", "0") or 0)
+    self_pid = os.getpid()
+    found: dict[str, str] | None = None
+
+    def cb(hwnd: int, _: int) -> bool:
+        nonlocal found
+        rect = wintypes.RECT()
+        if not user32.IsWindowVisible(hwnd) or user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW:
+            return True
+        if user32.IsIconic(hwnd):
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        if not n or not (user32.GetWindowRect(hwnd, ctypes.byref(rect)) and rect.right - rect.left > 100):
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        title = buf.value
+        if title in _SKIP_WINDOW_TITLES:
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == self_pid or (parent_pid and pid.value == parent_pid):
+            return True
+        pname = process_name(pid.value)
+        app = pname[:-4] if pname.lower().endswith(".exe") else pname
+        found = {"front_app": app, "front_title": title[:120]}
+        return False
+
+    user32.EnumWindows(_WNDENUMPROC(cb), 0)
+    return found
+
+
+def _rect_dict(r: wintypes.RECT) -> dict[str, int]:
+    return {"left": int(r.left), "top": int(r.top), "right": int(r.right), "bottom": int(r.bottom)}
+
+
+def classify_window_state(
+    window_rect: dict[str, int],
+    monitor_rect: dict[str, int],
+    work_area: dict[str, int],
+    *,
+    minimized: bool = False,
+    zoomed: bool = False,
+    has_caption: bool = True,
+    tolerance: int = 4,
+) -> tuple[str, bool, str]:
+    """Classify window placement and state ('fullscreen'|'minimized'|'maximized'|'normal')."""
+    if minimized:
+        return "minimized", False, "minimized"
+
+    placement = "maximized" if zoomed else "normal"
+    m_w = monitor_rect["right"] - monitor_rect["left"]
+    m_h = monitor_rect["bottom"] - monitor_rect["top"]
+    w_w = window_rect["right"] - window_rect["left"]
+    w_h = window_rect["bottom"] - window_rect["top"]
+
+    covers_monitor = (
+        m_w > 0
+        and m_h > 0
+        and window_rect["left"] <= monitor_rect["left"] + tolerance
+        and window_rect["top"] <= monitor_rect["top"] + tolerance
+        and window_rect["right"] >= monitor_rect["right"] - tolerance
+        and window_rect["bottom"] >= monitor_rect["bottom"] - tolerance
+        and w_w <= m_w + 32
+        and w_h <= m_h + 32
+    )
+    work_matches_monitor = (
+        abs(work_area["left"] - monitor_rect["left"]) <= tolerance
+        and abs(work_area["top"] - monitor_rect["top"]) <= tolerance
+        and abs(work_area["right"] - monitor_rect["right"]) <= tolerance
+        and abs(work_area["bottom"] - monitor_rect["bottom"]) <= tolerance
+    )
+
+    if covers_monitor and (not has_caption or not work_matches_monitor or not zoomed):
+        return "fullscreen", True, placement
+    if zoomed:
+        return "maximized", False, "maximized"
+    return "normal", False, placement
+
+
+def get_window_state(hwnd: int) -> dict[str, Any]:
+    """Inspect real Win32 geometry, monitor bounds, style, placement, and fullscreen/foreground status."""
+    hwnd = int(hwnd)
+    if not is_window_alive(hwnd):
+        return {
+            "hwnd": hwnd,
+            "alive": False,
+            "window_rect": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+            "monitor_rect": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+            "work_area": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+            "placement": "normal",
+            "is_fullscreen": False,
+            "state": "normal",
+            "is_foreground": False,
+            "has_caption": False,
+        }
+
+    with physical_pixels():
+        w_rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(w_rect))
+        mon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        has_mon = bool(mon and user32.GetMonitorInfoW(mon, ctypes.byref(mi)))
+        m_rect = mi.rcMonitor if has_mon else w_rect
+        wa_rect = mi.rcWork if has_mon else m_rect
+
+        wp = WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+        has_wp = bool(user32.GetWindowPlacement(hwnd, ctypes.byref(wp)))
+
+        minimized = bool(user32.IsIconic(hwnd)) or (has_wp and wp.showCmd == SW_SHOWMINIMIZED)
+        zoomed = bool(user32.IsZoomed(hwnd)) or (has_wp and wp.showCmd == SW_SHOWMAXIMIZED)
+        style = int(_get_window_long_ptr(hwnd, GWL_STYLE))
+        has_caption = (style & WS_CAPTION) == WS_CAPTION
+        is_fg = int(user32.GetForegroundWindow() or 0) == hwnd
+
+    window_dict = _rect_dict(w_rect)
+    monitor_dict = _rect_dict(m_rect)
+    work_dict = _rect_dict(wa_rect)
+    state, is_fullscreen, placement = classify_window_state(
+        window_dict,
+        monitor_dict,
+        work_dict,
+        minimized=minimized,
+        zoomed=zoomed,
+        has_caption=has_caption,
+    )
+    return {
+        "hwnd": hwnd,
+        "alive": True,
+        "window_rect": window_dict,
+        "monitor_rect": monitor_dict,
+        "work_area": work_dict,
+        "placement": placement,
+        "is_fullscreen": is_fullscreen,
+        "state": state,
+        "is_foreground": is_fg,
+        "has_caption": has_caption,
+    }
+
+
+def focus_window(hwnd: int, timeout: float = 0.6) -> bool:
+    """Bring a target HWND to foreground and verify GetForegroundWindow() == hwnd."""
+    hwnd = int(hwnd)
+    if not is_window_alive(hwnd):
+        return False
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    if int(user32.GetForegroundWindow() or 0) == hwnd:
+        return True
+
+    deadline = time.monotonic() + max(0.05, timeout)
+    while True:
+        user32.keybd_event(0x12, 0, 0, 0)  # Alt tap allows SetForegroundWindow from background thread
+        user32.SetForegroundWindow(hwnd)
+        user32.keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0)
+        if int(user32.GetForegroundWindow() or 0) == hwnd:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def inspect_windows(include_jarvis: bool = False) -> list[dict[str, Any]]:
+    """Enumerate visible top-level windows enriched with state, fullscreen status, and JARVIS ownership."""
+    wins = enum_top_windows()
+    live_hwnds = {w["hwnd"] for w in wins}
+    tracked = TRACKER.snapshot(prune=True, alive_fn=lambda h: h in live_hwnds or is_window_alive(h))
+    enriched: list[dict[str, Any]] = []
+    for w in wins:
+        if not include_jarvis and w["jarvis"]:
+            continue
+        meta = tracked.get(w["hwnd"])
+        st = get_window_state(w["hwnd"])
+        enriched.append({
+            **w,
+            "state": st["state"],
+            "is_fullscreen": st["is_fullscreen"],
+            "launched_by_jarvis": bool(meta),
+            "opened_at": meta["opened_at"] if meta else None,
+        })
+    return enriched
 
 
 def titled_windows() -> list[tuple[int, str]]:
@@ -301,6 +806,25 @@ def set_volume(percent: int) -> None:
 def set_mute(mute: bool) -> None:
     with _Endpoint() as v:
         _check(_method(v, 14, ctypes.HRESULT, wintypes.BOOL, ctypes.c_void_p)(v, bool(mute), None), "Changing mute")
+
+
+def get_brightness() -> int:
+    """Read current software display brightness (0-100) via WMI."""
+    script = "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop).CurrentBrightness"
+    out = powershell(script)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if not lines:
+        raise WinError("Brightness read returned empty output.")
+    return int(lines[0])
+
+
+def set_brightness(percent: int) -> None:
+    """Set software display brightness (0-100) via WMI."""
+    level = max(0, min(100, int(percent)))
+    powershell(
+        "Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop | "
+        f"Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=[uint32]1; Brightness=[byte]{level}}} | Out-Null"
+    )
 
 
 class PlaybackMeter:

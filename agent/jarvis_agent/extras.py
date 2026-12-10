@@ -228,14 +228,18 @@ class EmergencyHotkey:
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             if msg.message == 0x0312:  # WM_HOTKEY
-                log.warning("emergency stop pressed")
-                try:
-                    from .actions import run
+                self.trigger()
 
-                    run("stop_speaking", {})
-                except Exception:  # noqa: BLE001 - the backend still stops everything else
-                    log.exception("could not stop speaking")
-                self.report({"event": "emergency_stop"})
+    def trigger(self) -> None:
+        """The hotkey (or anything else) fired: stop the voice and tell the backend, which stops the rest."""
+        log.warning("emergency stop pressed")
+        try:
+            from .actions import run
+
+            run("stop_speaking", {})
+        except Exception:  # noqa: BLE001 - the backend still stops everything else
+            log.exception("could not stop speaking")
+        self.report({"event": "emergency_stop"})
 
 
 class DownloadWatcher:
@@ -258,16 +262,32 @@ class DownloadWatcher:
             return []
 
     def _run(self) -> None:
+        d = _downloads_dir()
         self._seen = {p.name for p in self._scan()}  # what was already there is not news
+        try:
+            last_mtime = d.stat().st_mtime_ns
+        except OSError:
+            last_mtime = 0
+        checks = 0
         while True:
             time.sleep(self.POLL_S)
+            checks += 1
+            try:
+                cur_mtime = d.stat().st_mtime_ns
+            except OSError:
+                cur_mtime = 0
+            # Skip full Downloads folder scans while directory mtime is unchanged and no downloads are active.
+            if cur_mtime == last_mtime and not self._sizes and checks % 10 != 0:
+                continue
+            last_mtime = cur_mtime
             try:
                 self.tick()
             except Exception:  # noqa: BLE001 - never stop watching over one odd file
                 log.exception("download watcher")
 
     def tick(self) -> None:
-        for p in self._scan():
+        files = self._scan()
+        for p in files:
             if p.name in self._seen or p.suffix.lower() in PARTIAL or p.name.startswith("~$"):
                 continue
             try:
@@ -281,3 +301,5 @@ class DownloadWatcher:
                 self._seen.add(p.name)
                 self._sizes.pop(p.name, None)
                 self.report({"event": "download_done", **_describe(p)})
+        if len(self._seen) > 2000:
+            self._seen &= {p.name for p in files}

@@ -77,8 +77,9 @@ def hindi_files(dl: Path) -> dict[str, str | None]:
 
 
 def voice_dir() -> Path:
-    base = Path(os.environ.get("JARVIS_DATA_DIR") or Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "JARVIS")
-    return base / "voice"
+    from jarvis_common.paths import data_dir
+
+    return data_dir() / "voice"
 
 
 def _unzip(src: Path, dest: Path) -> None:
@@ -358,8 +359,9 @@ class Voice:
         recent: list[bytes] = []  # the last ~1.6 s, to check who said "Hey JARVIS"
         log.info("listening for JARVIS (wake word%s)", " and any speech" if self.any_speech else "")
         while not stop.is_set():
+            in_dev = speech.resolve_device(speech._INPUT_DEVICE, "input")
             try:
-                with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=CHUNK) as mic:
+                with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=CHUNK, device=in_dev) as mic:
                     while not stop.is_set():
                         data, _ = mic.read(CHUNK)
                         chunk = bytes(data)
@@ -456,7 +458,8 @@ class Voice:
         self._quiet_until = time.monotonic() + seconds + 2
         self.emit({"event": "enrolling", "seconds": seconds})
         frames = []
-        with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=1600) as mic:
+        in_dev = speech.resolve_device(speech._INPUT_DEVICE, "input")
+        with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=1600, device=in_dev) as mic:
             end = time.monotonic() + seconds
             while time.monotonic() < end:
                 data, _ = mic.read(1600)
@@ -514,6 +517,10 @@ class Voice:
 
     def stop_speaking(self) -> None:
         self.speaker.stop()
+        try:
+            self.on_barge()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 _VOICE: Voice | None = None

@@ -1,4 +1,4 @@
-"""Per-action permissions: Allow, Ask or Block for each kind of thing JARVIS can do.
+﻿"""Per-action permissions: Allow, Ask or Block for each kind of thing JARVIS can do.
 
 Every tool call is mapped to a capability (or to none, for harmless and read-only steps), and the user's
 policy for that capability decides whether it runs, asks first, or is refused. A few capabilities are
@@ -7,33 +7,35 @@ every change on Ask; the owner's "Full control" turns the everyday ones to Allow
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 from .tools import ToolSpec
 
-# id -> (what the user sees, locked to at least Ask)
-CAPABILITIES: dict[str, tuple[str, bool]] = {
-    "change_files": ("Create, edit, copy and move files", False),
-    "delete_files": ("Delete files (to the Recycle Bin, recoverable)", False),
-    "erase_data": ("Erase for good: delete commands, git reset/force-push, dropping tables", False),
-    "run_commands": ("Run commands in PowerShell", False),
-    "end_processes": ("Close apps and end processes", False),
-    "close_windows": ("Close windows", False),
-    "install_software": ("Install or uninstall software", True),
-    "system_changes": ("Change system settings: registry, services, network, start-up", True),
-    "power": ("Restart, shut down or sleep the PC", True),
-    "send_or_pay": ("Press Send, Pay, Buy, Post, Delete or Confirm in an app", True),
-    "see_screen": ("Look at and read the screen", False),
-    "read_messages": ("Read Gmail and WhatsApp", False),
-    "downloads": ("Download files", False),
-    "location": ("Know where this PC is (for maps, directions and places near you)", False),
-    "send_data_out": ("Send to a website after reading private data (files, mail, messages, the screen)", True),
-    "connectors": ("Act through connectors (Slack, Notion, GitHub...): reading is always allowed", False),
-    "automations": ("Create or delete automations (jobs JARVIS runs by itself on a schedule)", True),
-    "calendar": ("Add or delete calendar events", False),
-    "other_agents": ("Send requests to other AI agents", True),
-    "coding_agents": ("Hand coding jobs to Claude Code, OpenCode or OpenHands, which change files by themselves", True),
+# id -> (what the user sees, locked to at least Ask, risk tier)
+CAPABILITIES: dict[str, tuple[str, bool, Literal["LOW", "MEDIUM", "HIGH"]]] = {
+    "change_files": ("Create, edit, copy and move files", False, "MEDIUM"),
+    "delete_files": ("Delete files (to the Recycle Bin, recoverable)", False, "MEDIUM"),
+    "erase_data": ("Erase for good: delete commands, git reset/force-push, dropping tables", True, "HIGH"),
+    "run_commands": ("Run commands in PowerShell", False, "MEDIUM"),
+    "end_processes": ("Close apps and end processes", False, "MEDIUM"),
+    "close_windows": ("Close windows", False, "MEDIUM"),
+    "install_software": ("Install or uninstall software", True, "HIGH"),
+    "system_changes": ("Change system settings: registry, services, network, start-up", True, "HIGH"),
+    "power": ("Restart, shut down or sleep the PC", True, "HIGH"),
+    "send_or_pay": ("Press Send, Pay, Buy, Post, Delete or Confirm in an app", True, "HIGH"),
+    "see_screen": ("Look at and read the screen", False, "LOW"),
+    "read_messages": ("Read Gmail and WhatsApp", False, "LOW"),
+    "downloads": ("Download files", False, "LOW"),
+    "location": ("Know where this PC is (for maps, directions and places near you)", False, "LOW"),
+    "send_data_out": ("Send to a website after reading private data (files, mail, messages, the screen)", True, "HIGH"),
+    "connectors": ("Act through connectors (Slack, Notion, GitHub...): reading is always allowed", False, "MEDIUM"),
+    "automations": ("Create or delete automations (jobs JARVIS runs by itself on a schedule)", True, "HIGH"),
+    "calendar": ("Add or delete calendar events", False, "MEDIUM"),
+    "other_agents": ("Send requests to other AI agents", True, "HIGH"),
+    "coding_agents": ("Hand coding jobs to Claude Code, OpenCode or OpenHands, which change files by themselves", True, "HIGH"),
 }
+# cap id -> LOW / MEDIUM / HIGH, so callers can look up a tier without unpacking tuples.
+RISK_TIER: dict[str, Literal["LOW", "MEDIUM", "HIGH"]] = {cap: entry[2] for cap, entry in CAPABILITIES.items()}
 POLICIES = ("allow", "ask", "block")
 ALLOWED_BY_DEFAULT = frozenset({"see_screen", "read_messages", "downloads"})
 # What "Full control" (the owner's own PC) allows without asking.
@@ -63,7 +65,10 @@ PRIVATE_READS = frozenset({"read_file", "read_document", "clipboard_get", "gmail
                            "look_at_screen", "read_window", "screenshot", "find_controls", "recent_files", "recent_downloads",
                            "find_files", "list_folder", "stored_files", "my_location", "run_command", "list_processes",
                            "hardware_info", "search_everything", "app_items", "app_read", "deep_research"})
-SENDS_OUT = frozenset({"call_api", "read_webpage", "download_file", "open_url", "web_open", "web_type", "ask_agent", "hand_off_code"})  # + connector actions
+SENDS_OUT = frozenset({"call_api", "read_webpage", "download_file", "open_url", "web_open", "web_type", "web_click",
+                       "web_search", "web_research", "deep_research", "type_text", "ask_agent", "hand_off_code"})  # + connector actions
+# (web_research / web_search / deep_research carry a model-composed query to the web; web_type / web_click / type_text
+# put model-composed text into a page or app — after a private read, all of them are a possible leak, so they ask.)
 _UPLOADS = re.compile(r"\b(invoke-webrequest|invoke-restmethod|iwr|irm|curl(\.exe)?|wget|net\.webclient|uploadstring|uploadfile|"
                       r"uploaddata|httpclient|bitsadmin|start-bitstransfer|ftp|scp|sftp|send-mailmessage)\b", re.I)
 
@@ -125,20 +130,34 @@ def capability(spec: ToolSpec, args: dict[str, Any]) -> str | None:
     return None
 
 
-def policy(cap: str, saved: dict[str, str] | None, full_control: bool) -> str:
-    """allow, ask or block for one capability."""
-    label_locked = CAPABILITIES.get(cap, ("", True))
+AUTONOMY_LEVELS = ("supervised", "standard", "full")  # Task 30: autonomy_level setting, user-only
+
+
+def policy(cap: str, saved: dict[str, str] | None, full_control: bool, autonomy: str = "standard") -> str:
+    """allow, ask or block for one capability. autonomy (Task 30): "supervised" prompts for every mapped
+    capability (a block stays a block); "standard" is the usual behaviour; "full" allows what the owner's
+    Full control would. Locked capabilities are never "allow" at any level."""
+    locked_tier = CAPABILITIES.get(cap, ("", True, "HIGH"))
+    locked, tier = locked_tier[1], locked_tier[2]
+    if autonomy not in AUTONOMY_LEVELS:
+        autonomy = "standard"
     chosen = (saved or {}).get(cap)
+    if autonomy == "supervised":
+        return "block" if chosen == "block" else "ask"  # every mapped capability asks; nothing runs silently
+    effective_full = full_control or (autonomy == "full")
     if chosen not in POLICIES:
-        chosen = "allow" if cap in ALLOWED_BY_DEFAULT or (full_control and cap in FULL_CONTROL) else "ask"
-    if label_locked[1] and chosen == "allow":
-        return "ask"
+        chosen = "allow" if cap in ALLOWED_BY_DEFAULT or (effective_full and cap in FULL_CONTROL) else "ask"
+    if locked and chosen == "allow":
+        return "ask"  # a locked capability can be blocked, never silently allowed, at any autonomy level
+    if autonomy == "full" and tier == "HIGH" and chosen == "allow":
+        return "ask"  # high risk always prompts, even with full autonomy
     return chosen
 
 
 def decide(spec: ToolSpec, args: dict[str, Any], saved: dict[str, str] | None = None, full_control: bool = False,
-           read_private: bool = False) -> tuple[str, str | None]:
-    """(allow | ask | block, capability) for one tool call. read_private: private data was read earlier in this request."""
+           read_private: bool = False, *, autonomy: str = "standard") -> tuple[str, str | None]:
+    """(allow | ask | block, capability) for one tool call. read_private: private data was read earlier in this request.
+    autonomy (Task 30): "supervised"|"standard"|"full" — threaded from settings.autonomy_level."""
     cap = capability(spec, args)
     web_calendar = spec.name == "calendar_add" and str(args.get("calendar") or "").lower() in ("google", "outlook_web")
     if read_private and (spec.name in SENDS_OUT or spec.risk == "connector" or web_calendar or
@@ -146,13 +165,13 @@ def decide(spec: ToolSpec, args: dict[str, Any], saved: dict[str, str] | None = 
         cap = "send_data_out"
     if cap is None:
         return "allow", None
-    return policy(cap, saved, full_control), cap
+    return policy(cap, saved, full_control, autonomy), cap
 
 
-def overview(saved: dict[str, str] | None, full_control: bool) -> list[dict[str, Any]]:
+def overview(saved: dict[str, str] | None, full_control: bool, autonomy: str = "standard") -> list[dict[str, Any]]:
     """Every capability with its current policy, for Settings."""
-    return [{"id": cap, "label": label, "locked": locked, "policy": policy(cap, saved, full_control)}
-            for cap, (label, locked) in CAPABILITIES.items()]
+    return [{"id": cap, "label": label, "locked": locked, "risk_tier": tier, "policy": policy(cap, saved, full_control, autonomy)}
+            for cap, (label, locked, tier) in CAPABILITIES.items()]
 
 
 def blocked_message(cap: str) -> str:

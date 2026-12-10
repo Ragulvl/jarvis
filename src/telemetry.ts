@@ -50,12 +50,14 @@ export interface Telemetry {
 
 const empty: Telemetry = { reachable: false, health: null, agent: null, cpu: [], ram: [], logs: [], memory: null };
 
-/** Polls the backend while it is online. Everything returned is a real reading. */
-export function useTelemetry(conn: Connection | null, logFile: LogFile): Telemetry {
+/** Polls the backend while visible and online. Only fetches logs/memory when `details` is true (System drawer). */
+export function useTelemetry(conn: Connection | null, logFile: LogFile, details = false): Telemetry {
   const [t, setT] = useState<Telemetry>(empty);
   const lastAge = useRef<number | null>(null);
   const logFileRef = useRef(logFile);
   logFileRef.current = logFile;
+  const detailsRef = useRef(details);
+  detailsRef.current = details;
 
   useEffect(() => {
     if (!conn) {
@@ -67,48 +69,71 @@ export function useTelemetry(conn: Connection | null, logFile: LogFile): Telemet
     const base = `http://127.0.0.1:${conn.port}`;
     const auth = { Authorization: `Bearer ${conn.token}` };
 
-    const tick = async () => {
+    const tick = async (force = false) => {
+      if (stopped || (document.hidden && !force)) return;
+      const wantDetails = detailsRef.current;
       try {
         const [h, a, l, m] = await Promise.all([
           fetch(`${base}/health`).then((r) => r.json() as Promise<BackendHealth>),
           fetch(`${base}/api/agent`, { headers: auth }).then((r) => r.json() as Promise<AgentDetails>),
-          fetch(`${base}/api/logs?file=${logFileRef.current}&n=60`, { headers: auth }).then(
-            (r) => r.json() as Promise<{ lines: LogLine[] }>,
-          ),
-          fetch(`${base}/api/memories/stats`, { headers: auth }).then((r) =>
-            r.ok ? (r.json() as Promise<MemoryStats>) : null,
-          ),
+          wantDetails
+            ? fetch(`${base}/api/logs?file=${logFileRef.current}&n=60`, { headers: auth }).then(
+                (r) => r.json() as Promise<{ lines: LogLine[] }>,
+              )
+            : Promise.resolve(null),
+          wantDetails
+            ? fetch(`${base}/api/memories/stats`, { headers: auth }).then((r) =>
+                r.ok ? (r.json() as Promise<MemoryStats>) : null,
+              )
+            : Promise.resolve(null),
         ]);
         if (stopped) return;
         setT((prev) => {
-          // Only record a sample when a new heartbeat has arrived.
           const age = a.heartbeat_age_s;
           const fresh = a.connected && age !== null && (lastAge.current === null || age < lastAge.current);
           lastAge.current = age;
           const push = (arr: number[], v: number | undefined) =>
             fresh && typeof v === "number" ? [...arr, v].slice(-HISTORY) : arr;
+          const nextLogs = l ? l.lines : prev.logs;
+          const nextMem = m ?? prev.memory;
+          if (
+            !wantDetails &&
+            !fresh &&
+            prev.reachable &&
+            prev.agent?.connected === a.connected &&
+            prev.agent?.stats?.cpu_percent === a.stats.cpu_percent &&
+            prev.agent?.stats?.ram_percent === a.stats.ram_percent &&
+            prev.agent?.stats?.disk_percent === a.stats.disk_percent
+          ) {
+            return prev;
+          }
           return {
             reachable: true,
             health: h,
             agent: a,
             cpu: push(prev.cpu, a.stats.cpu_percent),
             ram: push(prev.ram, a.stats.ram_percent),
-            logs: l.lines,
-            memory: m,
+            logs: nextLogs,
+            memory: nextMem,
           };
         });
       } catch {
-        if (!stopped) setT((prev) => ({ ...prev, reachable: false }));
+        if (!stopped) setT((prev) => (prev.reachable ? { ...prev, reachable: false } : prev));
       }
     };
 
-    tick();
-    const id = window.setInterval(tick, 2000);
+    tick(true);
+    const id = window.setInterval(() => tick(false), details ? 2500 : 5000);
+    const onVis = () => {
+      if (!document.hidden) tick(true);
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       stopped = true;
       window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
     };
-  }, [conn]);
+  }, [conn, details]);
 
   return t;
 }

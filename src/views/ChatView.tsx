@@ -1,17 +1,18 @@
-import { KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ActionEvent, BROWSER_TOOLS, Message, answerConfirmation, forSpeech, getMessages, listenNow, speak, streamChat, toggleBrowserPanel } from "../api";
+import { KeyboardEvent, ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ActionEvent, BROWSER_TOOLS, ConnectionLostError, Message, answerConfirmation, forSpeech, getMessages, listenNow, speak, streamChat, toggleBrowserPanel } from "../api";
+import { AlertCircleIcon, ArrowRightIcon, BanIcon, CheckIcon, KeyboardIcon, MicIcon, StopSquareIcon, WaveformIcon, XCircleIcon } from "../components/Icons";
 import { Activity, emitPulse, emitSend } from "../fx/activity";
 import { t } from "../i18n";
 import type { Connection } from "../shell";
 
 type Line = Message & { pending?: boolean };
 
-const ICON: Record<ActionEvent["status"], string> = {
-  running: "",
-  awaiting_confirmation: "?",
-  done: "✓",
-  failed: "✕",
-  declined: "⊘",
+const ICON: Record<ActionEvent["status"], ReactNode> = {
+  running: null,
+  awaiting_confirmation: <AlertCircleIcon size={13} />,
+  done: <CheckIcon size={13} />,
+  failed: <XCircleIcon size={13} />,
+  declined: <BanIcon size={13} />,
 };
 
 /** One action JARVIS took. Risky ones become an Allow/Deny card until answered. */
@@ -50,12 +51,16 @@ function ActionRow({ a, live, onAnswer }: { a: ActionEvent; live: boolean; onAns
   );
 }
 type Notice = { tone: "warn" | "bad" | "dim"; text: string };
-type Voice = "off" | "listening" | "transcribing" | "speaking" | "connecting" | "live";
+type Voice = "off" | "listening" | "transcribing" | "thinking" | "working" | "awaiting_confirm" | "reconnecting" | "speaking" | "connecting" | "live";
 
 const HINT: Record<Voice, string> = {
   off: "Just say “Jarvis”, “hello” or what you need",
   connecting: "Connecting…",
+  reconnecting: "Reconnecting…",
   live: "Listening. Just talk",
+  thinking: "Thinking…",
+  working: "Working…",
+  awaiting_confirm: "Say Yes or Cancel · tap to stop",
   speaking: "Speaking. Talk to interrupt",
   listening: "Listening…",
   transcribing: "Understanding…",
@@ -101,6 +106,7 @@ export default function ChatView({
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [dropped, setDropped] = useState(false); // the stream died mid-reply: offer a resync, never a hanging spinner
   const abort = useRef<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -138,6 +144,16 @@ export default function ChatView({
     bottom.current?.scrollIntoView({ block: "end", behavior: "smooth" });
   }, [lines]);
 
+  // A dropped stream: refetch the conversation instead of re-asking, so nothing is duplicated or lost.
+  const resync = () => {
+    setDropped(false);
+    setNotice(null);
+    const id = ownConversation.current ?? conversationId;
+    if (id && conn) {
+      getMessages(conn, id).then(setLines).catch((e) => setNotice({ tone: "bad", text: (e as Error).message }));
+    }
+  };
+
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
@@ -170,6 +186,7 @@ export default function ChatView({
     if (!conn || !text || streaming) return;
     if (spoken === undefined) setInput("");
     setNotice(null);
+    setDropped(false);
     emitSend();
     onActivity("thinking");
     const tempUser = `u-${Date.now()}`;
@@ -257,7 +274,11 @@ export default function ChatView({
       });
     } catch (e) {
       if ((e as Error).name === "AbortError") setNotice({ tone: "dim", text: "Stopped." });
-      else {
+      else if (e instanceof ConnectionLostError) {
+        failed = true;
+        setDropped(true);
+        setNotice({ tone: "bad", text: "Connection lost — the reply may be incomplete." });
+      } else {
         failed = true;
         setNotice({ tone: "bad", text: (e as Error).message });
       }
@@ -353,10 +374,17 @@ export default function ChatView({
       </div>
 
       <div className="dock">
+        {dropped && (
+          <div className="notice bad" role="alert">
+            Connection lost.
+            <button className="resync" onClick={resync}>Resync conversation</button>
+          </div>
+        )}
         {notice && <div className={`notice ${notice.tone}`}>{notice.text}</div>}
         {!configured && conn && (
           <button className="connect" onClick={goSettings}>
-            Connect an AI provider to start →
+            <span>Connect an AI provider to start</span>
+            <ArrowRightIcon size={14} />
           </button>
         )}
         {!typing ? (
@@ -371,17 +399,17 @@ export default function ChatView({
             >
               <span className="orb-ring" />
               <span className="orb-ring r2" />
-              <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" /></svg>
+              <MicIcon size={25} />
             </button>
             <button className="kbd" onClick={() => chooseText(true)} aria-label="Type instead" title="Type instead (or just start typing)">
-              <svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.5" /><path d="M6 10h1M9.5 10h1M13 10h1M16.5 10h1M7 14h10" /></svg>
+              <KeyboardIcon size={17} />
             </button>
             <div className="voice-hint">{HINT[voice]}</div>
           </div>
         ) : (
         <div className={`composer ${streaming ? "busy" : ""}`}>
           <button className="mic to-voice" onClick={() => chooseText(false)} aria-label="Back to voice" title="Back to voice mode">
-            <svg viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" /></svg>
+            <WaveformIcon size={18} />
           </button>
           <textarea
             ref={box}
@@ -394,15 +422,15 @@ export default function ChatView({
             aria-label="Message JARVIS"
           />
           <button className="mic" disabled={!configured || !conn || streaming} onClick={talk} aria-label="Talk to JARVIS" title="Talk (Ctrl+Space)">
-            <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" /></svg>
+            <MicIcon size={18} />
           </button>
           {streaming ? (
             <button className="send stop" onClick={() => abort.current?.abort()} aria-label="Stop generating" title="Stop">
-              <svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" /></svg>
+              <StopSquareIcon size={15} />
             </button>
           ) : (
             <button className="send" disabled={!configured || !input.trim()} onClick={() => send()} aria-label="Send" title="Send (Enter)">
-              <svg viewBox="0 0 24 24"><path d="M4 12h13M12 5l7 7-7 7" /></svg>
+              <ArrowRightIcon size={17} />
             </button>
           )}
         </div>

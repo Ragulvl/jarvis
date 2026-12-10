@@ -16,6 +16,7 @@ import platform
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -223,51 +224,367 @@ def find_apps(args: dict[str, Any]) -> dict[str, Any]:
     return {"matches": [{"name": a["name"], "score": round(s, 2)} for s, a in _match_apps(q)[:8] if s > 0.4]}
 
 
+APP_PROCESS = {"calculator": "calculatorapp", "calc": "calculatorapp", "settings": "systemsettings", "photos": "photos",
+               "camera": "windowscamera", "clock": "time", "alarms": "time", "snipping tool": "snippingtool", "paint": "mspaint",
+               "word": "winword", "powerpoint": "powerpnt", "edge": "msedge", "microsoft edge": "msedge",
+               "vs code": "code", "vscode": "code", "visual studio code": "code", "google chrome": "chrome"}
+
+_PROTECTED_PROCESSES = frozenset({
+    "explorer", "winlogon", "csrss", "lsass", "services", "svchost", "system", "dwm", "jarvis", "python", "pythonw",
+    # hosts shared by many windows: ending one terminates Store apps, the Start menu, or the taskbar
+    "applicationframehost", "shellexperiencehost", "startmenuexperiencehost", "searchhost", "sihost", "runtimebroker",
+    "textinputhost", "ctfmon", "fontdrvhost", "lockapp",
+})
+
+_GENERIC_APP_WORDS = frozenset({"app", "for", "the", "and", "windows", "microsoft"})
+
+
+def _app_match_terms(requested: str, display_name: str = "") -> set[str]:
+    raw = requested.lower().strip().removesuffix(".exe")
+    alias = _ALIASES.get(raw, "")
+    terms = {t for t in (raw, APP_PROCESS.get(raw, ""), alias, APP_PROCESS.get(alias, "")) if t}
+    for source in (raw, display_name.lower().removesuffix(".exe")):
+        if source:
+            terms.add(source)
+            for word in re.findall(r"[a-z0-9]+", source):
+                if len(word) >= 3 and word not in _GENERIC_APP_WORDS:
+                    terms.add(word)
+    return terms
+
+
+def _window_matches_terms(w: dict[str, Any], terms: set[str], launch_pid: int | None = None) -> bool:
+    if launch_pid and w.get("pid") == launch_pid:
+        return True
+    proc_stem = str(w.get("app") or "").lower().removesuffix(".exe")
+    pname_stem = str(w.get("process_name") or "").lower().removesuffix(".exe")
+    title = str(w.get("title") or "").lower()
+    for t in terms:
+        if t in (proc_stem, pname_stem):
+            return True
+        if len(t) >= 3 and proc_stem and (proc_stem.startswith(t) or (len(proc_stem) >= 3 and t.startswith(proc_stem))):
+            return True
+        if len(t) >= 4 and title and re.search(rf"\b{re.escape(t)}\b", title):
+            return True
+    return False
+
+
+def _same_app_window(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    pa = str(a.get("process_name") or "").lower()
+    pb = str(b.get("process_name") or "").lower()
+    if pa and pb and pa == pb:
+        return True
+    aa = str(a.get("app") or "").lower()
+    ab = str(b.get("app") or "").lower()
+    return bool(aa and ab and aa == ab)
+
+
+def _window_summary(w: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "hwnd": w["hwnd"],
+        "pid": w.get("pid", 0),
+        "process_name": w.get("process_name", ""),
+        "app": w.get("app", ""),
+        "title": w.get("title", ""),
+        "class_name": w.get("class_name", ""),
+        "state": w.get("state", "minimized" if w.get("minimized") else "normal"),
+        "is_fullscreen": bool(w.get("is_fullscreen")),
+        "launched_by_jarvis": bool(w.get("launched_by_jarvis")),
+        "opened_at": w.get("opened_at"),
+    }
+
+
+def resolve_window_candidates(
+    windows: list[dict[str, Any]],
+    *,
+    name: str = "",
+    window: str = "",
+    hwnd: int | None = None,
+    title: str = "",
+    only_jarvis_opened: bool = False,
+    latest: bool = False,
+) -> tuple[list[dict[str, Any]], str]:
+    """Resolve candidate visible windows deterministically before any window-closing action."""
+    query_label = title or window or name or (f"hwnd:{hwnd}" if hwnd is not None else "window")
+    if hwnd is not None:
+        hwnd_int = int(hwnd)
+        candidates = [w for w in windows if w["hwnd"] == hwnd_int]
+    elif name:
+        raw = name.lower().strip().removesuffix(".exe")
+        norm = APP_PROCESS.get(raw, raw)
+        alias = _ALIASES.get(raw, "")
+        alias_proc = APP_PROCESS.get(alias, "") if alias else ""
+        stems = {s for s in (raw, norm, alias, alias_proc) if s}
+        candidates = [
+            w for w in windows
+            if str(w.get("app") or "").lower() in stems
+            or str(w.get("process_name") or "").lower().removesuffix(".exe") in stems
+        ]
+        if not candidates and raw != "applicationframehost":
+            candidates = [
+                w for w in windows
+                if str(w.get("app") or "").lower() == "applicationframehost"
+                and (raw in str(w.get("title") or "").lower() or norm in str(w.get("title") or "").lower())
+            ]
+    elif window:
+        wq = window.lower().strip()
+        norm = APP_PROCESS.get(wq, wq)
+        alias = _ALIASES.get(wq, "")
+        alias_proc = APP_PROCESS.get(alias, "") if alias else ""
+        candidates = [
+            w for w in windows
+            if wq in str(w.get("title") or "").lower()
+            or wq in str(w.get("app") or "").lower()
+            or wq in str(w.get("process_name") or "").lower()
+            or (norm and norm != wq and (norm == str(w.get("app") or "").lower() or norm in str(w.get("title") or "").lower()))
+            or (alias_proc and alias_proc == str(w.get("app") or "").lower())
+        ]
+    elif title or only_jarvis_opened:
+        candidates = list(windows)
+    else:
+        raise ActionError("Specify an app name, window title, hwnd, or only_jarvis_opened=true.")
+
+    if title:
+        tq = title.lower().strip()
+        sub = [w for w in candidates if tq in str(w.get("title") or "").lower()]
+        exact = [w for w in sub if str(w.get("title") or "").lower() == tq]
+        candidates = exact if len(exact) == 1 else sub
+
+    if only_jarvis_opened:
+        pre_existing = [w for w in candidates if not w.get("launched_by_jarvis")]
+        candidates = [w for w in candidates if w.get("launched_by_jarvis")]
+        if not candidates:
+            if pre_existing:
+                titles = ", ".join(f"'{w['title'][:40]}'" for w in pre_existing[:4])
+                raise ActionError(
+                    f"JARVIS has not launched any open window matching '{query_label}' "
+                    f"({len(pre_existing)} pre-existing user window(s) left untouched: {titles})."
+                )
+            raise ActionError(f"No open window launched by JARVIS matches '{query_label}'.")
+
+    if len(candidates) > 1 and latest and all(w.get("launched_by_jarvis") for w in candidates):
+        candidates = [max(candidates, key=lambda w: w.get("opened_at") or 0.0)]
+
+    return candidates, query_label
+
+
+def close_resolved_windows(
+    candidates: list[dict[str, Any]],
+    all_windows: list[dict[str, Any]],
+    query_label: str,
+    *,
+    close_timeout: float = 3.5,
+) -> dict[str, Any]:
+    """Safely close a single uniquely resolved window via WM_CLOSE and verify disappearance."""
+    if not candidates:
+        raise ActionError(f"No open window matches '{query_label}'.")
+
+    if len(candidates) > 1:
+        return {
+            "status": "ambiguous",
+            "closed": False,
+            "name": query_label,
+            "match_count": len(candidates),
+            "candidates": [_window_summary(w) for w in candidates],
+            "message": (
+                f"Multiple open windows match '{query_label}' ({len(candidates)}). "
+                "Refusing to close blindly; ask the user which window to close, or pass hwnd, title, or only_jarvis_opened=true."
+            ),
+        }
+
+    target = candidates[0]
+    hwnd = int(target["hwnd"])
+    siblings = [w for w in all_windows if w["hwnd"] != hwnd and _same_app_window(w, target)]
+
+    if not win.post_wm_close(hwnd):
+        raise ActionError(f"Could not send WM_CLOSE to '{target.get('title') or query_label}' (hwnd={hwnd}).")
+
+    deadline = time.monotonic() + max(0.05, min(float(close_timeout), 10.0))
+    while win.is_window_alive(hwnd) and time.monotonic() < deadline:
+        time.sleep(0.15)
+
+    if win.is_window_alive(hwnd):
+        return {
+            "status": "still_open",
+            "closed": False,
+            "name": query_label or target.get("app", ""),
+            "window": target.get("title", ""),
+            "app": target.get("app", ""),
+            "hwnd": hwnd,
+            "pid": target.get("pid", 0),
+            "process_name": target.get("process_name", ""),
+            "launched_by_jarvis": bool(target.get("launched_by_jarvis")),
+            "note": "The window remained open after WM_CLOSE (it may be asking to save or showing a dialog); process was not force-killed.",
+        }
+
+    win.TRACKER.forget(hwnd)
+    win.TRACKER.prune()
+    remaining = [_window_summary(s) for s in siblings if win.is_window_alive(int(s["hwnd"]))]
+    return {
+        "status": "closed",
+        "closed": True,
+        "name": query_label or target.get("app", ""),
+        "window": target.get("title", ""),
+        "app": target.get("app", ""),
+        "hwnd": hwnd,
+        "pid": target.get("pid", 0),
+        "process_name": target.get("process_name", ""),
+        "launched_by_jarvis": bool(target.get("launched_by_jarvis")),
+        "remaining_windows": remaining,
+        "remaining_count": len(remaining),
+    }
+
+
 @action
 def open_app(args: dict[str, Any]) -> dict[str, Any]:
     name = _str(args, "name")
+    wait_s = max(0.0, min(float(args["wait_seconds"]) if args.get("wait_seconds") is not None else 4.0, 15.0))
     ranked = _match_apps(name)
-    if ranked and ranked[0][0] >= 0.6:
-        app = ranked[0][1]
-        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app['id']}"], creationflags=win.CREATE_NO_WINDOW)
+    matched_app = ranked[0][1] if (ranked and ranked[0][0] >= 0.6) else None
+    exe = None if matched_app else (shutil.which(name) or shutil.which(name + ".exe"))
+    if not matched_app and not exe:
+        close = [a["name"] for s, a in ranked[:5] if s > 0.35]
+        raise ActionError(f"No installed app matches '{name}'." + (f" Closest: {', '.join(close)}." if close else ""))
+
+    before_list = win.inspect_windows(include_jarvis=False)
+    before_hwnds = {w["hwnd"] for w in before_list}
+    prev_fg = win.get_foreground_window_info(before_list)
+    prev_info = {
+        "previous_hwnd": prev_fg["hwnd"] if prev_fg else None,
+        "previous_title": prev_fg["title"] if prev_fg else "",
+        "previous_process": prev_fg["process_name"] if prev_fg else "",
+    }
+
+    if matched_app:
+        opened_label = matched_app["name"]
         others = [a["name"] for s, a in ranked[1:4] if s >= 0.6]
-        return {"opened": app["name"], "requested": name, "other_close_matches": others}
-    exe = shutil.which(name) or shutil.which(name + ".exe")
-    if exe:
-        subprocess.Popen([exe], creationflags=subprocess.DETACHED_PROCESS)
-        return {"opened": exe, "requested": name}
-    close = [a["name"] for s, a in ranked[:5] if s > 0.35]
-    raise ActionError(f"No installed app matches '{name}'." + (f" Closest: {', '.join(close)}." if close else ""))
+        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{matched_app['id']}"], creationflags=win.CREATE_NO_WINDOW)
+        launch_pid: int | None = None
+        app_display = matched_app["name"]
+    else:
+        assert exe is not None
+        opened_label = exe
+        others = []
+        proc = subprocess.Popen([exe], creationflags=subprocess.DETACHED_PROCESS)
+        launch_pid = getattr(proc, "pid", None)
+        app_display = Path(exe).stem
 
+    terms = _app_match_terms(name, app_display)
+    deadline = time.monotonic() + wait_s
+    opened_windows: list[dict[str, Any]] = []
+    now_list = before_list
 
-APP_PROCESS = {"calculator": "calculatorapp", "calc": "calculatorapp", "settings": "systemsettings", "photos": "photos",
-               "camera": "windowscamera", "clock": "time", "alarms": "time", "snipping tool": "snippingtool", "paint": "mspaint",
-               "word": "winword", "powerpoint": "powerpnt", "edge": "msedge", "vs code": "code", "vscode": "code"}
+    while True:
+        now_list = win.inspect_windows(include_jarvis=False)
+        new_windows = [w for w in now_list if w["hwnd"] not in before_hwnds]
+        matched_new = [w for w in new_windows if _window_matches_terms(w, terms, launch_pid)]
+        if matched_new:
+            opened_windows = matched_new
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.15)
+
+    if opened_windows:
+        recorded: list[dict[str, Any]] = []
+        now_ts = time.time()
+        for idx, w in enumerate(opened_windows):
+            win.TRACKER.record(
+                w["hwnd"],
+                pid=w.get("pid", 0),
+                app_name=app_display or w.get("app", ""),
+                process_name=w.get("process_name", ""),
+                title=w.get("title", ""),
+                opened_at=now_ts + idx * 0.001,
+            )
+            recorded.append({**_window_summary(w), "launched_by_jarvis": True, "opened_at": now_ts + idx * 0.001})
+        primary = recorded[0]
+        win.JOURNAL.record(
+            "open_app",
+            target=app_display,
+            before=prev_info,
+            after={"hwnd": primary["hwnd"], "title": primary["title"], "launched_by_jarvis": True},
+            verified=True,
+            status="opened",
+        )
+        return {
+            "opened": opened_label,
+            "requested": name,
+            **({"other_close_matches": others} if others else {}),
+            "hwnd": primary["hwnd"],
+            "pid": primary["pid"],
+            "process_name": primary["process_name"],
+            "title": primary["title"],
+            "launched_by_jarvis": True,
+            "new_window_detected": True,
+            "focused_existing": False,
+            "verified": True,
+            **prev_info,
+            "opened_windows": recorded,
+        }
+
+    existing = [w for w in now_list if _window_matches_terms(w, terms)]
+    focused = next((w for w in existing if w.get("active")), existing[0] if existing else None)
+    if focused:
+        win.JOURNAL.record(
+            "open_app",
+            target=app_display,
+            before=prev_info,
+            after={"hwnd": focused["hwnd"], "title": focused.get("title", ""), "launched_by_jarvis": bool(focused.get("launched_by_jarvis"))},
+            verified=True,
+            status="focused_existing",
+        )
+    return {
+        "opened": opened_label,
+        "requested": name,
+        **({"other_close_matches": others} if others else {}),
+        "hwnd": focused["hwnd"] if focused else None,
+        "pid": focused.get("pid") if focused else None,
+        "process_name": focused.get("process_name", "") if focused else "",
+        "title": focused.get("title", "") if focused else "",
+        "launched_by_jarvis": bool(focused and focused.get("launched_by_jarvis")),
+        "new_window_detected": False,
+        "focused_existing": bool(focused),
+        "verified": bool(focused),
+        **prev_info,
+        "opened_windows": [],
+    }
 
 
 @action
 def close_app(args: dict[str, Any]) -> dict[str, Any]:
-    """Politely terminate every process whose executable name matches."""
-    name = _str(args, "name").lower().removesuffix(".exe")
-    name = APP_PROCESS.get(name, name)
-    protected = {"explorer", "winlogon", "csrss", "lsass", "services", "svchost", "system", "dwm", "jarvis", "python", "pythonw",
-                 # hosts shared by many windows: ending one closes every Store app, the Start menu or the taskbar
-                 "applicationframehost", "shellexperiencehost", "startmenuexperiencehost", "searchhost", "sihost", "runtimebroker",
-                 "textinputhost", "ctfmon", "fontdrvhost", "lockapp"}
-    if name in protected:
-        raise ActionError(f"Closing '{name}' could destabilise Windows or JARVIS itself, so I won't. To close one app's window, "
-                          "use window_control with action close.")
-    targets = [p for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower().removesuffix(".exe") == name]
-    if not targets:
-        raise ActionError(f"No running process is named '{name}'. For a Store app (Calculator, Settings, Photos...) or when unsure, "
-                          "use window_control with action close on its window instead.")
-    for p in targets:
-        try:
-            p.terminate()
-        except psutil.Error:
-            pass
-    gone, alive = psutil.wait_procs(targets, timeout=5)
-    return {"closed_processes": len(gone), "still_running": len(alive), "name": name}
+    """Safely close a specific visible application window via WM_CLOSE with ambiguity and postcondition checks."""
+    raw_name = _str(args, "name", False)
+    title = _str(args, "title", False)
+    hwnd_arg = args.get("hwnd")
+    only_jarvis_opened = bool(args.get("only_jarvis_opened") or args.get("newly_opened"))
+    latest = bool(args.get("latest") or args.get("most_recent"))
+    close_timeout = float(args["timeout"]) if args.get("timeout") is not None else 3.5
+
+    if raw_name:
+        proc_key = raw_name.lower().removesuffix(".exe")
+        norm = APP_PROCESS.get(proc_key, proc_key)
+        if proc_key in _PROTECTED_PROCESSES or norm in _PROTECTED_PROCESSES:
+            raise ActionError(
+                f"Closing '{norm}' could destabilise Windows or JARVIS itself, so I won't. "
+                "To close one app window, use window_control with action close and its title or hwnd."
+            )
+
+    all_windows = win.inspect_windows(include_jarvis=False)
+    candidates, query_label = resolve_window_candidates(
+        all_windows,
+        name=raw_name,
+        hwnd=int(hwnd_arg) if hwnd_arg is not None else None,
+        title=title,
+        only_jarvis_opened=only_jarvis_opened,
+        latest=latest,
+    )
+    if candidates and hwnd_arg is not None and not raw_name:
+        for w in candidates:
+            stem = str(w.get("app") or "").lower().removesuffix(".exe")
+            if w.get("jarvis") or stem in (_PROTECTED_PROCESSES - {"applicationframehost", "explorer"}):
+                raise ActionError(f"Closing '{stem}' could destabilise Windows or JARVIS itself, so I won't.")
+
+    return close_resolved_windows(candidates, all_windows, query_label, close_timeout=close_timeout)
 
 
 # ======================= web =======================
@@ -308,6 +625,25 @@ def _open_url(url: str, browser: str = "") -> str:
     return "default browser"
 
 
+def _open_url_with_reuse(url: str, browser: str = "", *, reuse_existing: bool = True, new_tab: bool = False) -> dict[str, Any]:
+    if reuse_existing and not new_tab:
+        from . import uictl
+
+        hit = uictl.find_or_focus_browser_tab(url, browser=browser)
+        if hit is not None:
+            return {
+                "opened": url,
+                "in": hit.get("app") or browser or "browser",
+                "reused_existing_tab": True,
+                "hwnd": hit["hwnd"],
+                "title": hit.get("title", ""),
+                "matched_by": hit.get("matched_by", "tab"),
+                "focused": bool(hit.get("focused")),
+            }
+    used = _open_url(url, browser)
+    return {"opened": url, "in": used, "reused_existing_tab": False, "new_tab": new_tab}
+
+
 @action
 def open_url(args: dict[str, Any]) -> dict[str, Any]:
     url = _str(args, "url")
@@ -316,8 +652,10 @@ def open_url(args: dict[str, Any]) -> dict[str, Any]:
             url = "https://" + url
         else:
             raise ActionError(f"'{url}' is not a web address.")
-    used = _open_url(url, _str(args, "browser", False))
-    return {"opened": url, "in": used}
+    browser = _str(args, "browser", False)
+    new_tab = bool(args.get("new_tab"))
+    reuse_existing = True if args.get("reuse_existing") is None else bool(args.get("reuse_existing"))
+    return _open_url_with_reuse(url, browser, reuse_existing=reuse_existing, new_tab=new_tab)
 
 
 @action
@@ -327,8 +665,11 @@ def web_search(args: dict[str, Any]) -> dict[str, Any]:
     if engine not in _SEARCH:
         raise ActionError(f"Unknown search engine '{engine}'. Known: {', '.join(_SEARCH)}.")
     url = _SEARCH[engine].format(urllib.parse.quote_plus(query))
-    used = _open_url(url, _str(args, "browser", False))
-    return {"searched": query, "engine": engine, "url": url, "in": used}
+    browser = _str(args, "browser", False)
+    new_tab = bool(args.get("new_tab"))
+    reuse_existing = True if args.get("reuse_existing") is None else bool(args.get("reuse_existing"))
+    res = _open_url_with_reuse(url, browser, reuse_existing=reuse_existing, new_tab=new_tab)
+    return {"searched": query, "engine": engine, "url": url, **res}
 
 
 # ======================= shopping browser =======================
@@ -346,7 +687,9 @@ def web_open(args: dict[str, Any]) -> dict[str, Any]:
     url = _str(args, "url")
     if not re.match(r"^https?://", url, re.I):
         url = "https://" + url
-    return webdrive.open_page(url)
+    reuse_existing = True if args.get("reuse_existing") is None else bool(args.get("reuse_existing"))
+    new_tab = bool(args.get("new_tab"))
+    return webdrive.open_page(url, reuse_existing=reuse_existing, new_tab=new_tab)
 
 
 @action
@@ -511,19 +854,81 @@ def attach_live(send: Any) -> live_audio.LiveAudio:
 def live_mic(args: dict[str, Any]) -> dict[str, Any]:
     if _LIVE is None:
         raise ActionError("Live audio is not ready.")
-    _LIVE.set_mic(bool(args.get("on")))
+    try:
+        ep = args.get("epoch")
+        _LIVE.set_mic(
+            bool(args.get("on")),
+            session_id=str(args.get("session_id") or ""),
+            epoch=int(ep) if ep is not None else None,
+        )
+    except RuntimeError as e:
+        raise ActionError(str(e)) from e
     return {"mic": _LIVE.mic_on}
 
 
 @action
+def audio_devices(_: dict[str, Any]) -> dict[str, Any]:
+    from . import speech
+
+    return speech.list_devices()
+
+
+@action
+def audio_config(args: dict[str, Any]) -> dict[str, Any]:
+    from . import speech
+    from .audio_dsp import normalize_barge_mode
+
+    if "input_device" in args or "output_device" in args:
+        speech.set_devices(
+            str(args.get("input_device", speech._INPUT_DEVICE) or ""),
+            str(args.get("output_device", speech._OUTPUT_DEVICE) or ""),
+        )
+    if _LIVE is not None and ("barge_in_mode" in args or "barge_in" in args):
+        mode_arg = args.get("barge_in_mode")
+        enabled_arg = args.get("barge_in") if "barge_in" in args else None
+        if mode_arg is not None:
+            _LIVE.set_barge_mode(str(mode_arg), enabled=(str(mode_arg).strip().lower() != "manual"))
+        else:
+            _LIVE.set_barge_mode("auto" if bool(enabled_arg) else "manual", enabled=bool(enabled_arg))
+    cur_mode = (
+        _LIVE.barge_in_mode
+        if _LIVE
+        else normalize_barge_mode(args.get("barge_in_mode"), barge_enabled=bool(args.get("barge_in", True)))
+    )
+    return {
+        "barge_in": _LIVE.barge_in if _LIVE else (cur_mode != "manual"),
+        "barge_in_mode": cur_mode,
+        "input_device": speech._INPUT_DEVICE,
+        "output_device": speech._OUTPUT_DEVICE,
+    }
+
+
+@action
 def voice_status(_: dict[str, Any]) -> dict[str, Any]:
-    from . import speaker
+    from . import asr, speaker, speech
 
     v = voice.instance()
     sv = speaker.verifier()
-    from . import asr
-
-    return {"enabled": v.enabled, **voice.prepare(), **asr.status(), "speaker_model": sv is not None, "voiceprint": bool(sv and sv.enrolled)}
+    prep = voice.prepare()
+    asr_st = asr.status()
+    piper_ready = bool(prep.get("piper") and Path(prep.get("voice_model") or "").is_file())
+    stt_ready = bool(asr_st.get("asr_ready") or (prep.get("whisper") and voice.FILES["whisper_model"] not in prep.get("missing", [])))
+    return {
+        "enabled": v.enabled,
+        "mode": v.mode,
+        "barge_in": _LIVE.barge_in if _LIVE else True,
+        "barge_in_mode": _LIVE.barge_in_mode if _LIVE else "auto",
+        "input_device": speech._INPUT_DEVICE,
+        "output_device": speech._OUTPUT_DEVICE,
+        **(_LIVE.diagnostics() if _LIVE else {"host_api": "idle", "input_samplerate": 16000, "frame_ms": 20, "aec_active": False}),
+        "piper_ready": piper_ready,
+        "stt_ready": stt_ready,
+        "offline_ready": bool(piper_ready and stt_ready),
+        **prep,
+        **asr_st,
+        "speaker_model": sv is not None,
+        "voiceprint": bool(sv and sv.enrolled),
+    }
 
 
 @action
@@ -557,20 +962,66 @@ def volume(args: dict[str, Any]) -> dict[str, Any]:
     op = (_str(args, "action", False) or "get").lower()
     before, muted = win.get_volume()
     step = int(args.get("step") or 10)
+    target_level: int | None = None
+    target_muted: bool | None = None
+
     if op == "set":
         if args.get("level") is None:
             raise ActionError("Missing 'level' (0-100).")
-        win.set_volume(int(args["level"]))
+        target_level = max(0, min(100, int(args["level"])))
+        win.set_volume(target_level)
     elif op == "up":
-        win.set_volume(before + step)
+        target_level = max(0, min(100, before + step))
+        win.set_volume(target_level)
     elif op == "down":
-        win.set_volume(before - step)
+        target_level = max(0, min(100, before - step))
+        win.set_volume(target_level)
     elif op in ("mute", "unmute"):
-        win.set_mute(op == "mute")
+        target_muted = op == "mute"
+        win.set_mute(target_muted)
     elif op != "get":
         raise ActionError(f"Unknown volume action '{op}'.")
+
     after, muted_after = win.get_volume()
-    return {"volume_before": before, "volume_now": after, "muted_before": muted, "muted_now": muted_after}
+    if op == "get":
+        verified = True
+        status = "ok"
+    elif target_level is not None:
+        verified = abs(after - target_level) <= 2
+        status = "ok" if verified else ("unchanged" if after == before else "mismatch")
+    else:
+        assert target_muted is not None
+        verified = muted_after == target_muted
+        status = "ok" if verified else ("unchanged" if muted_after == muted else "mismatch")
+
+    out: dict[str, Any] = {
+        "action": op,
+        "volume_before": before,
+        "volume_now": after,
+        "before_volume": before,
+        "after_volume": after,
+        "muted_before": muted,
+        "muted_now": muted_after,
+        "before_muted": muted,
+        "after_muted": muted_after,
+        "previous_value": {"level": before, "muted": muted},
+        "verified": verified,
+        "status": status,
+    }
+    if target_level is not None:
+        out["target_volume"] = target_level
+    if target_muted is not None:
+        out["target_muted"] = target_muted
+    if op != "get":
+        win.JOURNAL.record(
+            f"volume:{op}",
+            target="system_audio",
+            before={"level": before, "muted": muted},
+            after={"level": after, "muted": muted_after},
+            verified=verified,
+            status=status,
+        )
+    return out
 
 
 @action
@@ -586,20 +1037,74 @@ def media(args: dict[str, Any]) -> dict[str, Any]:
 
 @action
 def brightness(args: dict[str, Any]) -> dict[str, Any]:
-    get = "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop).CurrentBrightness"
     try:
-        before = int(win.powershell(get).splitlines()[0])
+        before = win.get_brightness()
     except (win.WinError, ValueError, IndexError) as e:
-        raise ActionError("This display does not support software brightness control (usually only laptop screens do).") from e
-    level = args.get("level")
-    if level is None:
-        return {"brightness": before}
-    level = max(0, min(100, int(level)))
-    win.powershell(
-        "Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | "
-        f"Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=[uint32]1; Brightness=[byte]{level}}} | Out-Null"
+        if args.get("level") is None:
+            raise ActionError("This display does not support software brightness control (usually only laptop screens do).") from e
+        target = max(0, min(100, int(args["level"])))
+        return {
+            "brightness_before": None,
+            "brightness_now": None,
+            "before_brightness": None,
+            "after_brightness": None,
+            "target": target,
+            "previous_value": None,
+            "verified": False,
+            "status": "unsupported",
+            "error": "This display does not support software brightness control (usually only laptop screens do).",
+        }
+
+    level_arg = args.get("level")
+    if level_arg is None:
+        return {
+            "brightness": before,
+            "before_brightness": before,
+            "after_brightness": before,
+            "verified": True,
+            "status": "ok",
+        }
+
+    target = max(0, min(100, int(level_arg)))
+    try:
+        win.set_brightness(target)
+        after = win.get_brightness()
+        if abs(after - target) > 2:
+            time.sleep(0.08)
+            after = win.get_brightness()
+    except (win.WinError, ValueError, IndexError) as e:
+        return {
+            "brightness_before": before,
+            "brightness_now": before,
+            "before_brightness": before,
+            "after_brightness": before,
+            "target": target,
+            "previous_value": before,
+            "verified": False,
+            "status": "unverified",
+            "error": str(e) or "Brightness could not be changed or read back.",
+        }
+
+    verified = abs(after - target) <= 2
+    status = "ok" if verified else ("unchanged" if after == before else "mismatch")
+    win.JOURNAL.record(
+        "brightness",
+        target="display",
+        before={"level": before},
+        after={"level": after},
+        verified=verified,
+        status=status,
     )
-    return {"brightness_before": before, "brightness_now": int(win.powershell(get).splitlines()[0])}
+    return {
+        "brightness_before": before,
+        "brightness_now": after,
+        "before_brightness": before,
+        "after_brightness": after,
+        "target": target,
+        "previous_value": before,
+        "verified": verified,
+        "status": status,
+    }
 
 
 # ======================= screen, clipboard, keyboard =======================
@@ -774,7 +1279,9 @@ _SYSTEM_ROOTS = [os.environ.get("SystemRoot", r"C:\Windows"), os.environ.get("Pr
 
 
 def _jarvis_dir() -> Path:
-    return Path(os.environ.get("JARVIS_DATA_DIR") or Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "JARVIS").resolve()
+    from jarvis_common.paths import data_dir
+
+    return data_dir().resolve()
 
 
 # JARVIS's own saved keys (settings.dat, encrypted for this Windows user) and the token that unlocks its backend
@@ -1022,7 +1529,9 @@ MAX_OUTPUT = 12000
 
 
 def _backups() -> Path:
-    d = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "JARVIS" / "backups"
+    from jarvis_common.paths import data_dir
+
+    d = data_dir() / "backups"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -1091,6 +1600,25 @@ def read_file(args: dict[str, Any]) -> dict[str, Any]:
             "more": start - 1 + count < len(lines)}
 
 
+def _atomic_write_text(p: Path, text: str) -> None:
+    """Write UTF-8 text atomically via a same-directory temp file, fsync, and os.replace."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 @action
 def write_file(args: dict[str, Any]) -> dict[str, Any]:
     """Create or overwrite a text file (append=true adds to the end). The old version is backed up first."""
@@ -1100,11 +1628,13 @@ def write_file(args: dict[str, Any]) -> dict[str, Any]:
     existed = p.exists()
     if p.is_dir():
         raise ActionError(f"{p} is a folder.")
+    append = bool(args.get("append"))
     backup = _backup(p)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a" if args.get("append") else "w", encoding="utf-8", newline="") as f:
-        f.write(content)
-    return {"path": str(p), "created": not existed, "appended": bool(args.get("append")), "bytes": p.stat().st_size, "backup": backup}
+    if append and existed:
+        with open(p, "r", encoding="utf-8", newline="") as rf:
+            content = rf.read() + content
+    _atomic_write_text(p, content)
+    return {"path": str(p), "created": not existed, "appended": append, "bytes": p.stat().st_size, "backup": backup}
 
 
 @action
@@ -1124,7 +1654,8 @@ def edit_file(args: dict[str, Any]) -> dict[str, Any]:
     if found > 1 and not args.get("replace_all"):
         raise ActionError(f"old_text appears {found} times; include more surrounding text, or set replace_all=true.")
     backup = _backup(p)
-    p.write_text(text.replace(old, new) if args.get("replace_all") else text.replace(old, new, 1), encoding="utf-8", newline="")
+    updated = text.replace(old, new) if args.get("replace_all") else text.replace(old, new, 1)
+    _atomic_write_text(p, updated)
     return {"path": str(p), "replaced": found if args.get("replace_all") else 1, "backup": backup}
 
 

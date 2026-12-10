@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "binaries/jarvis-backend": "jarvis-backend",
+      "binaries/jarvis-agent": "jarvis-agent"
+    }
+  }
+}

@@ -20,6 +20,7 @@ from .db import DB
 
 VISIBLE_AFTER = 3  # tool steps before a request without a plan is shown as a task
 PLAN_ROUNDS = 25  # model rounds allowed once JARVIS has planned a task (a normal request gets 8)
+PLAN_WINDOW_S = 10  # the plan is shown and the user can still cancel the task during this window
 OFFER_FOR_S = 24 * 3600
 
 SCHEMA = """
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     plan       TEXT NOT NULL DEFAULT '[]',
     current    INTEGER NOT NULL DEFAULT 0,
     status     TEXT NOT NULL,      -- running | paused | taken_over | done | failed | stopped | interrupted | dismissed
+    reason     TEXT NOT NULL DEFAULT '',  -- why it ended this way: '' | 'stalled' | ...
     done_steps TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
@@ -48,6 +50,7 @@ class Task:
     conv_id: str
     actions: list[dict[str, Any]]
     status: str = "running"
+    reason: str = ""  # why it ended: "stalled" for a task stopped by the inactivity deadline
     plan: list[str] = field(default_factory=list)
     current: int = 0
     created_at: float = field(default_factory=time.time)
@@ -57,13 +60,15 @@ class Task:
     advice: str = ""  # the advisor's latest review
     agent: asyncio.Task | None = None
     resume: asyncio.Event = field(default_factory=asyncio.Event)
+    approved_classes: set[str] = field(default_factory=set)  # (Task 27) MEDIUM caps the user OK'd within this task
+    declined_caps: set[str] = field(default_factory=set)  # (Task 33) caps the user said no to within this task
 
     @property
     def visible(self) -> bool:
         return bool(self.plan) or len(self.actions) >= VISIBLE_AFTER
 
     def view(self) -> dict[str, Any]:
-        return {"id": self.id, "goal": self.goal, "status": self.status, "plan": self.plan, "current": self.current,
+        return {"id": self.id, "goal": self.goal, "status": self.status, "reason": self.reason, "plan": self.plan, "current": self.current,
                 "actions": [{"label": a["label"], "status": a["status"]} for a in self.actions[-6:]],
                 "steps_taken": len(self.actions), "started": self.created_at, "thought": self.thought,
                 "advice": self.advice}
@@ -73,6 +78,9 @@ class Tasks:
     def __init__(self, db: DB) -> None:
         self.db = db
         db.run(SCHEMA)
+        cols = {r["name"] for r in db.all("PRAGMA table_info(tasks)")}
+        if "reason" not in cols:  # added with the stall deadline: why a task ended
+            db.run("ALTER TABLE tasks ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
         self.current: Task | None = None
         # Whatever was still going when JARVIS last closed was cut short.
         db.run("UPDATE tasks SET status='interrupted' WHERE status IN ('running','paused','taken_over')")
@@ -85,7 +93,11 @@ class Tasks:
         self.current = t
         return t
 
-    def finish(self, t: Task, status: str) -> None:
+    def finish(self, t: Task, status: str, reason: str = "") -> None:
+        """End a task. `reason` records why (e.g. 'stalled'); it is kept once set, so a later generic
+        finish (the stream's finally) does not erase a reason set while the request ran."""
+        if reason:
+            t.reason = reason
         if t.status not in ("stopped",):
             t.status = status
         if t.visible:
@@ -95,10 +107,10 @@ class Tasks:
 
     def _save(self, t: Task) -> None:
         done = [a["label"] for a in t.actions if a["status"] == "done"][-40:]
-        self.db.run("INSERT INTO tasks (id, goal, conv_id, plan, current, status, done_steps, created_at, updated_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET plan=excluded.plan, current=excluded.current, "
-                    "status=excluded.status, done_steps=excluded.done_steps, updated_at=excluded.updated_at",
-                    [t.id, t.goal, t.conv_id, json.dumps(t.plan), t.current, t.status, json.dumps(done), t.created_at, time.time()])
+        self.db.run("INSERT INTO tasks (id, goal, conv_id, plan, current, status, reason, done_steps, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET plan=excluded.plan, current=excluded.current, "
+                    "status=excluded.status, reason=excluded.reason, done_steps=excluded.done_steps, updated_at=excluded.updated_at",
+                    [t.id, t.goal, t.conv_id, json.dumps(t.plan), t.current, t.status, t.reason, json.dumps(done), t.created_at, time.time()])
 
     # ----- what JARVIS calls -----
 
@@ -107,12 +119,24 @@ class Tasks:
         steps = [str(s).strip()[:120] for s in steps if str(s).strip()][:15]
         if t is None:
             return {"ok": True, "note": "No task panel in a voice session; just carry on."}
-        if steps:
+        window = bool(steps) and steps != t.plan  # only a new or changed plan opens the cancel window;
+        if steps:                                  # a progress update (same steps, new current) just moves the marker
             t.plan = steps
         t.current = max(0, min(int(current or 0), max(0, len(t.plan) - 1)))
         t.max_rounds = PLAN_ROUNDS
         self._save(t)
-        return {"plan": t.plan, "working_on": t.plan[t.current] if t.plan else None}
+        return {"plan": t.plan, "working_on": t.plan[t.current] if t.plan else None, "window": window}
+
+    async def plan_window(self, t: Task) -> bool:
+        """The window right after a plan is shown: the user can still cancel before any step runs.
+        Execution continues on its own if nothing arrives. Returns True when the task was stopped."""
+        deadline = time.monotonic() + PLAN_WINDOW_S
+        while t.status != "stopped":
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            await asyncio.sleep(min(0.05, left))
+        return t.status == "stopped"
 
     async def checkpoint(self, t: Task) -> str | None:
         """Called before every step. Waits while paused or taken over; raises TaskStopped if stopped. Returns
@@ -164,7 +188,7 @@ class Tasks:
         if t is None:
             return False
         self.stop(t)
-        self._save(t)
+        self.finish(t, "stopped", "emergency stop")  # status recorded and the slot cleared: nothing is left "running"
         return True
 
     # ----- after a restart -----

@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,30 @@ from .providers import PRESETS
 log = logging.getLogger("jarvis.settings")
 
 VERSION = 2
+SUPPORTED_LANGUAGES = ("en", "hi")
+BARGE_IN_MODES = ("auto", "sensitive", "conservative", "manual")
+
+
+def normalize_language(value: Any) -> str:
+    """Return a supported language code, strictly defaulting empty or unknown values to 'en'."""
+    lang = str(value or "").strip().lower()
+    return lang if lang in SUPPORTED_LANGUAGES else "en"
+
+
+def normalize_barge_in_mode(value: Any, *, fallback_enabled: bool = True) -> str:
+    """Normalize voice interruption mode to one of auto|sensitive|conservative|manual."""
+    mode = str(value or "").strip().lower()
+    if mode in BARGE_IN_MODES:
+        return mode
+    return "auto" if fallback_enabled else "manual"
+
+
+def normalize_embed_provider(value: Any) -> str:
+    """Return a configured embedding-capable provider override, or '' for automatic/default behavior."""
+    pid = str(value or "").strip().lower()
+    return pid if pid in PRESETS and PRESETS[pid].get("embeddings") else ""
+
+
 DEFAULTS: dict[str, Any] = {
     "version": VERSION,
     "user_name": "",
@@ -33,7 +58,12 @@ DEFAULTS: dict[str, Any] = {
     "followups": True,  # follow up on its own on a conversation left hanging (initiative.py)
     "permissions": {},  # capability -> allow | ask | block (permissions.py); unset ones follow full_control
     "full_control": False,  # the owner's own PC: changes run without asking; only destructive steps ask. Off for everyone else.
+    "autonomy_level": "standard",  # supervised | standard | full (Task 30): how much JARVIS does without asking. User-only: never shown to or changed by the model.
     "voice_mode": "live",
+    "voice_barge_in": True,
+    "barge_in_mode": "auto",  # auto | sensitive | conservative | manual
+    "audio_input_device": "",
+    "audio_output_device": "",
     "instructions": "",  # Customize > Instructions: how the user wants JARVIS to behave, in their own words  # live: Gemini Live speech-to-speech; local: wake word + Whisper + Piper, offline
     "language": "en",  # en | hi: the interface, JARVIS's replies and the offline voice
     "theme": "scifi",  # scifi | dark | light: the look around the core, on this PC (not synced)
@@ -44,13 +74,25 @@ DEFAULTS: dict[str, Any] = {
     "apps": {},  # built-in app connections: app -> its plain settings (apps.py); tokens live in secrets
     "a2a_server": False,  # other agents on this PC may ask JARVIS for things (a2a.py)
     "provider": "gemini",
+    "embed_provider": "",  # optional override ('gemini', 'openai', ...) when active provider lacks embeddings (e.g. 'kiro')
     "provider_config": {},
     "secrets": {},
+    "key_binding": {},  # provider -> {url: the base URL its key was entered for, at: when}
 }
-PROFILE_FIELDS = ("user_name", "address", "proactive_alerts", "voice_enabled", "voice_mode", "startup_briefing",
-                  "full_control", "permissions", "presence_greetings", "followups", "onboarded", "instructions",
-                  "language", "calendars", "calendar_outlook", "heartbeat", "sync", "apps", "a2a_server", "theme")
+PROFILE_FIELDS = ("user_name", "address", "proactive_alerts", "voice_enabled", "voice_mode", "voice_barge_in", "barge_in_mode",
+                  "audio_input_device", "audio_output_device", "startup_briefing",
+                  "full_control", "autonomy_level", "permissions", "presence_greetings", "followups", "onboarded", "instructions",
+                  "language", "embed_provider", "calendars", "calendar_outlook", "heartbeat", "sync", "apps", "a2a_server", "theme")
 PROVIDER_FIELDS = ("chat_model", "embed_model", "base_url")
+
+# A key entered together with a new provider address (one save) stays bound to the new address;
+# an older key is not silently reused after the address changes (Requirement 14.3).
+KEY_REBIND_S = 5.0
+
+
+def redact_key(value: str) -> str:
+    """Only the last four characters of a key are ever shown or logged."""
+    return f"…{value[-4:]}" if len(value) > 8 else "…"
 
 
 def _migrate(stored: dict[str, Any]) -> dict[str, Any]:
@@ -89,7 +131,27 @@ class SettingsStore:
             log.error(self.load_error)
         if data.get("provider") not in PRESETS:
             data["provider"] = "gemini"
+        data["language"] = normalize_language(data.get("language"))
+        data["embed_provider"] = normalize_embed_provider(data.get("embed_provider"))
+        self._adopt_legacy_keys(data)
         return data
+
+    @staticmethod
+    def _adopt_legacy_keys(data: dict[str, Any]) -> None:
+        """Keys saved before address binding existed get a binding to the address they were used at,
+        so the first address change after an upgrade asks for the key again instead of reusing it."""
+        binding = data.setdefault("key_binding", {})
+        for name in list(data.get("secrets", {})):
+            if name.startswith("api_key:"):
+                pid = name.split(":", 1)[1]
+                if pid not in binding:
+                    cfg = data.get("provider_config", {}).get(pid, {})
+                    binding[pid] = {"url": (cfg.get("base_url") or PRESETS.get(pid, {}).get("base_url") or "").strip(), "at": 0.0}
+
+    def _effective_base(self, provider_id: str) -> str:
+        """The URL a provider is actually reached at: the saved one, or the preset's default."""
+        cfg = self._data["provider_config"].get(provider_id, {})
+        return (cfg.get("base_url") or PRESETS.get(provider_id, {}).get("base_url") or "").strip()
 
     def _save(self) -> None:
         raw = dpapi.protect(json.dumps(self._data).encode("utf-8"))
@@ -101,13 +163,42 @@ class SettingsStore:
 
     def get(self, key: str) -> Any:
         with self._lock:
-            return copy.deepcopy(self._data.get(key, DEFAULTS.get(key)))
+            val = copy.deepcopy(self._data.get(key, DEFAULTS.get(key)))
+            if key == "language":
+                return normalize_language(val)
+            if key == "embed_provider":
+                return normalize_embed_provider(val)
+            if key == "barge_in_mode":
+                barge_bool = bool(self._data.get("voice_barge_in", True))
+                if val is None or str(val).strip().lower() not in BARGE_IN_MODES:
+                    return "auto" if barge_bool else "manual"
+                return normalize_barge_in_mode(val, fallback_enabled=barge_bool)
+            if key == "voice_barge_in":
+                raw_mode = self._data.get("barge_in_mode")
+                if str(raw_mode or "").strip().lower() in BARGE_IN_MODES:
+                    return str(raw_mode).strip().lower() != "manual"
+                return bool(val)
+            return val
 
     def update_profile(self, values: dict[str, Any]) -> None:
         with self._lock:
+            if "barge_in_mode" in values:
+                mode = normalize_barge_in_mode(values["barge_in_mode"])
+                self._data["barge_in_mode"] = mode
+                self._data["voice_barge_in"] = mode != "manual"
+            elif "voice_barge_in" in values:
+                enabled = bool(values["voice_barge_in"])
+                self._data["voice_barge_in"] = enabled
+                cur_mode = normalize_barge_in_mode(self._data.get("barge_in_mode"), fallback_enabled=enabled)
+                self._data["barge_in_mode"] = ("auto" if cur_mode == "manual" else cur_mode) if enabled else "manual"
             for k, v in values.items():
-                if k in PROFILE_FIELDS:
-                    self._data[k] = v
+                if k in PROFILE_FIELDS and k not in ("barge_in_mode", "voice_barge_in"):
+                    if k == "language":
+                        self._data[k] = normalize_language(v)
+                    elif k == "embed_provider":
+                        self._data[k] = normalize_embed_provider(v)
+                    else:
+                        self._data[k] = v
             self._save()
 
     # ---------- providers ----------
@@ -135,6 +226,13 @@ class SettingsStore:
 
     def set_provider_cfg(self, provider_id: str, **fields: str) -> None:
         with self._lock:
+            if "base_url" in fields:
+                old = self._effective_base(provider_id)
+                new = (fields["base_url"] or PRESETS.get(provider_id, {}).get("base_url") or "").strip()
+                if new != old:
+                    bind = self._data.get("key_binding", {}).get(provider_id)
+                    if bind and time.time() - bind.get("at", 0.0) < KEY_REBIND_S:
+                        bind["url"] = new  # the key was entered together with this new address
             cfg = self._data["provider_config"].setdefault(provider_id, {})
             for k, v in fields.items():
                 if k in PROVIDER_FIELDS:
@@ -142,16 +240,27 @@ class SettingsStore:
             self._save()
 
     def api_key(self, provider_id: str | None = None) -> str:
+        """The key for this provider, or "" when it was entered for a different address and must
+        be re-entered (Requirement 14.3)."""
         with self._lock:
-            return self._data["secrets"].get(f"api_key:{provider_id or self._data['provider']}", "")
+            pid = provider_id or self._data["provider"]
+            key = self._data["secrets"].get(f"api_key:{pid}", "")
+            if not key:
+                return ""
+            bind = self._data.get("key_binding", {}).get(pid)
+            if not bind:  # e.g. restored from an encrypted backup: not bound to any address
+                return key
+            return key if bind.get("url", "") == self._effective_base(pid) else ""
 
     def set_api_key(self, provider_id: str, value: str) -> None:
         with self._lock:
             name = f"api_key:{provider_id}"
             if value:
                 self._data["secrets"][name] = value
+                self._data["key_binding"][provider_id] = {"url": self._effective_base(provider_id), "at": time.time()}
             else:
                 self._data["secrets"].pop(name, None)
+                self._data["key_binding"].pop(provider_id, None)
             self._save()
 
     # Keys for public APIs (weather, news, ...), kept apart from AI provider keys and never shown to the model.
@@ -215,6 +324,15 @@ class SettingsStore:
         with self._lock:
             keyed = sorted(k.split(":", 1)[1] for k in self._data["secrets"] if k.startswith("api_key:"))
             profile = {k: self._data.get(k, DEFAULTS.get(k)) for k in PROFILE_FIELDS}
+        profile["language"] = normalize_language(profile.get("language"))
+        profile["embed_provider"] = normalize_embed_provider(profile.get("embed_provider"))
+        raw_barge = profile.get("voice_barge_in", True)
+        if profile.get("barge_in_mode") in BARGE_IN_MODES:
+            mode = str(profile["barge_in_mode"])
+        else:
+            mode = "auto" if raw_barge else "manual"
+        profile["barge_in_mode"] = mode
+        profile["voice_barge_in"] = mode != "manual"
         profile["onboarded"] = bool(profile.get("onboarded")) or bool(keyed) or bool(cfg["chat_model"])
         return {
             **profile,

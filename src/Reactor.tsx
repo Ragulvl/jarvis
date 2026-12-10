@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { Activity } from "./fx/activity";
-import { frameDue } from "./fx/pacer";
+import { QUIET_FRAME_MS, frameDue } from "./fx/pacer";
 
 const COILS = 10;
 const TICKS = 60;
@@ -76,19 +76,30 @@ export default function Reactor({ activity, label }: { activity: Activity; label
     let energy = 0;
     let last = performance.now();
     let raf = 0;
+    let rippleZeroed = false;
+    let barsZeroed = false;
+    let thinkZeroed = false;
+    let scanZeroed = false;
     const slot = { v: -1 };
     const spin = (el: SVGSVGElement | null, deg: number) => {
       if (el) el.style.transform = `rotate(${deg.toFixed(2)}deg)`;
     };
 
     const frame = (now: number) => {
-      if (!frameDue(now, slot)) {
-        if (!document.hidden) raf = requestAnimationFrame(frame);
+      if (document.hidden) return;
+      const act = activityRef.current;
+      const isQuiet =
+        (act === "idle" || act === "offline") &&
+        energy <= 0.001 &&
+        voice <= 0.005 &&
+        thinking <= 0.01 &&
+        levelQueue.length === 0;
+      if (!frameDue(now, slot, isQuiet ? QUIET_FRAME_MS : undefined)) {
+        raf = requestAnimationFrame(frame);
         return;
       }
-      const dt = Math.min((now - last) / 1000, 0.05);
+      const dt = Math.min((now - last) / 1000, 0.2);
       last = now;
-      const act = activityRef.current;
       const k = Math.min(dt * 2.5, 1);
       chaseSpeed += (CHASE[act] - chaseSpeed) * k;
       light += (LIGHT[act] - light) * k;
@@ -134,14 +145,18 @@ export default function Reactor({ activity, label }: { activity: Activity; label
       }
       if (halo.current) halo.current.style.opacity = Math.min(1, 0.45 + light * 0.5 + energy * 0.4 + voice * 0.5).toFixed(2);
       if (ripple.current) {
-        ripple.current.style.opacity = Math.min(1, voice * 1.6).toFixed(2);
-        ripple.current.style.transform = `scale(${(1 + voice * 0.14).toFixed(3)})`;
-        ripple.current.classList.toggle("user", voiceWho === "user");
+        if (voice > 0.005 || !rippleZeroed) {
+          rippleZeroed = voice <= 0.005;
+          ripple.current.style.opacity = rippleZeroed ? "0" : Math.min(1, voice * 1.6).toFixed(2);
+          ripple.current.style.transform = `scale(${(1 + voice * 0.14).toFixed(3)})`;
+          ripple.current.classList.toggle("user", voiceWho === "user");
+        }
       }
       if (bars.current) {
-        bars.current.style.opacity = Math.min(1, voice * 2.2).toFixed(2);
-        bars.current.classList.toggle("user", voiceWho === "user");
         if (voice > 0.01) {
+          barsZeroed = false;
+          bars.current.style.opacity = Math.min(1, voice * 2.2).toFixed(2);
+          bars.current.classList.toggle("user", voiceWho === "user");
           if (barCache.length !== BARS) barCache = barEls();
           const t = now / 1000;
           for (let i = 0; i < barCache.length; i++) {
@@ -149,15 +164,24 @@ export default function Reactor({ activity, label }: { activity: Activity; label
             const shape = 0.3 + 0.7 * Math.abs(Math.sin(i * 0.83 + t * (5 + (i % 7))) * Math.cos(i * 0.31 - t * 3.1));
             barCache[i].style.transform = `scaleY(${(0.08 + voice * shape * 1.1).toFixed(3)})`;
           }
+        } else if (!barsZeroed) {
+          barsZeroed = true;
+          bars.current.style.opacity = "0";
         }
       }
       if (think.current) {
-        think.current.style.opacity = thinking.toFixed(2);
-        think.current.style.transform = `rotate(${angle.think.toFixed(2)}deg)`;
+        if (thinking > 0.01 || !thinkZeroed) {
+          thinkZeroed = thinking <= 0.01;
+          think.current.style.opacity = thinkZeroed ? "0" : thinking.toFixed(2);
+          think.current.style.transform = `rotate(${angle.think.toFixed(2)}deg)`;
+        }
       }
       if (scan.current) {
-        scan.current.style.opacity = (thinking * 0.9).toFixed(2);
-        scan.current.style.transform = `rotate(${angle.scan.toFixed(2)}deg)`;
+        if (thinking > 0.01 || !scanZeroed) {
+          scanZeroed = thinking <= 0.01;
+          scan.current.style.opacity = scanZeroed ? "0" : (thinking * 0.9).toFixed(2);
+          scan.current.style.transform = `rotate(${angle.scan.toFixed(2)}deg)`;
+        }
       }
       if (!document.hidden) raf = requestAnimationFrame(frame);
     };
@@ -166,6 +190,7 @@ export default function Reactor({ activity, label }: { activity: Activity; label
       energy = Math.min(1, energy + 0.3);
     };
     const onLevels = (e: Event) => {
+      if (document.hidden) return;
       const { who, v } = (e as CustomEvent<{ who: string; v: number[] }>).detail;
       // a batch covers the last 250 ms: play it back over the next 250 ms
       const start = Math.max(performance.now(), levelQueue.length ? levelQueue[levelQueue.length - 1].at + 50 : 0);
@@ -175,7 +200,7 @@ export default function Reactor({ activity, label }: { activity: Activity; label
     const onSend = () => {
       energy = 1;
       const g = waves.current;
-      if (!g || reduced) return;
+      if (!g || reduced || document.hidden) return;
       const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
       c.setAttribute("cx", "200");
       c.setAttribute("cy", "200");
@@ -185,7 +210,8 @@ export default function Reactor({ activity, label }: { activity: Activity; label
       window.setTimeout(() => c.remove(), 1300);
     };
     const onVis = () => {
-      if (!document.hidden) {
+      cancelAnimationFrame(raf);
+      if (!document.hidden && !reduced) {
         last = performance.now();
         raf = requestAnimationFrame(frame);
       }

@@ -1,0 +1,1049 @@
+{
+  "pbtResults": {
+    "23. Write property test for loop-detection termination": {
+      "status": "passed",
+      "lastRunTimestamp": 1796271827784
+    }
+  },
+  "executionHistory": {
+    "1. Audit repository layout and produce PROJECT_AUDIT.md": [
+      {
+        "executionId": "a4e4ea36-ea2e-48ee-86b6-4d45ebde53be",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796240642175
+      },
+      {
+        "executionId": "7346e4ed-9068-4382-80e6-9acb38718962",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796242091896
+      },
+      {
+        "executionId": "7346e4ed-9068-4382-80e6-9acb38718962",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796242098823
+      },
+      {
+        "executionId": "7346e4ed-9068-4382-80e6-9acb38718962",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796242431825
+      }
+    ],
+    "2. Produce ARCHITECTURE.md with data-flow narrative": [
+      {
+        "executionId": "a4e4ea36-ea2e-48ee-86b6-4d45ebde53be",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796240647632
+      },
+      {
+        "executionId": "7346e4ed-9068-4382-80e6-9acb38718962",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796242098401
+      }
+    ],
+    "3. Produce FEATURE_STATUS.md": [
+      {
+        "executionId": "a4e4ea36-ea2e-48ee-86b6-4d45ebde53be",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796240652874
+      },
+      {
+        "executionId": "7346e4ed-9068-4382-80e6-9acb38718962",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796242098695
+      },
+      {
+        "executionId": "7346e4ed-9068-4382-80e6-9acb38718962",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796242104895
+      },
+      {
+        "executionId": "7346e4ed-9068-4382-80e6-9acb38718962",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796242431955
+      }
+    ],
+    "4. Produce DEVELOPMENT_ROADMAP.md": [
+      {
+        "executionId": "a4e4ea36-ea2e-48ee-86b6-4d45ebde53be",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796240658047
+      },
+      {
+        "executionId": "7346e4ed-9068-4382-80e6-9acb38718962",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796242098565
+      }
+    ],
+    "5. Phase 0 gate — verify audit documents": [
+      {
+        "executionId": "7346e4ed-9068-4382-80e6-9acb38718962",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796242765953
+      },
+      {
+        "executionId": "7346e4ed-9068-4382-80e6-9acb38718962",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796243038456
+      }
+    ],
+    "6. [BUGFIX] Fix save_workflow crash (TEST-REPORT item 48)": [
+      {
+        "executionId": "109d4a7a-e085-4b86-a7f3-eb3b43975e23",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796243725048
+      },
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796244404071
+      }
+    ],
+    "7. Implement runtime.json atomic write in backend startup": [
+      {
+        "executionId": "109d4a7a-e085-4b86-a7f3-eb3b43975e23",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796243725147
+      },
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796244404281
+      }
+    ],
+    "8. Implement Supervisor restart policy in Tauri Shell": [
+      {
+        "executionId": "109d4a7a-e085-4b86-a7f3-eb3b43975e23",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796243725223
+      },
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796244410604
+      },
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796244681872
+      }
+    ],
+    "11. Implement GET /health endpoint": [
+      {
+        "executionId": "109d4a7a-e085-4b86-a7f3-eb3b43975e23",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796243725326
+      },
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796244404499
+      }
+    ],
+    "9. Implement localhost-only binding and Bearer token enforcement": [
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796244410783
+      },
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796244681971
+      }
+    ],
+    "10. Implement port-collision fallback (8765–8775)": [
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796244682063
+      },
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796244963550
+      }
+    ],
+    "12. Run existing backend test suite and fix all failures": [
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796244963679
+      },
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796245240058
+      }
+    ],
+    "13. Phase 1 gate — full stability test run": [
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796245240149
+      },
+      {
+        "executionId": "828c3fa0-6cd4-424f-be44-d33c022187ef",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796247574564
+      }
+    ],
+    "14. Implement LLM provider abstraction (Gemini, OpenAI, Anthropic, OpenRouter, Ollama, OpenAI-compat) [REQUIRES: API_KEY]": [
+      {
+        "executionId": "73af3d30-6e6b-4fd8-a111-5b5fdab7a446",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796248145996
+      },
+      {
+        "executionId": "73af3d30-6e6b-4fd8-a111-5b5fdab7a446",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796248967243
+      }
+    ],
+    "16. Implement context assembly pipeline in api.py": [
+      {
+        "executionId": "73af3d30-6e6b-4fd8-a111-5b5fdab7a446",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796248146156
+      },
+      {
+        "executionId": "73af3d30-6e6b-4fd8-a111-5b5fdab7a446",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796248967419
+      }
+    ],
+    "15. Implement LLM fallback chain with exponential backoff": [
+      {
+        "executionId": "73af3d30-6e6b-4fd8-a111-5b5fdab7a446",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796248967553
+      },
+      {
+        "executionId": "57cd7013-d182-4008-abe3-bcf0f4d11308",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796249480617
+      },
+      {
+        "executionId": "57cd7013-d182-4008-abe3-bcf0f4d11308",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796249485054
+      },
+      {
+        "executionId": "57cd7013-d182-4008-abe3-bcf0f4d11308",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796250129791
+      }
+    ],
+    "17. Implement streaming token delivery via SSE": [
+      {
+        "executionId": "73af3d30-6e6b-4fd8-a111-5b5fdab7a446",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796248967657
+      },
+      {
+        "executionId": "57cd7013-d182-4008-abe3-bcf0f4d11308",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796250135765
+      },
+      {
+        "executionId": "57cd7013-d182-4008-abe3-bcf0f4d11308",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796252313290
+      }
+    ],
+    "22. Implement provider connectivity validation and key storage": [
+      {
+        "executionId": "57cd7013-d182-4008-abe3-bcf0f4d11308",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796250135885
+      },
+      {
+        "executionId": "57cd7013-d182-4008-abe3-bcf0f4d11308",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796252313415
+      }
+    ],
+    "18. Implement Task Manager visibility and 10-second cancel window": [
+      {
+        "executionId": "57cd7013-d182-4008-abe3-bcf0f4d11308",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796252313601
+      },
+      {
+        "executionId": "f3b27795-e68a-4284-8799-dfc9b598aaee",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796254543670
+      },
+      {
+        "executionId": "f3b27795-e68a-4284-8799-dfc9b598aaee",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796254793968
+      }
+    ],
+    "19. Implement loop-detection guard (3 identical calls)": [
+      {
+        "executionId": "f3b27795-e68a-4284-8799-dfc9b598aaee",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796254794096
+      },
+      {
+        "executionId": "f3b27795-e68a-4284-8799-dfc9b598aaee",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796255176207
+      }
+    ],
+    "20. Implement stall detection (360-second timeout)": [
+      {
+        "executionId": "f3b27795-e68a-4284-8799-dfc9b598aaee",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796255176347
+      },
+      {
+        "executionId": "ebc282aa-d676-401c-be73-9f698f7b70d4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796256137497
+      },
+      {
+        "executionId": "ebc282aa-d676-401c-be73-9f698f7b70d4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796257185846
+      }
+    ],
+    "21. Implement one-retry recoverable error handling": [
+      {
+        "executionId": "ebc282aa-d676-401c-be73-9f698f7b70d4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796256137778
+      },
+      {
+        "executionId": "ebc282aa-d676-401c-be73-9f698f7b70d4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796257186048
+      }
+    ],
+    "23. Write property test for loop-detection termination": [
+      {
+        "executionId": "ebc282aa-d676-401c-be73-9f698f7b70d4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796257191971
+      },
+      {
+        "executionId": "ebc282aa-d676-401c-be73-9f698f7b70d4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796271844549
+      }
+    ],
+    "24. Phase 2 gate — AI core test run": [
+      {
+        "executionId": "ebc282aa-d676-401c-be73-9f698f7b70d4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796271844883
+      },
+      {
+        "executionId": "ebc282aa-d676-401c-be73-9f698f7b70d4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796272470586
+      }
+    ],
+    "25. Implement three-tier capability table (LOW/MEDIUM/HIGH) in permissions.py [SECURITY]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043229
+      },
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299076060
+      },
+      {
+        "executionId": "5a484d64-d3a7-4d73-885c-593ed6717915",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796375412388
+      }
+    ],
+    "26. Implement permission enforcement pipeline in permissions.py [SECURITY]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043319
+      },
+      {
+        "executionId": "5a484d64-d3a7-4d73-885c-593ed6717915",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796375424314
+      },
+      {
+        "executionId": "5a484d64-d3a7-4d73-885c-593ed6717915",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796376180691
+      }
+    ],
+    "27. Implement approved-workflow-class concept [SECURITY]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043395
+      },
+      {
+        "executionId": "5a484d64-d3a7-4d73-885c-593ed6717915",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796376199678
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796378916688
+      }
+    ],
+    "28. Implement information-flow escalation rule [SECURITY]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043466
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796378924445
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796379678755
+      }
+    ],
+    "29. Implement prompt injection tagging and secret scrubbing [SECURITY]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043526
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796378949245
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796379685682
+      }
+    ],
+    "30. Implement Autonomy Level setting enforcement [SECURITY]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043584
+      },
+      {
+        "executionId": "5a484d64-d3a7-4d73-885c-593ed6717915",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796376206615
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796378930285
+      }
+    ],
+    "31. Implement action history logging [SECURITY]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043643
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796379712407
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796380322056
+      }
+    ],
+    "32. Implement emergency stop (Ctrl+Alt+Shift+S hotkey and UI button)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043704
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796380344115
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796381039744
+      }
+    ],
+    "33. Implement declination recording — do not repeat within same task": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043763
+      },
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796378957610
+      }
+    ],
+    "38. Phase 3 gate — permission system test run": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043903
+      },
+      {
+        "executionId": "09661e0d-3d1e-4068-92cf-9d506032eb20",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796415797262
+      },
+      {
+        "executionId": "09661e0d-3d1e-4068-92cf-9d506032eb20",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796415821438
+      }
+    ],
+    "39. Integrate openWakeWord for offline wake-word detection [REQUIRES: MICROPHONE]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299043958
+      }
+    ],
+    "40. Integrate Whisper offline ASR (Parakeet primary, whisper.cpp fallback) [REQUIRES: GPU — optional, CPU fallback available]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044056
+      }
+    ],
+    "41. Integrate Piper offline TTS [REQUIRES: MICROPHONE]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044122
+      }
+    ],
+    "42. Implement Gemini Live online ASR+TTS streaming path [REQUIRES: API_KEY] [REQUIRES: MICROPHONE]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044188
+      }
+    ],
+    "43. Implement voice state machine (IDLE→LISTENING→PROCESSING→SPEAKING)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044255
+      }
+    ],
+    "44. Implement barge-in / interrupt handling [REQUIRES: MICROPHONE]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044321
+      }
+    ],
+    "45. Implement speaker verification enrollment and check [REQUIRES: MICROPHONE]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044393
+      }
+    ],
+    "46. Implement latency-based online/offline fallback (400 ms threshold)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044464
+      }
+    ],
+    "47. Add voice UI status indicators (Listening / Processing / Speaking) in React": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044525
+      }
+    ],
+    "48. Add voice reply formatting constraint to system prompt": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044594
+      }
+    ],
+    "49. Phase 4 gate — voice integration test run": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044675
+      }
+    ],
+    "50. Implement UI Automation element finder (Windows UIA COM via comtypes)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044809
+      }
+    ],
+    "51. Implement OCR fallback using Windows OCR API (winrt)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044891
+      }
+    ],
+    "52. Implement open_app (fuzzy Start-menu match)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299044969
+      }
+    ],
+    "53. Implement close_app": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045045
+      }
+    ],
+    "54. Implement click_text (UIA first, OCR fallback) with safe click pipeline": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045121
+      }
+    ],
+    "55. Implement type_into": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045195
+      }
+    ],
+    "56. Implement look_at_screen (screenshot + OCR + element list)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045280
+      }
+    ],
+    "57. Implement run_command (PowerShell subprocess, risk-pattern matching, timeout)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045358
+      }
+    ],
+    "58. Implement background process PID tracking in Task Panel": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045443
+      }
+    ],
+    "59. Computer control integration tests": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045523
+      }
+    ],
+    "60. Phase 5 gate — computer control test run": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045594
+      }
+    ],
+    "61. Implement backup-before-write (.jarvis_backups timestamped copy)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045665
+      }
+    ],
+    "63. Implement write_file, read_file, and edit_file": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045738
+      }
+    ],
+    "64. Implement delete_path → Recycle Bin": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045814
+      }
+    ],
+    "66. Implement organize_folder (dry-run gate)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045895
+      }
+    ],
+    "67. Implement search_files (Windows Search index + recursive fallback)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299045979
+      }
+    ],
+    "68. Implement read_document (PDF, DOCX, XLSX, PPTX, image)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046059
+      }
+    ],
+    "69. Implement create_document and open-after-create": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046138
+      }
+    ],
+    "70. Implement hand_off_code (Claude Code / OpenCode / OpenHands detection)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046212
+      }
+    ],
+    "71. Developer tools integration tests": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046294
+      }
+    ],
+    "72. Phase 6 gate — file and developer tools test run": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046374
+      }
+    ],
+    "73. Create SQLite schema (all tables) with WAL mode": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046458
+      }
+    ],
+    "74. Implement fact extraction pipeline (session-end trigger)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046528
+      }
+    ],
+    "75. Implement memory deduplication (cosine ≥ 0.92 / lexical ≥ 0.80)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046595
+      }
+    ],
+    "77. Implement memory secret detection and discard [SECURITY]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046686
+      }
+    ],
+    "79. Implement memory maintenance jobs (idle-time trigger)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046812
+      }
+    ],
+    "80. Implement set_reminder, set_alarm, set_timer": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046895
+      }
+    ],
+    "81. Implement create_automation with approval gate and minimum interval": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299046987
+      }
+    ],
+    "83. Implement always-running agents (goal + notebook persistence)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047072
+      }
+    ],
+    "84. [BUGFIX] Fix workflow persistence (Requirement 18.4 — same as task 6, wire through)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047158
+      }
+    ],
+    "85. Implement Memory Panel UI (list, delete, export)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047244
+      }
+    ],
+    "86. Memory and automation tests": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047328
+      }
+    ],
+    "87. Phase 7 gate — memory and automation test run": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047423
+      }
+    ],
+    "88. Implement hidden browser profile setup (CDP on port 9333)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047553
+      }
+    ],
+    "89. Implement web_open, web_read, web_click": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047643
+      }
+    ],
+    "90. Implement RISKY_CLICK guard [SECURITY]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047724
+      }
+    ],
+    "91. Implement password/OTP/card field hard-refuse [SECURITY]": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047798
+      }
+    ],
+    "92. Implement cart-stop rule and show_browser / hide_browser": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047880
+      }
+    ],
+    "93. Implement CAPTCHA detection → show_browser": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299047973
+      }
+    ],
+    "94. Implement web_research (User-Agent, 403 fallback)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048045
+      }
+    ],
+    "95. Browser automation integration tests": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048127
+      }
+    ],
+    "96. Phase 8 gate — browser automation test run": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048206
+      }
+    ],
+    "97. Build ConversationPanel with streaming tokens and tool-call status rows": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048287
+      }
+    ],
+    "98. Build PermissionCard (inline Allow/Deny)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048376
+      }
+    ],
+    "99. Build TaskPanel (step list, Pause/Take-over/Stop)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048462
+      }
+    ],
+    "100. Build SystemPanel (live CPU/RAM/disk/battery/network)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048543
+      }
+    ],
+    "101. Build SettingsView (provider, voice, permissions, language, appearance)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048626
+      }
+    ],
+    "102. Add English + Hindi locale (i18n)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048710
+      }
+    ],
+    "103. Implement show_browser inline panel in React UI": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048795
+      }
+    ],
+    "104. Implement Shell failed-status full-screen error UI": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048869
+      }
+    ],
+    "105. End-to-end integration tests (Phase 9 — full workflow)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299048941
+      }
+    ],
+    "106. Phase 9 gate — UI and integration test run": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299049014
+      }
+    ],
+    "107. Write PyInstaller build scripts for Backend and Agent sidecars": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299049096
+      }
+    ],
+    "108. Configure Tauri sidecar bundling (Backend + Agent)": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299049175
+      }
+    ],
+    "109. Implement %LOCALAPPDATA%\\JARVIS user data isolation": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299049257
+      }
+    ],
+    "110. Build Windows installer (.exe) via NSIS or WiX": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299049336
+      }
+    ],
+    "111. Implement auto-update from GitHub releases": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299049413
+      }
+    ],
+    "112. Phase 10 gate — installer smoke test": [
+      {
+        "executionId": "a9d1b175-98bd-4be1-ab6b-810b8263c8ca",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796299049495
+      }
+    ],
+    "34. Write property test: permission tier enforcement is total": [
+      {
+        "executionId": "9031b74b-57f4-4679-8d58-a31a932e22c4",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796381056531
+      },
+      {
+        "executionId": "09661e0d-3d1e-4068-92cf-9d506032eb20",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796415351412
+      },
+      {
+        "executionId": "09661e0d-3d1e-4068-92cf-9d506032eb20",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796415445916
+      }
+    ],
+    "35. Write property test: locked capabilities cannot be silently allowed": [
+      {
+        "executionId": "09661e0d-3d1e-4068-92cf-9d506032eb20",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796415452811
+      },
+      {
+        "executionId": "09661e0d-3d1e-4068-92cf-9d506032eb20",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796415764567
+      }
+    ],
+    "36. Write property test: information-flow escalation": [
+      {
+        "executionId": "09661e0d-3d1e-4068-92cf-9d506032eb20",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796415771302
+      },
+      {
+        "executionId": "09661e0d-3d1e-4068-92cf-9d506032eb20",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796415778193
+      }
+    ],
+    "37. Write property test: secret scrubbing round-trip": [
+      {
+        "executionId": "09661e0d-3d1e-4068-92cf-9d506032eb20",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796415784167
+      },
+      {
+        "executionId": "09661e0d-3d1e-4068-92cf-9d506032eb20",
+        "chatSessionId": "sess_c824460a-10be-471d-ba61-4b4ac8c78720",
+        "timestamp": 1796415791548
+      }
+    ]
+  }
+}

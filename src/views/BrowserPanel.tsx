@@ -1,6 +1,7 @@
 import { KeyboardEvent, MouseEvent, WheelEvent, useCallback, useEffect, useRef, useState } from "react";
 import type { Connection } from "../shell";
 import { BrowserTab, getBrowserTabs, startBrowser } from "../api";
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, RefreshIcon } from "../components/Icons";
 
 /**
  * JARVIS's own browser, inside the app. The browser itself runs headless in the background (agent/webdrive.py),
@@ -188,12 +189,12 @@ export default function BrowserPanel({ conn, onClose }: { conn: Connection | nul
               </button>
             ))}
           </div>
-          <button className="close" onClick={onClose} aria-label="Hide browser" title="Hide (JARVIS keeps working in the background)">✕</button>
+          <button className="close" onClick={onClose} aria-label="Hide browser" title="Hide (JARVIS keeps working in the background)"><CloseIcon size={15} /></button>
         </header>
         <div className="browser-nav">
-          <button onClick={() => history(-1)} aria-label="Back">‹</button>
-          <button onClick={() => history(1)} aria-label="Forward">›</button>
-          <button onClick={() => cdp.current?.send("Page.reload")} aria-label="Reload">↻</button>
+          <button onClick={() => history(-1)} aria-label="Back"><ChevronLeftIcon size={15} /></button>
+          <button onClick={() => history(1)} aria-label="Forward"><ChevronRightIcon size={15} /></button>
+          <button onClick={() => cdp.current?.send("Page.reload")} aria-label="Reload"><RefreshIcon size={14} /></button>
           <form onSubmit={(e) => { e.preventDefault(); go(url); }}>
             <input value={url} onFocus={() => setEditing(true)} onBlur={() => setEditing(false)} onChange={(e) => setUrl(e.target.value)}
                    onKeyDown={(e) => e.stopPropagation()} spellCheck={false} aria-label="Address" />

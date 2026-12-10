@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[2] / "common")]
 
@@ -122,8 +123,10 @@ class Switching(unittest.TestCase):
 
         gw = type("G", (), {"tool_session": lambda *a: GatewaySession()})()
         llm, seen, notices = self.make({m: busy for m in MODELS}, backup=(gw, "auto"))
-        self.assertEqual(self.run_agent(llm), "From auto, sir.")
-        self.assertEqual(seen, MODELS)
+        with mock.patch("asyncio.sleep", new=mock.AsyncMock()):
+            self.assertEqual(self.run_agent(llm), "From auto, sir.")
+        # every model got its in-call retries (3 tries each) before the gateway answered
+        self.assertEqual(seen, [m for m in MODELS for _ in range(3)])
         self.assertTrue(any("local gateway" in n for n in notices))
 
 

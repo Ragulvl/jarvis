@@ -46,7 +46,7 @@ PRESETS: dict[str, dict[str, Any]] = {
     "ollama": {
         "name": "Ollama (local, free)",
         "needs_key": False,
-        "base_url": "http://localhost:11434/v1",
+        "base_url": "http://127.0.0.1:11434/v1",  # not localhost: on Windows that tries IPv6 first
         "key_hint": "Runs models on this PC. Install from ollama.com, then e.g. `ollama pull llama3.2` and `ollama pull nomic-embed-text`.",
         "embeddings": True,
     },
@@ -57,21 +57,44 @@ PRESETS: dict[str, dict[str, Any]] = {
         "key_hint": "Groq, DeepSeek, Together, Mistral, LM Studio and others: enter their OpenAI-compatible base URL and key.",
         "embeddings": True,
     },
+    "kiro": {
+        "name": "Kiro (Amazon Q via ACP)",
+        "needs_key": False,
+        "base_url": "",
+        "key_hint": "Requires Kiro CLI installed and signed in (kiro-cli login).",
+        "embeddings": False,
+        "featured": True,
+        "badge": "KIRO",
+    },
 }
 
 
 def provider_class(provider_id: str) -> type[Provider]:
-    if provider_id == "gemini":
-        from .gemini import GeminiProvider
+    """The concrete class behind a provider id (OpenAI-compatible servers all share one)."""
+    registry = _registry()
+    if provider_id not in PRESETS:
+        raise ProviderError(f"Unknown provider '{provider_id}'.")
+    return registry[provider_id]
 
-        return GeminiProvider
-    if provider_id == "anthropic":
-        from .anthropic import AnthropicProvider
 
-        return AnthropicProvider
+class _KiroSentinel:
+    """Sentinel: Kiro uses ACP, not the LLM provider interface."""
+    id = "kiro"
+    supports_embeddings = False
+    can_embed = False
+    embed_model = ""
+    ready = False
+
+
+def _registry() -> dict[str, type[Provider]]:
+    """Every selectable provider id -> the class that serves it."""
+    from .anthropic import AnthropicProvider
+    from .gemini import GeminiProvider
     from .openai_compat import OpenAICompatProvider
 
-    return OpenAICompatProvider
+    compat = {pid: OpenAICompatProvider for pid in PRESETS if pid != "kiro"}
+    return {"gemini": GeminiProvider, "anthropic": AnthropicProvider,
+            "kiro": _KiroSentinel, **compat}
 
 
 def make_provider(provider_id: str, api_key: str, base_url: str) -> Provider:
@@ -94,4 +117,8 @@ def make_provider(provider_id: str, api_key: str, base_url: str) -> Provider:
     return OpenAICompatProvider(provider_id, url, api_key, headers)
 
 
-__all__ = ["PRESETS", "Provider", "ProviderError", "make_provider", "provider_class"]
+registry = _registry
+"""Every provider id -> its concrete class (an importable, testable mapping)."""
+
+
+__all__ = ["PRESETS", "Provider", "ProviderError", "make_provider", "provider_class", "registry"]

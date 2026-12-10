@@ -186,6 +186,22 @@ class Provider(ABC):
     async def list_models(self) -> list[dict[str, Any]]:
         """[{name, display_name, kind: 'chat' | 'embed'}]"""
 
+    async def validate_key(self) -> dict[str, Any]:
+        """A cheap check (the models list) that the key / base URL works.
+
+        Never raises; the outcome is structured: {ok, error, status, models}.
+        Providers whose cheap call differs (e.g. a 1-token completion) override this.
+        """
+        try:
+            models = await asyncio.wait_for(self.list_models(), 15.0)
+        except asyncio.TimeoutError:
+            return {"ok": False, "error": "no reply within 15s", "status": NO_REPLY, "models": 0}
+        except ProviderError as e:
+            return {"ok": False, "error": str(e), "status": e.status, "models": 0}
+        except Exception as e:  # noqa: BLE001 - a validation answer must never crash the caller
+            return {"ok": False, "error": f"{type(e).__name__}: {e}", "status": None, "models": 0}
+        return {"ok": True, "error": "", "status": None, "models": len(models)}
+
     @abstractmethod
     def stream_chat(self, model: str, system: str, history: list[tuple[str, str]]) -> AsyncIterator[str]:
         """history roles are 'user' and 'model'."""

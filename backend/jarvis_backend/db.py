@@ -84,6 +84,26 @@ class DB:
                 self._conn.execute("ALTER TABLE conversations ADD COLUMN summary_upto REAL NOT NULL DEFAULT 0")
             if "kind" not in {r[1] for r in self._conn.execute("PRAGMA table_info(reminders)")}:  # alarms and timers
                 self._conn.execute("ALTER TABLE reminders ADD COLUMN kind TEXT NOT NULL DEFAULT 'reminder'")
+            self._conn.executescript("""
+CREATE TABLE IF NOT EXISTS action_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,
+    tool_name   TEXT NOT NULL,
+    tool_args   TEXT NOT NULL DEFAULT '{}',
+    capability  TEXT,
+    risk_tier   TEXT,
+    policy      TEXT,
+    outcome     TEXT NOT NULL,
+    result_ok   INTEGER,
+    error_msg   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_action_history_ts ON action_history(ts);
+""")
+            ah_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(action_history)")}
+            if "conversation_id" not in ah_cols:
+                self._conn.execute("ALTER TABLE action_history ADD COLUMN conversation_id TEXT")
+            if "task_id" not in ah_cols:
+                self._conn.execute("ALTER TABLE action_history ADD COLUMN task_id TEXT")
 
     def all(self, sql: str, params: Iterable[Any] = ()) -> list[dict[str, Any]]:
         with self._lock:

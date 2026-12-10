@@ -4,6 +4,7 @@
 // identical; any interaction switches back to full rate for a moment.
 
 const IDLE_FRAME_MS = 1000 / 30;
+export const QUIET_FRAME_MS = 1000 / 8;
 const BOOST_MS = 1500;
 
 let boostUntil = 0;
@@ -16,12 +17,11 @@ for (const ev of ["pointermove", "pointerdown", "keydown", "jarvis:send", "jarvi
   window.addEventListener(ev, boost, { passive: true });
 }
 
-/** Whether a loop should draw on this animation frame. Every loop calling this in the same
- *  frame gets the same answer (they share rAF's timestamp), so they stay in step and the
- *  compositor only produces a frame when they all draw. */
-export function frameDue(now: number, lastSlot: { v: number }): boolean {
+/** Whether a loop should draw on this animation frame. When `frameMs` is overridden (e.g. QUIET_FRAME_MS
+ *  while completely idle), loops throttle down cleanly while staying responsive on interaction boosts. */
+export function frameDue(now: number, lastSlot: { v: number }, frameMs = IDLE_FRAME_MS): boolean {
   if (now < boostUntil) return true;
-  const slot = Math.floor(now / IDLE_FRAME_MS);
+  const slot = Math.floor(now / frameMs);
   if (slot === lastSlot.v) return false;
   lastSlot.v = slot;
   return true;

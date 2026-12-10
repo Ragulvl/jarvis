@@ -23,7 +23,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
-from .actions import ActionError, _resolve, _str, action
+from .actions import ActionError, _resolve, action
 
 MEMORY_MB = 1024
 MAX_SECONDS = 120
