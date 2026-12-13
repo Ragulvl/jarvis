@@ -5,7 +5,7 @@ import type { Activity } from "./fx/activity";
 import { useTelemetry } from "./telemetry";
 import { setTheme } from "./theme";
 import { Connection, Overall, ShellStatus, getConnection, getStatus, insideShell, onStatus } from "./shell";
-import { BROWSER_TOOLS, Quota, VoiceEvent, getQuota, getSettings, getVoiceEvents, getVoiceSeq, startBriefing, stopSpeaking, toggleBrowserPanel } from "./api";
+import { BROWSER_TOOLS, Quota, VoiceEvent, bargeVoice, getQuota, getSettings, getVoiceEvents, getVoiceSeq, startBriefing, stopSpeaking, toggleBrowserPanel } from "./api";
 import EmergencyStop from "./components/EmergencyStop";
 import TaskPanel from "./views/TaskPanel";
 import ModelPicker from "./views/ModelPicker";
@@ -53,11 +53,11 @@ const TITLES: Record<Exclude<Drawer, null>, string> = {
   settings: "Settings",
 };
 
-function Gauge({ label, value }: { label: string; value: number | undefined }) {
+function Gauge({ label, value, tip }: { label: string; value: number | undefined; tip?: string }) {
   const v = Math.max(0, Math.min(100, value ?? 0));
   const c = 2 * Math.PI * 16;
   return (
-    <div className={`gauge ${v > 90 ? "hot" : ""}`} title={`${label} ${value === undefined ? "—" : `${v.toFixed(0)}%`}`}>
+    <div className={`gauge ${v > 90 ? "hot" : ""}`} title={tip ?? `${label} ${value === undefined ? "—" : `${v.toFixed(0)}%`}`}>
       <svg viewBox="0 0 40 40">
         <circle cx="20" cy="20" r="16" className="g-track" />
         <circle cx="20" cy="20" r="16" className="g-val" strokeDasharray={`${(v / 100) * c} ${c}`} />
@@ -255,12 +255,15 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
       while (!ctrl.signal.aborted) {
         if (after < 0) {
           try {
-            after = (await getVoiceSeq(conn)).seq; // start from now: old events are history
+            const seq = (await getVoiceSeq(conn)).seq; // start from now: old events are history
+            if (ctrl.signal.aborted) break;
+            after = seq;
             if (!briefingAsked) {
               briefingAsked = true; // JARVIS speaks first: the start-up briefing
               startBriefing(conn).catch(() => {});
             }
           } catch {
+            if (ctrl.signal.aborted) break;
             await new Promise((r) => setTimeout(r, 2000));
             continue;
           }
@@ -408,12 +411,29 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
     : state === "listening" ? "Listening" : state === "transcribing" ? "Understanding" : "";  // speaking: only the words as they're said
   return (
     <div className={plain ? `voice-caption ${state}` : `voice-pill glass ${state}`} role="status"
-         onClick={() => conn && state !== "off" && stopSpeaking(conn).catch(() => {})}
-         title={live ? "Click to end the conversation (or say “that's all”)" : state === "speaking" ? "Click to stop" : undefined}>
+         onClick={() => {
+           if (!conn || state === "off") return;
+           if (state === "speaking") bargeVoice(conn).catch(() => {});
+           else stopSpeaking(conn).catch(() => {});
+         }}
+         title={state === "speaking" ? "Click or press Space to interrupt speaking" : live ? "Click or use End Call to hang up" : undefined}>
       {state !== "off" && (
         <span className="voice-bars" aria-hidden="true"><i /><i /><i /><i /><i /></span>
       )}
       <span>{label || (heard ? `“${heard}”` : note)}</span>
+      {state === "speaking" && conn && (
+        <button
+          type="button"
+          className="voice-interrupt"
+          onClick={(e) => {
+            e.stopPropagation();
+            bargeVoice(conn).catch(() => {});
+          }}
+          title="Interrupt speaking (Space)"
+        >
+          Interrupt
+        </button>
+      )}
     </div>
   );
 }
@@ -540,9 +560,21 @@ export default function App() {
         <div className="topbar-right">
           <EmergencyStop conn={conn} />
           <div className="gauges" onClick={() => setDrawer("system")} role="button" tabIndex={0} aria-label="Open system details">
-            <Gauge label="CPU" value={s.cpu_percent} />
-            <Gauge label="RAM" value={s.ram_percent} />
-            <Gauge label="DISK" value={s.disk_percent ?? undefined} />
+            <Gauge label="CPU" value={s.cpu_percent} tip={s.cpu_percent === undefined ? "CPU —" : `CPU utilization: ${s.cpu_percent.toFixed(1)}%`} />
+            <Gauge
+              label="RAM"
+              value={s.ram_percent}
+              tip={s.ram_percent === undefined ? "RAM —" : `Memory in use: ${s.ram_used_gb ?? "?"} / ${s.ram_total_gb ?? "?"} GB (${s.ram_percent.toFixed(1)}%)`}
+            />
+            <Gauge
+              label="STOR"
+              value={s.disk_percent ?? undefined}
+              tip={
+                s.disk_percent == null
+                  ? "Storage —"
+                  : `System drive used: ${s.disk_used_gb ?? "?"} / ${s.disk_total_gb ?? "?"} GB (${s.disk_percent.toFixed(1)}%)`
+              }
+            />
           </div>
           <ModelPicker conn={conn} onChanged={() => setReload((n) => n + 1)} />
           <QuotaStrip conn={conn} activity={coreActivity} />

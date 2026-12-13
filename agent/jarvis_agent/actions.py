@@ -278,6 +278,36 @@ def _same_app_window(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return bool(aa and ab and aa == ab)
 
 
+_BROWSER_SUFFIX_STRIP_RE = re.compile(
+    r"\s*(?:-|—|\|)\s*(?:brave|google chrome|microsoft edge|mozilla firefox|opera|vivaldi|arc)(?:\s+and\s+\d+\s+more\s+pages?)?\s*$",
+    re.I,
+)
+
+_FOCUS_FIRST_APPS = frozenset({
+    "chrome", "google chrome", "edge", "microsoft edge", "msedge",
+    "brave", "firefox", "opera", "vivaldi", "arc",
+    "spotify", "whatsapp", "discord", "slack", "telegram", "teams", "microsoft teams",
+    "outlook", "mail", "calculator", "calculatorapp", "calc", "settings", "systemsettings",
+    "photos", "store", "microsoft store",
+})
+
+
+def _narrow_exact_title(candidates: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    q = (query or "").strip().lower()
+    if not q or len(candidates) <= 1:
+        return candidates
+    exact = [w for w in candidates if str(w.get("title") or "").strip().lower() == q]
+    if len(exact) == 1:
+        return exact
+    stripped = [
+        w for w in candidates
+        if _BROWSER_SUFFIX_STRIP_RE.sub("", str(w.get("title") or "")).strip().lower() == q
+    ]
+    if len(stripped) == 1:
+        return stripped
+    return candidates
+
+
 def _window_summary(w: dict[str, Any]) -> dict[str, Any]:
     return {
         "hwnd": w["hwnd"],
@@ -338,6 +368,8 @@ def resolve_window_candidates(
             or (norm and norm != wq and (norm == str(w.get("app") or "").lower() or norm in str(w.get("title") or "").lower()))
             or (alias_proc and alias_proc == str(w.get("app") or "").lower())
         ]
+        if len(candidates) > 1:
+            candidates = _narrow_exact_title(candidates, wq)
     elif title or only_jarvis_opened:
         candidates = list(windows)
     else:
@@ -346,8 +378,7 @@ def resolve_window_candidates(
     if title:
         tq = title.lower().strip()
         sub = [w for w in candidates if tq in str(w.get("title") or "").lower()]
-        exact = [w for w in sub if str(w.get("title") or "").lower() == tq]
-        candidates = exact if len(exact) == 1 else sub
+        candidates = _narrow_exact_title(sub, tq)
 
     if only_jarvis_opened:
         pre_existing = [w for w in candidates if not w.get("launched_by_jarvis")]
@@ -437,6 +468,7 @@ def close_resolved_windows(
 @action
 def open_app(args: dict[str, Any]) -> dict[str, Any]:
     name = _str(args, "name")
+    new_window = bool(args.get("new_window"))
     wait_s = max(0.0, min(float(args["wait_seconds"]) if args.get("wait_seconds") is not None else 4.0, 15.0))
     ranked = _match_apps(name)
     matched_app = ranked[0][1] if (ranked and ranked[0][0] >= 0.6) else None
@@ -454,21 +486,51 @@ def open_app(args: dict[str, Any]) -> dict[str, Any]:
         "previous_process": prev_fg["process_name"] if prev_fg else "",
     }
 
+    opened_label = matched_app["name"] if matched_app else str(exe)
+    others = [a["name"] for s, a in ranked[1:4] if s >= 0.6] if matched_app else []
+    app_display = matched_app["name"] if matched_app else Path(str(exe)).stem
+    terms = _app_match_terms(name, app_display)
+
+    focus_first = bool(terms & _FOCUS_FIRST_APPS) and not new_window
+    if focus_first:
+        existing = [w for w in before_list if _window_matches_terms(w, terms)]
+        if existing:
+            focused = next(
+                (w for w in existing if w.get("active")),
+                next((w for w in existing if not w.get("minimized")), existing[0]),
+            )
+            focused_ok = win.focus_window(int(focused["hwnd"]), timeout=min(max(wait_s, 0.4), 1.5))
+            win.JOURNAL.record(
+                "open_app",
+                target=app_display,
+                before=prev_info,
+                after={"hwnd": focused["hwnd"], "title": focused.get("title", ""), "launched_by_jarvis": bool(focused.get("launched_by_jarvis"))},
+                verified=bool(focused_ok),
+                status="focused_existing" if focused_ok else "focus_failed",
+            )
+            return {
+                "opened": opened_label,
+                "requested": name,
+                **({"other_close_matches": others} if others else {}),
+                "hwnd": focused["hwnd"],
+                "pid": focused.get("pid"),
+                "process_name": focused.get("process_name", ""),
+                "title": focused.get("title", ""),
+                "launched_by_jarvis": bool(focused.get("launched_by_jarvis")),
+                "new_window_detected": False,
+                "focused_existing": True,
+                "verified": bool(focused_ok),
+                **prev_info,
+                "opened_windows": [],
+            }
+
     if matched_app:
-        opened_label = matched_app["name"]
-        others = [a["name"] for s, a in ranked[1:4] if s >= 0.6]
         subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{matched_app['id']}"], creationflags=win.CREATE_NO_WINDOW)
         launch_pid: int | None = None
-        app_display = matched_app["name"]
     else:
         assert exe is not None
-        opened_label = exe
-        others = []
         proc = subprocess.Popen([exe], creationflags=subprocess.DETACHED_PROCESS)
         launch_pid = getattr(proc, "pid", None)
-        app_display = Path(exe).stem
-
-    terms = _app_match_terms(name, app_display)
     deadline = time.monotonic() + wait_s
     opened_windows: list[dict[str, Any]] = []
     now_list = before_list
@@ -498,6 +560,11 @@ def open_app(args: dict[str, Any]) -> dict[str, Any]:
             )
             recorded.append({**_window_summary(w), "launched_by_jarvis": True, "opened_at": now_ts + idx * 0.001})
         primary = recorded[0]
+        if (terms & {"explorer", "file"}) or str(primary.get("app") or "").lower() == "explorer":
+            try:
+                win.focus_window(int(primary["hwnd"]), timeout=0.6)
+            except Exception:  # noqa: BLE001
+                pass
         win.JOURNAL.record(
             "open_app",
             target=app_display,
@@ -524,6 +591,11 @@ def open_app(args: dict[str, Any]) -> dict[str, Any]:
 
     existing = [w for w in now_list if _window_matches_terms(w, terms)]
     focused = next((w for w in existing if w.get("active")), existing[0] if existing else None)
+    if focused and (terms & {"explorer", "file"}) and not focused.get("active"):
+        try:
+            win.focus_window(int(focused["hwnd"]), timeout=0.6)
+        except Exception:  # noqa: BLE001
+            pass
     if focused:
         win.JOURNAL.record(
             "open_app",
@@ -1352,8 +1424,56 @@ def open_path(args: dict[str, Any]) -> dict[str, Any]:
     p = _resolve(_str(args, "path"))
     if not p.exists():
         raise ActionError(f"{p} does not exist.")
+    is_dir = p.is_dir()
+    before_hwnds: set[int] = set()
+    if is_dir:
+        try:
+            before_hwnds = {int(w["hwnd"]) for w in win.inspect_windows(include_jarvis=False)}
+        except Exception:  # noqa: BLE001
+            before_hwnds = set()
     os.startfile(str(p))
-    return {"opened": str(p), "kind": "folder" if p.is_dir() else "file"}
+    out: dict[str, Any] = {"opened": str(p), "kind": "folder" if is_dir else "file"}
+    if is_dir:
+        target: dict[str, Any] | None = None
+        deadline = time.monotonic() + 1.5
+        folder_name = p.name.lower()
+        while True:
+            try:
+                wins = win.inspect_windows(include_jarvis=False)
+            except Exception:  # noqa: BLE001
+                wins = []
+            explorer_new = [
+                w for w in wins
+                if int(w["hwnd"]) not in before_hwnds
+                and (str(w.get("app") or "").lower() == "explorer" or str(w.get("process_name") or "").lower() == "explorer.exe")
+            ]
+            if explorer_new:
+                target = explorer_new[0]
+                break
+            if time.monotonic() >= deadline:
+                target = next(
+                    (
+                        w for w in wins
+                        if (str(w.get("app") or "").lower() == "explorer" or str(w.get("process_name") or "").lower() == "explorer.exe")
+                        and folder_name and folder_name in str(w.get("title") or "").lower()
+                    ),
+                    next(
+                        (
+                            w for w in wins
+                            if str(w.get("app") or "").lower() == "explorer" or str(w.get("process_name") or "").lower() == "explorer.exe"
+                        ),
+                        None,
+                    ),
+                )
+                break
+            time.sleep(0.12)
+        if target is not None:
+            try:
+                out["hwnd"] = int(target["hwnd"])
+                out["focused"] = bool(win.focus_window(int(target["hwnd"]), timeout=0.6))
+            except Exception:  # noqa: BLE001
+                out["focused"] = False
+    return out
 
 
 @action

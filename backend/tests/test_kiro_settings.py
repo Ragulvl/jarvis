@@ -67,7 +67,7 @@ class LockdownTests(unittest.TestCase):
             self.skipTest("kiro-cli not installed")
         # Ensure the key is unset first
         subprocess.run([kiro, "settings", "--delete", "chat.defaultAgent"],
-                       capture_output=True, timeout=15)
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
         from jarvis_backend.acp.lockdown import (
             _read_default_agent, set_default_agent, restore_default_agent)
         self.assertIsNone(_read_default_agent())
@@ -84,7 +84,7 @@ class LockdownTests(unittest.TestCase):
         if not Path(kiro).is_file():
             self.skipTest("kiro-cli not installed")
         subprocess.run([kiro, "settings", "chat.defaultAgent", "my-test-agent"],
-                       capture_output=True, timeout=15)
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
         from jarvis_backend.acp.lockdown import (
             _read_default_agent, set_default_agent, restore_default_agent)
         try:
@@ -96,7 +96,7 @@ class LockdownTests(unittest.TestCase):
                              "original value must be restored exactly")
         finally:
             subprocess.run([kiro, "settings", "--delete", "chat.defaultAgent"],
-                           capture_output=True, timeout=15)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
     def test_restore_never_touches_global_permissions(self):
         global_perm = Path.home() / ".kiro" / "settings" / "permissions.yaml"
         before = global_perm.read_bytes() if global_perm.exists() else b""

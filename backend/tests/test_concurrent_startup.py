@@ -38,6 +38,30 @@ sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "common")]
 BACKEND_DIR = ROOT / "backend"
 PORT_START = 8765
 SETTLE_S = 8
+_SCAN_CURSOR = 18765 + (os.getpid() % 400) * 16
+
+
+def _free_port_block(span: int = 12) -> int:
+    """Return the base port of `span` consecutive free loopback ports (never collides with live 8765)."""
+    global _SCAN_CURSOR
+    for base in range(_SCAN_CURSOR, 58000 - span, span):
+        sockets: list[socket.socket] = []
+        ok = True
+        for offset in range(span):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", base + offset))
+                sockets.append(s)
+            except OSError:
+                s.close()
+                ok = False
+                break
+        for s in sockets:
+            s.close()
+        if ok:
+            _SCAN_CURSOR = base + span
+            return base
+    raise RuntimeError(f"Could not find a free {span}-port block on 127.0.0.1")
 
 
 # ---------------------------------------------------------------------------
@@ -74,18 +98,61 @@ def _build_env(data_dir: str, port: int) -> dict:
     return env
 
 
+def _proc_pids(proc: subprocess.Popen) -> set[int]:
+    """Return `proc.pid` plus descendant Python PIDs (Windows 3.12 venvlauncher wraps a child)."""
+    pids = {proc.pid}
+    try:
+        import psutil
+
+        p = psutil.Process(proc.pid)
+        for child in p.children(recursive=True):
+            pids.add(child.pid)
+    except Exception:  # noqa: BLE001
+        pass
+    return pids
+
+
+def _kill_proc_tree(proc: subprocess.Popen, *, hard: bool = False, timeout: float = 8.0) -> None:
+    targets: list = []
+    try:
+        import psutil
+
+        p = psutil.Process(proc.pid)
+        targets.extend(p.children(recursive=True))
+        targets.append(p)
+    except Exception:  # noqa: BLE001
+        targets = []
+    for t in targets:
+        try:
+            t.kill() if hard else t.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill() if hard else proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    deadline = time.monotonic() + timeout
+    for t in targets:
+        rem = max(0.1, deadline - time.monotonic())
+        try:
+            t.wait(timeout=rem)
+        except Exception:  # noqa: BLE001
+            try:
+                t.kill()
+                t.wait(timeout=1.0)
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 def _kill_wait(procs: list[subprocess.Popen], timeout: float = 8.0) -> None:
     for p in procs:
-        if p.poll() is None:
-            p.terminate()
-    deadline = time.monotonic() + timeout
-    for p in procs:
-        remaining = max(0.1, deadline - time.monotonic())
-        try:
-            p.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
+        _kill_proc_tree(p, hard=False, timeout=timeout)
 
 
 def _rmtree_with_retry(path: str, attempts: int = 10, delay: float = 0.5) -> None:
@@ -187,6 +254,7 @@ class _BackendHarness(unittest.TestCase):
             [sys.executable, "-m", "jarvis_backend"],
             cwd=str(BACKEND_DIR),
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -242,16 +310,16 @@ class BindPortPortCollisionTests(unittest.TestCase):
 
     def test_skips_occupied_port_and_binds_next(self):
         from jarvis_backend.__main__ import bind_port
+        base = _free_port_block(6)
         held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            held.bind(("127.0.0.1", PORT_START))
+            held.bind(("127.0.0.1", base))
             held.listen(1)
-            sock = bind_port("127.0.0.1", PORT_START, last=PORT_START + 5)
+            sock = bind_port("127.0.0.1", base, last=base + 5)
             try:
                 got = sock.getsockname()[1]
-                self.assertGreater(got, PORT_START)
-                self.assertLessEqual(got, PORT_START + 5)
+                self.assertGreater(got, base)
+                self.assertLessEqual(got, base + 5)
             finally:
                 sock.close()
         finally:
@@ -280,8 +348,9 @@ class SingleBackendOwnershipTests(_BackendHarness):
     own its runtime.json, agree with /health, and clean up on exit."""
 
     def test_backend_owns_runtime_and_cleans_up(self):
+        port = _free_port_block(12)
         data_dir = self._new_data_dir()
-        proc = self._launch(data_dir, port=PORT_START)
+        proc = self._launch(data_dir, port=port)
         time.sleep(SETTLE_S)
 
         self.assertIsNone(proc.poll(), f"backend must stay alive; exited {proc.poll()}")
@@ -289,16 +358,16 @@ class SingleBackendOwnershipTests(_BackendHarness):
         runtime_path = Path(data_dir) / "runtime.json"
         self.assertTrue(runtime_path.exists(), "runtime.json must exist")
         runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
-        self.assertEqual(runtime["pid"], proc.pid,
-                         "runtime.json pid must be the backend's pid")
-        self.assertEqual(runtime["port"], PORT_START,
+        self.assertIn(runtime["pid"], _proc_pids(proc),
+                      "runtime.json pid must belong to the launched backend process tree")
+        self.assertEqual(runtime["port"], port,
                          "runtime.json port must be the bound port")
 
-        health = _health(PORT_START)
+        health = _health(port)
         self.assertIsNotNone(health, "backend must answer /health")
         self.assertEqual(health["pid"], runtime["pid"],
                         "/health pid must match runtime.json pid")
-        self.assertTrue(_is_listening(PORT_START), "backend must be listening")
+        self.assertTrue(_is_listening(port), "backend must be listening")
 
         # Graceful shutdown: the production path is HTTP POST /shutdown with
         # the token from runtime.json (exactly what Supervisor::kill_backend
@@ -306,7 +375,7 @@ class SingleBackendOwnershipTests(_BackendHarness):
         # the crash path — covered by the hard-kill test below.
         import urllib.request
         req = urllib.request.Request(
-            f"http://127.0.0.1:{PORT_START}/shutdown",
+            f"http://127.0.0.1:{port}/shutdown",
             method="POST",
             headers={"Authorization": f"Bearer {runtime['token']}"},
         )
@@ -315,8 +384,7 @@ class SingleBackendOwnershipTests(_BackendHarness):
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            _kill_proc_tree(proc, hard=True, timeout=5)
         time.sleep(1.5)
         self.assertFalse(runtime_path.exists(),
                          "runtime.json must be removed on graceful /shutdown exit")
@@ -327,44 +395,41 @@ class SingleBackendOwnershipTests(_BackendHarness):
         own pid — this is the stale-file tolerance that makes the leftover
         harmless (also covered by test_runtime.py / test_instance_ownership.py).
         """
+        port = _free_port_block(12)
         data_dir = self._new_data_dir()
-        first = self._launch(data_dir, port=PORT_START + 2)
+        first = self._launch(data_dir, port=port)
         time.sleep(SETTLE_S)
         self.assertIsNone(first.poll())
 
-        first.kill()  # hard kill: no lifespan cleanup
-        first.wait(timeout=10)
+        _kill_proc_tree(first, hard=True, timeout=10)  # hard kill: no lifespan cleanup
         time.sleep(1)
 
         runtime_path = Path(data_dir) / "runtime.json"
         self.assertTrue(runtime_path.exists(),
                         "hard kill leaves a stale runtime.json (expected)")
 
-        second = self._launch(data_dir, port=PORT_START + 2)
+        second = self._launch(data_dir, port=port)
         time.sleep(SETTLE_S)
         self.assertIsNone(second.poll(), "fresh backend must start despite stale file")
 
         runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
-        self.assertEqual(runtime["pid"], second.pid,
-                         "fresh backend must overwrite the stale runtime.json entry")
+        self.assertIn(runtime["pid"], _proc_pids(second),
+                      "fresh backend must overwrite the stale runtime.json entry")
         h = _health(runtime["port"])
         self.assertIsNotNone(h)
-        self.assertEqual(h["pid"], second.pid)
+        self.assertEqual(h["pid"], runtime["pid"])
     def test_no_orphan_process_after_termination(self):
         import psutil
+        port = _free_port_block(12)
         data_dir = self._new_data_dir()
-        proc = self._launch(data_dir, port=PORT_START + 2)
+        proc = self._launch(data_dir, port=port)
         time.sleep(SETTLE_S)
         self.assertIsNone(proc.poll())
+        family = _proc_pids(proc)
 
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        _kill_proc_tree(proc, hard=False, timeout=10)
         time.sleep(1.5)
-        self.assertFalse(psutil.pid_exists(proc.pid),
+        self.assertFalse(any(psutil.pid_exists(pid) for pid in family),
                           "no orphan backend process may remain")
 
 
@@ -372,11 +437,12 @@ class DifferentDataDirTests(_BackendHarness):
     """Requirement 7: different data directories must run independently."""
 
     def test_two_backends_different_dirs_coexist(self):
+        base = _free_port_block(12)
         d1 = self._new_data_dir()
         d2 = self._new_data_dir()
-        a = self._launch(d1, port=PORT_START)
+        a = self._launch(d1, port=base)
         time.sleep(1)
-        b = self._launch(d2, port=PORT_START + 1)
+        b = self._launch(d2, port=base + 1)
         time.sleep(SETTLE_S)
 
         self.assertIsNone(a.poll(), f"backend A alive; exit {a.poll()}")
@@ -384,8 +450,8 @@ class DifferentDataDirTests(_BackendHarness):
 
         rt_a = json.loads((Path(d1) / "runtime.json").read_text(encoding="utf-8"))
         rt_b = json.loads((Path(d2) / "runtime.json").read_text(encoding="utf-8"))
-        self.assertEqual(rt_a["pid"], a.pid)
-        self.assertEqual(rt_b["pid"], b.pid)
+        self.assertIn(rt_a["pid"], _proc_pids(a))
+        self.assertIn(rt_b["pid"], _proc_pids(b))
         self.assertNotEqual(rt_a["token"], rt_b["token"])
         self.assertNotEqual(rt_a["port"], rt_b["port"])
 
@@ -409,10 +475,12 @@ class LockReleaseAcrossProcessTests(unittest.TestCase):
     """
 
     def _holder(self, lock_path: Path, mode: str) -> subprocess.Popen:
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, str(Path(__file__).parent / "_lock_holder.py"), str(lock_path), mode],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
+        self.addCleanup(_kill_proc_tree, proc, hard=True, timeout=5)
+        return proc
 
     def test_lock_released_on_normal_exit_and_file_persists(self):
         with _tmpdir() as d:
@@ -444,7 +512,7 @@ class LockReleaseAcrossProcessTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 _acquire_lock_exclusive(lock_path)
 
-            child.kill()  # TerminateProcess: no cleanup code runs
+            _kill_proc_tree(child, hard=True, timeout=10)  # TerminateProcess: no cleanup code runs
             child.wait(timeout=10)
 
             # The OS must have released the lock on process death...
@@ -509,11 +577,15 @@ class CharacterizationPythonLayerWithoutRustLock(_BackendHarness):
     """
 
     def test_same_dir_direct_launch_outcome(self):
+        base = _free_port_block(12)
         data_dir = self._new_data_dir()
-        a = self._launch(data_dir, port=PORT_START)
-        b = self._launch(data_dir, port=PORT_START)
+        a = self._launch(data_dir, port=base)
+        b = self._launch(data_dir, port=base)
         time.sleep(SETTLE_S)
 
+        pids_a = _proc_pids(a)
+        pids_b = _proc_pids(b)
+        time.sleep(0.0)
         a_alive = a.poll() is None
         b_alive = b.poll() is None
 
@@ -524,14 +596,14 @@ class CharacterizationPythonLayerWithoutRustLock(_BackendHarness):
         runtime_path = Path(data_dir) / "runtime.json"
         self.assertTrue(runtime_path.exists(), "runtime.json must exist")
         runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
-        self.assertIn(runtime["pid"], (a.pid, b.pid),
+        self.assertIn(runtime["pid"], pids_a | pids_b,
                       "runtime.json must be owned by one of the launched backends")
 
         outcome = "both_alive" if (a_alive and b_alive) else "one_survived"
         if a_alive and b_alive:
             # Outcome A: the documented race. Both listen somewhere in the
             # window; runtime.json is last-writer-wins.
-            ports = [p for p in range(PORT_START, PORT_START + 11) if _is_listening(p)]
+            ports = [p for p in range(base, base + 11) if _is_listening(p)]
             self.assertGreaterEqual(len(ports), 2,
                                     "race outcome A: two backends listening")
             print(f"\n  [characterization] OUTCOME A (race): both alive, "
@@ -539,10 +611,11 @@ class CharacterizationPythonLayerWithoutRustLock(_BackendHarness):
         else:
             # Outcome B: bind collision path. The survivor owns runtime.json.
             survivor = a if a_alive else b
-            self.assertEqual(runtime["pid"], survivor.pid,
-                             "outcome B: survivor must own runtime.json")
+            surv_pids = pids_a if a_alive else pids_b
+            self.assertIn(runtime["pid"], surv_pids,
+                          "outcome B: survivor must own runtime.json")
             print(f"\n  [characterization] OUTCOME B: one backend survived "
-                  f"(pid={survivor.pid}, port={runtime['port']}); the other exited")
+                  f"(pid={runtime['pid']}, wrapper={survivor.pid}, port={runtime['port']}); the other exited")
 
         # Invariant 3: whoever owns runtime.json answers /health with that pid.
         h = _health(runtime["port"])

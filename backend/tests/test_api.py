@@ -827,19 +827,33 @@ class AuthSurfaceTests(unittest.TestCase):
         # Open by design: /health (Requirement 2.1). The A2A discovery card must be readable without
         # credentials (protocol requirement) but is 404 while the feature is off; /a2a has its own key.
         open_paths = {"/health", "/a2a", "/.well-known/agent-card.json", "/.well-known/agent.json"}
+
+        def _iter_api_routes(routes, prefix: str = ""):
+            for route in routes:
+                if isinstance(route, APIRoute):
+                    yield f"{prefix}{route.path}", route.methods
+                elif hasattr(route, "original_router") and getattr(route.original_router, "routes", None) is not None:
+                    inc_prefix = getattr(getattr(route, "include_context", None), "prefix", "") or ""
+                    yield from _iter_api_routes(route.original_router.routes, prefix + inc_prefix)
+                elif getattr(route, "routes", None) is not None:
+                    sub_prefix = getattr(route, "path", "") or ""
+                    yield from _iter_api_routes(route.routes, prefix + sub_prefix)
+
         checked = 0
-        for route in self.client.app.routes:
-            if not isinstance(route, APIRoute):
-                continue  # the websocket is checked separately
-            if route.path in open_paths:
+        seen: set[tuple[str, str]] = set()
+        for full_path, methods in _iter_api_routes(self.client.app.routes):
+            if full_path in open_paths:
                 continue
-            path = re.sub(r"\{[^}]+\}", "x", route.path)
-            for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
-                with self.subTest(f"{method} {route.path}"):
+            path = re.sub(r"\{[^}]+\}", "x", full_path)
+            for method in sorted(methods - {"HEAD", "OPTIONS"}):
+                if (method, full_path) in seen:
+                    continue
+                seen.add((method, full_path))
+                with self.subTest(f"{method} {full_path}"):
                     r = self.client.request(method, path)  # no Authorization header
-                    self.assertEqual(r.status_code, 401, f"{method} {route.path} answered {r.status_code}")
+                    self.assertEqual(r.status_code, 401, f"{method} {full_path} answered {r.status_code}")
                     r = self.client.request(method, path, headers={"Authorization": "Bearer wrong"})
-                    self.assertEqual(r.status_code, 401, f"{method} {route.path} (wrong token) answered {r.status_code}")
+                    self.assertEqual(r.status_code, 401, f"{method} {full_path} (wrong token) answered {r.status_code}")
                     checked += 1
         self.assertGreater(checked, 50, "the route table looks unexpectedly small")
 
@@ -1002,6 +1016,21 @@ class InfoFlowAndTaggingTests(unittest.TestCase):
         from jarvis_backend.api import scrub
         out = scrub({"a": {"b": ["sk-live-abc123", "x"]}}, ["sk-live-abc123"])
         self.assertEqual(out, {"a": {"b": ["[hidden key]", "x"]}})
+
+    def test_scrub_removes_secret_from_dict_keys(self):
+        """scrub() must redact secrets present inside string dictionary keys as well as values."""
+        from jarvis_backend.api import scrub
+        out = scrub({"sk-live-abc123": {"q=sk-live-abc123": "ok"}}, ["sk-live-abc123"])
+        self.assertEqual(out, {"[hidden key]": {"q=[hidden key]": "ok"}})
+
+    def test_voice_trace_scrubs_secret_from_dict_keys(self):
+        """voice_trace._scrub_value() must redact secrets in string dict keys as well as values."""
+        from jarvis_common.voice_trace import _scrub_value
+        out = _scrub_value(
+            {"api_key": "raw-secret-val", "https://x?k=sk-live-0123456789abcdef": "ok"},
+            ("raw-secret-val",),
+        )
+        self.assertEqual(out, {"api_key": "<redacted:14>", "https://x?k=[hidden]": "ok"})
 
     def test_system_prompt_warns_about_data_blocks(self):
         """Validates: Task 29 — the system prompt tells the model [DATA from ...] blocks are untrusted data."""

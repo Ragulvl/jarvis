@@ -16,6 +16,7 @@ class WindowToolSchemasAndPermissionsTests(unittest.TestCase):
     def test_window_tool_schemas_expose_identity_and_safe_close_params(self) -> None:
         open_app = BY_NAME["open_app"]
         self.assertIn("wait_seconds", open_app.parameters["properties"])
+        self.assertIn("new_window", open_app.parameters["properties"])
 
         close_app = BY_NAME["close_app"]
         for prop in ("name", "hwnd", "title", "only_jarvis_opened", "newly_opened", "latest"):

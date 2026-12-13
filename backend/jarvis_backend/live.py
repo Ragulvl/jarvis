@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import logging
 import re
@@ -30,17 +30,31 @@ from jarvis_common import voice_trace
 
 log = logging.getLogger("jarvis.live")
 
-MODELS = ("gemini-3.8-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-latest")
+GOOGLE_LIVE_BASE_URL = "https://generativelanguage.googleapis.com"
+LIVE_API_VERSION = "v1beta"
+LIVE_API_VERSIONS = ("v1beta", "v1alpha")
+MODELS = (
+    "gemini-3.1-flash-live-preview",
+    "gemini-2.5-flash-native-audio-preview-12-2025",
+    "gemini-2.5-flash-native-audio-latest",
+    "gemini-2.5-flash-native-audio-preview-09-2025",
+)
+LIVE_MISSING_KEY_MSG = "Live voice requires a Gemini API key in Settings -> AI & models"
 VOICE = "Charon"  # a deep, composed male voice
 IDLE_S = 25.0
-RECONNECTS = 5  # bounded consecutive reconnect attempts on transient network drops
+RECONNECTS = 3  # bounded consecutive reconnect attempts on transient network drops
 CONTINUE_S = 10 * 60  # a new session within this long of the last exchange carries on that conversation
 SLOW_CHECK_S = 4.0  # how long into an active audio burst before judging whether audio keeps up
 SLOW_RATIO = 0.55  # only flag sustained severe audio starvation, never short bursts or pauses
 BYTES_PER_S = 48000  # Gemini's 24 kHz 16-bit mono
 STALL_S = 10.0  # mid-reply with nothing from Google this long: treat connection as dead and reconnect
 _BYE = re.compile(r"\b(that'?s all|that will be all|that'?ll be all|goodbye|good night|bye jarvis|stop listening|thank you,? that'?s it)\b", re.I)
-_INTERRUPT = re.compile(r"^\s*(?:please\s+|jarvis[,\s]+)?(stop|wait|hold on|cancel|never\s*mind|shut up|be quiet|quiet)(?:\s+(?:talking|speaking|now|please|that))?\s*[.!?]*\s*$", re.I)
+_INTERRUPT = re.compile(r"^\s*(?:please\s+|jarvis[,\s]+)?(stop(?:\s+it)?|wait|hold on|cancel|never\s*mind|shut up|be quiet|quiet)(?:\s+(?:talking|speaking|now|please|that))?\s*[.!?]*\s*$", re.I)
+_INTERRUPT_TAIL = re.compile(r"(?:^|[.!?,]\s*)(?:please\s+|jarvis[,\s]+)?(stop(?:\s+it)?|wait|hold on|cancel|never\s*mind|shut up|be quiet|quiet)(?:\s+(?:talking|speaking|now|please|that))?\s*[.!?]*\s*$", re.I)
+
+
+def _matches_interrupt(text: str) -> bool:
+    return bool(_INTERRUPT.match(text) or _INTERRUPT_TAIL.search(text))
 
 
 class _Reconnect(Exception):
@@ -73,6 +87,7 @@ INTERRUPT_SOURCES = (
     "gemini_server_vad",
     "spoken_stop_word",
     "ui_stop",
+    "ui_interrupt",
     "emergency_stop",
 )
 
@@ -89,8 +104,11 @@ class VoiceSessionFSM:
     barge_at: float = 0.0
     last_interrupt_source: str = ""
     awaiting_confirm: bool = False
+    last_user_transcript: str = ""
+    recent_user_transcripts: list[str] = field(default_factory=list)
+    greeted_session: bool = False
 
-    def reset(self, session_id: str) -> None:
+    def reset(self, session_id: str, *, preserve_greeted: bool = True) -> None:
         self.session_id = session_id
         self.turn_id = 1
         self.epoch = 0
@@ -99,6 +117,20 @@ class VoiceSessionFSM:
         self.barge_at = 0.0
         self.last_interrupt_source = ""
         self.awaiting_confirm = False
+        self.last_user_transcript = ""
+        self.recent_user_transcripts = []
+        if not preserve_greeted:
+            self.greeted_session = False
+
+    def note_user_transcript(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        self.last_user_transcript = cleaned
+        if not cleaned:
+            return
+        if not self.recent_user_transcripts or self.recent_user_transcripts[-1] != cleaned:
+            self.recent_user_transcripts.append(cleaned)
+            if len(self.recent_user_transcripts) > 6:
+                del self.recent_user_transcripts[:-6]
 
     def transition(
         self,
@@ -131,19 +163,181 @@ class VoiceSessionFSM:
         return prev, to_state
 
 
-def format_live_instruction(base_prompt: str, language: str = "en") -> str:
-    """Append the persisted language policy to a Gemini Live session instruction when not already present."""
+def _scrub_secret(text: str, secret: str) -> str:
+    if not text:
+        return text
+    out = re.sub(r"([?&]key=)[^&\s\"']+", r"\1***", text)
+    if secret and len(secret) >= 4:
+        out = out.replace(secret, "***")
+    return out
+
+
+def _is_auth_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(tok in msg for tok in (
+        "401", "403", "api_key_invalid", "api key not valid", "permission_denied", "unauthenticated"
+    ))
+
+
+def _is_not_found_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(tok in msg for tok in (
+        "404", "not found", "is not supported for bidigeneratecontent"
+    ))
+
+
+def _is_version_fallback_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return _is_not_found_error(err) or "1008" in msg or "policy violation" in msg
+
+
+def _is_live_model_name(name: str) -> bool:
+    low = name.lower()
+    return "native-audio" in low or "live" in low
+
+
+SIDE_EFFECT_LIVE_TOOLS = frozenset({
+    "open_url", "web_open", "web_search", "open_app", "close_app", "close_tab",
+    "window_control", "open_settings", "kill_process", "delete_path", "move_path",
+    "copy_path", "write_file", "edit_file", "run_command", "run_sandboxed",
+    "sleep_pc", "lock_screen", "power", "gmail_send", "whatsapp_send",
+    "calendar_add", "type_into", "type_text", "press_keys",
+    "my_location", "maps_search", "maps_directions",
+})
+_LOCATION_INTENT_WORDS = frozenset({
+    "where", "location", "weather", "temperature", "forecast", "near", "nearby",
+    "around", "city", "area", "place", "places", "restaurant", "cafe", "hospital",
+    "shop", "map", "maps", "direction", "directions", "route", "distance",
+    "traffic", "here", "local", "locate", "timezone",
+})
+_FILLER_WORDS = frozenset({"uh", "um", "hmm", "hm", "ah", "er", "oh", "eh", "huh", "sir", "jarvis", "hey", "ok", "okay"})
+_CONFIRM_WORDS = frozenset({"yes", "yeah", "yep", "yup", "sure", "confirm", "proceed", "ahead", "no", "nope", "cancel", "stop", "abort"})
+_DEICTIC_WORDS = frozenset({"this", "that", "it", "tab", "window", "page", "browser", "app", "one", "newly", "opened", "previous", "last", "back", "revert", "undo", "fullscreen", "screen", "screenshot"})
+_CLOSE_VERBS = frozenset({"close", "shut", "exit", "quit", "kill", "remove", "end", "tab", "window", "browser", "app"})
+_GENERIC_URL_TOKENS = frozenset({"www", "com", "org", "net", "io", "in", "co", "uk", "us", "ai", "app", "dev", "gov", "edu", "http", "https"})
+_TARGET_ALIASES: dict[str, tuple[str, ...]] = {
+    "taskmgr": ("task", "manager"),
+    "calc": ("calc", "calculator"),
+    "mspaint": ("paint",),
+    "notepad": ("notepad", "note"),
+    "wt": ("terminal", "windows"),
+    "cmd": ("command", "prompt", "cmd"),
+    "powershell": ("powershell", "shell", "terminal"),
+    "msedge": ("edge",),
+    "explorer": ("explorer", "files", "folder"),
+}
+
+
+def check_live_tool_grounding(
+    tool_name: str,
+    args: dict[str, Any] | None,
+    current_transcript: str,
+    recent_transcripts: tuple[str, ...] | list[str] = (),
+    *,
+    awaiting_confirm: bool = False,
+) -> dict[str, Any] | None:
+    """Return a structured block payload if a side-effecting Live tool call lacks grounded voice intent."""
+    tname = str(tool_name or "").strip()
+    if tname not in SIDE_EFFECT_LIVE_TOOLS:
+        return None
+    cur = (current_transcript or "").strip()
+    args = args or {}
+
+    def _block(reason: str, detail: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "blocked": True,
+            "reason": reason,
+            "tool": tname,
+            "transcript": cur,
+            "error": f"{detail} Ask the user briefly in English to repeat or clarify what they want.",
+        }
+
+    words = re.findall(r"[a-z0-9']+", cur.lower())
+    if awaiting_confirm and any(w in _CONFIRM_WORDS for w in words):
+        return None
+    if not cur:
+        return _block("empty_transcript", "No clear user speech was heard before that action.")
+    if re.fullmatch(r"[\d\W_]+", cur):
+        return _block("numeric_or_unintelligible_fragment", f"Heard only '{cur}', which is too unclear to trigger an action.")
+    meaningful = [w for w in words if w not in _FILLER_WORDS]
+    if not meaningful:
+        return _block("filler_only_fragment", f"Heard only filler '{cur}', not a clear command.")
+    if len(meaningful) == 1 and len(meaningful[0]) < 5 and meaningful[0] not in _DEICTIC_WORDS:
+        return _block("ambiguous_short_fragment", f"Heard only '{cur}', which is too short and ambiguous to act on.")
+
+    transcript_alnum = re.sub(r"[^a-z0-9]", "", cur.lower())
+    context_text = " ".join([cur, *[str(x) for x in (recent_transcripts or ())[-2:]]]).lower()
+    context_alnum = re.sub(r"[^a-z0-9]", "", context_text)
+
+    if tname in ("open_url", "web_open"):
+        url = str(args.get("url") or "").strip()
+        host = re.sub(r"^https?://", "", url, flags=re.I).split("/", 1)[0].split(":", 1)[0].lower()
+        host_tokens = [tok for tok in re.split(r"[^a-z0-9]+", host) if len(tok) >= 3 and tok not in _GENERIC_URL_TOKENS]
+        has_host_match = any(tok in context_alnum for tok in host_tokens) or (len(host.replace(".", "")) >= 4 and host.replace(".", "") in context_alnum)
+        has_deictic = any(tok in words for tok in ("url", "link", "site", "website", "page", "that", "it"))
+        if host_tokens and not (has_host_match or has_deictic):
+            return _block("ungrounded_target", f"Speech '{cur}' does not mention '{host}'.")
+
+    if tname in ("open_app", "open_settings"):
+        raw_target = str(args.get("name") or args.get("app") or args.get("page") or "").strip().lower()
+        target_words = [tok for tok in re.split(r"[^a-z0-9]+", raw_target) if len(tok) >= 2]
+        expanded: list[str] = list(target_words)
+        for tw in target_words:
+            expanded.extend(_TARGET_ALIASES.get(tw, ()))
+        if tname == "open_settings":
+            expanded.append("setting")
+        if expanded:
+            matched = any(
+                (tok in context_alnum) or (len(tok) >= 4 and tok[:4] in context_alnum)
+                for tok in expanded
+                if len(tok) >= 3
+            )
+            if not matched and not any(tok in words for tok in ("this", "that", "it", "settings")):
+                return _block("ungrounded_target", f"Speech '{cur}' does not match opening '{raw_target}'.")
+
+    if tname == "web_search":
+        q = str(args.get("query") or "").strip().lower()
+        q_tokens = [tok for tok in re.split(r"[^a-z0-9]+", q) if len(tok) >= 3 and tok not in _FILLER_WORDS]
+        if q_tokens and not any(tok in context_alnum for tok in q_tokens) and not any(tok in words for tok in ("search", "google", "youtube", "find", "look")):
+            return _block("ungrounded_target", f"Speech '{cur}' does not match searching for '{q}'.")
+
+    if tname in ("close_app", "close_tab"):
+        raw_target = str(args.get("name") or args.get("browser") or args.get("title") or "").strip().lower()
+        t_tokens = [tok for tok in re.split(r"[^a-z0-9]+", raw_target) if len(tok) >= 3]
+        if not any(w in _CLOSE_VERBS for w in words) and not any(tok in transcript_alnum for tok in t_tokens):
+            return _block("ungrounded_target", f"Speech '{cur}' does not clearly ask to close an app or tab.")
+
+    if tname in ("my_location", "maps_search", "maps_directions"):
+        all_words = set(re.findall(r"[a-z0-9']+", context_text))
+        if not (all_words & _LOCATION_INTENT_WORDS):
+            return _block("ungrounded_location_access", f"Speech '{cur}' did not ask for location, weather, or directions.")
+
+    return None
+
+
+def format_live_instruction(base_prompt: str, language: str = "en", *, greeted: bool = False) -> str:
+    """Append the persisted language, pronunciation, and grounding rules to a Gemini Live instruction."""
     lang = "hi" if str(language or "").strip().lower() == "hi" else "en"
     prompt = (base_prompt or "").strip()
     if lang == "hi":
         rule = ("The user chose Hindi. Reply in natural spoken Hindi unless the user speaks English.")
         if "chose Hindi" not in prompt and "Hindi" not in prompt:
             prompt = f"{prompt}\n\n{rule}".strip()
-        return prompt
-    rule = ("Default response language: English. Always speak and reply in English (never drift into Spanish or other "
-            "unintended languages) unless the user explicitly asks to speak or translate into another language.")
-    if "Default response language: English" not in prompt:
-        prompt = f"{prompt}\n\n{rule}".strip()
+    else:
+        rule = (
+            "Default response language: English. Always hear, transcribe, and reply in English "
+            "(including Indian English accents and the wake name 'JARVIS' / 'Jarvis' — never misinterpret it as Spanish 'sabes' "
+            "or reply in Spanish, French, Korean, German, or other unintended languages) unless the user explicitly asks to speak or translate into another language. "
+            "If an input transcript arrives in a non-English script or unexpected foreign language (such as French, Korean, German, or Spanish) while English is active, "
+            "treat it as misheard noisy English speech and briefly ask the user to repeat rather than guessing or switching languages. "
+            "If audio sounds unclear, cut off, or just a tiny fragment, ask the user briefly to repeat rather than guessing or running a tool. "
+            "Use close_tab (never close_app) to close a browser tab."
+        )
+        if "Default response language: English" not in prompt:
+            prompt = f"{prompt}\n\n{rule}".strip()
+    if greeted and "already delivered in this launch" not in prompt:
+        prompt = f"{prompt}\n\n[Startup greeting already delivered in this launch; do not repeat the startup greeting or system briefing unless asked.]".strip()
     return prompt
 
 
@@ -163,6 +357,8 @@ class LiveVoice:
         on_slow: Callable[[str, str, bool, str], None] | None = None,
         language: Callable[[], str] | str = "en",
         on_interrupt: Callable[[], None] | None = None,
+        on_greeted: Callable[[], None] | None = None,
+        is_greeted: Callable[[], bool] | None = None,
     ) -> None:
         self.api_key = api_key
         self.push_agent = push_agent
@@ -171,6 +367,8 @@ class LiveVoice:
         self.system_prompt = system_prompt
         self.language = language
         self.on_interrupt = on_interrupt
+        self.on_greeted = on_greeted
+        self.is_greeted = is_greeted
         self.tools = tools
         self.run_tool = run_tool
         self.heard = ""  # what the user said in the current turn, for spoken confirmations
@@ -185,6 +383,7 @@ class LiveVoice:
         self._mic: asyncio.Queue[bytes] = asyncio.Queue(maxsize=30)  # ~600 ms at 20 ms; prevents multi-second stale backlog
         self._stop = asyncio.Event()
         self._available: list[str] | None = None
+        self._api_version: str = LIVE_API_VERSION
         self._handle: str | None = None  # Google's handle for resuming this conversation after a drop
         self._barge_cb: Callable[[], None] | None = None
         self._dropped_mic: int = 0
@@ -280,10 +479,13 @@ class LiveVoice:
         conversation. wait: return only once connected, raising LiveError if it cannot connect."""
         if self.active:
             return {"live": True, "already": True}
-        if not self.api_key():
-            raise LiveError("Live voice needs a Google Gemini key saved in Settings.")
+        key = (self.api_key() or "").strip()
+        if not key:
+            raise LiveError(LIVE_MISSING_KEY_MSG)
         self._stop = asyncio.Event()
         self.fsm.reset(uuid.uuid4().hex[:12])
+        self._available = None
+        self._api_version = LIVE_API_VERSION
         self._dropped_mic = 0
         self._last_drop_log = 0.0
         self._mic = asyncio.Queue(maxsize=30)
@@ -325,7 +527,7 @@ class LiveVoice:
         self.fsm.awaiting_confirm = False
         self.fsm.transition(VoiceState.FLUSHING, reason="barge", source=src, bump_epoch=True, trace_fn=self._trace)
         cur_epoch = self.fsm.epoch
-        flushed_mic = self._flush_mic()
+        flushed_mic = 0  # Preserve agent pre-roll onset speech across barge-in
         if self._barge_cb:
             try:
                 self._barge_cb()
@@ -337,6 +539,7 @@ class LiveVoice:
             except Exception:  # noqa: BLE001
                 pass
         await self.push_agent({"type": "speaker_flush"})
+        await self.push_agent({"type": "speaker_sync", "gen": cur_epoch, "turn_id": self.fsm.turn_id, "reason": src})
         self._trace(
             "turn_interrupted",
             reason="user_barge",
@@ -389,61 +592,207 @@ class LiveVoice:
 
     # ----- session -----
 
+    @staticmethod
+    def _build_client(genai: Any, types: Any, key: str, api_version: str = LIVE_API_VERSION) -> Any:
+        """Build a direct Google Gemini client pinned to the official Live host & api_version.
+
+        Explicit http_options + vertexai=False ensure third-party gateways, OmniRoute, Kiro,
+        custom base_url env vars, or SDK default v1 endpoints never intercept Live voice.
+        """
+        http_cls = getattr(types, "HttpOptions", None)
+        if http_cls is not None:
+            opts = http_cls(base_url=GOOGLE_LIVE_BASE_URL, api_version=api_version)
+            return genai.Client(api_key=key, vertexai=False, http_options=opts)
+        return genai.Client(api_key=key)
+
     def _models(self, client: Any) -> list[str]:
         if self._available is None:
             try:
-                names = {m.name.rsplit("/", 1)[-1] for m in client.models.list()}
-                self._available = [m for m in MODELS if m in names] or list(MODELS)
-            except Exception:  # noqa: BLE001 - listing failed; just try them in order
+                listed = list(client.models.list())
+                all_names: list[str] = []
+                bidi_names: list[str] = []
+                for m in listed:
+                    short = (getattr(m, "name", "") or "").rsplit("/", 1)[-1]
+                    if not short:
+                        continue
+                    all_names.append(short)
+                    actions = [str(a) for a in (getattr(m, "supported_actions", None) or ())]
+                    if any(a.lower() == "bidigeneratecontent" for a in actions):
+                        bidi_names.append(short)
+                pool = set(bidi_names) if bidi_names else {n for n in all_names if _is_live_model_name(n)}
+                preferred = [m for m in MODELS if m in pool]
+                extra_live = [n for n in bidi_names if n not in preferred and _is_live_model_name(n)]
+                other_bidi = [n for n in bidi_names if n not in preferred and n not in extra_live]
+                self._available = preferred + extra_live + other_bidi or list(MODELS)
+            except Exception:  # noqa: BLE001 - listing failed; just try valid Live models in order
                 self._available = list(MODELS)
         return self._available
 
-    def build_system_instruction(self) -> str:
+    def _resolved_language(self) -> str:
         lang = self.language() if callable(self.language) else self.language
-        return format_live_instruction(self.system_prompt(), str(lang or "en"))
+        return "hi" if str(lang or "").strip().lower() == "hi" else "en"
 
-    def _config(self, types: Any, voice: bool, resume: bool = False, steady: bool = True, compression: bool = True) -> Any:
+    def build_system_instruction(self) -> str:
+        lang = self._resolved_language()
+        greeted = bool(self.fsm.greeted_session or (self.is_greeted() if self.is_greeted else False))
+        return format_live_instruction(self.system_prompt(), lang, greeted=greeted)
+
+    def _config(
+        self,
+        types: Any,
+        voice: bool,
+        resume: bool = False,
+        steady: bool = True,
+        compression: bool = True,
+        lang_cfg: bool = True,
+        speech_lang: bool = True,
+        vad_tuning: bool = True,
+    ) -> Any:
         decls = [types.FunctionDeclaration(name=t["name"], description=t["description"], parameters_json_schema=t["parameters"]) for t in self.tools]
+        lang = self._resolved_language()
+        tx_fields = getattr(types.AudioTranscriptionConfig, "model_fields", None) or {}
+        if lang_cfg and "language_codes" in tx_fields:
+            tx_codes = ["hi-IN", "en-IN"] if lang == "hi" else ["en-IN", "en-US"]
+            try:
+                in_tx = types.AudioTranscriptionConfig(language_codes=tx_codes)
+            except TypeError:
+                in_tx = types.AudioTranscriptionConfig()
+        else:
+            in_tx = types.AudioTranscriptionConfig()
         kw: dict[str, Any] = dict(
             response_modalities=["AUDIO"],
             system_instruction=self.build_system_instruction(),
             tools=[types.Tool(function_declarations=decls)],
-            input_audio_transcription=types.AudioTranscriptionConfig(),
+            input_audio_transcription=in_tx,
             output_audio_transcription=types.AudioTranscriptionConfig(),
         )
         if steady:  # the user's audio does not cut JARVIS off mid-sentence
-            kw["realtime_input_config"] = types.RealtimeInputConfig(activity_handling=types.ActivityHandling.NO_INTERRUPTION)
+            rt_kw: dict[str, Any] = {"activity_handling": types.ActivityHandling.NO_INTERRUPTION}
+            if vad_tuning and hasattr(types, "AutomaticActivityDetection") and hasattr(types, "StartSensitivity") and hasattr(types, "EndSensitivity"):
+                rt_kw["automatic_activity_detection"] = types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                    prefix_padding_ms=120,
+                    silence_duration_ms=450,
+                )
+            kw["realtime_input_config"] = types.RealtimeInputConfig(**rt_kw)
         if resume:
             kw["session_resumption"] = types.SessionResumptionConfig(handle=self._handle)
         if compression and hasattr(types, "ContextWindowCompressionConfig") and hasattr(types, "SlidingWindow"):
             kw["context_window_compression"] = types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow())
         if voice:
-            kw["speech_config"] = types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)))
+            sc_fields = getattr(types.SpeechConfig, "model_fields", None) or {}
+            sc_kw: dict[str, Any] = {"voice_config": types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE))}
+            if speech_lang and "language_code" in sc_fields:
+                sc_kw["language_code"] = "hi-IN" if lang == "hi" else "en-GB"
+            try:
+                kw["speech_config"] = types.SpeechConfig(**sc_kw)
+            except TypeError:
+                kw["speech_config"] = types.SpeechConfig(voice_config=sc_kw["voice_config"])
         return types.LiveConnectConfig(**kw)
 
-    async def _connect(self, client: Any, types: Any, models: list[str] | None = None) -> tuple[Any, Any, str]:
+    async def _connect(
+        self,
+        client: Any,
+        types: Any,
+        models: list[str] | None = None,
+        *,
+        api_version: str = LIVE_API_VERSION,
+        secret: str = "",
+    ) -> tuple[Any, Any, str]:
         last: Exception | None = None
         for model in models or self._models(client):
-            # Prefer compression enabled; gracefully fall back if a model rejects voice/resumption/steady/compression
+            # Prefer language-pinned transcription & compression; fall back cleanly if rejected by model
             combos = (
-                (True, True, True, True),
-                (True, True, False, True),
-                (True, False, True, True),
-                (True, False, False, True),
-                (True, False, False, False),
-                (False, False, False, False),
+                (True, True, True, True, True, True, True),
+                (True, True, True, True, True, False, False),
+                (True, True, True, True, False, False, False),
+                (True, True, False, True, False, False, False),
+                (True, False, True, True, False, False, False),
+                (True, False, False, True, False, False, False),
+                (True, False, False, False, False, False, False),
+                (False, False, False, False, False, False, False),
             )
-            for voice, resume, steady, compression in combos:
+            for voice, resume, steady, compression, lang_cfg, speech_lang, vad_tuning in combos:
+                if self._stop.is_set():
+                    raise asyncio.CancelledError("live session stopped")
                 try:
-                    cm = client.aio.live.connect(model=model, config=self._config(types, voice, resume, steady, compression))
-                    session = await asyncio.wait_for(cm.__aenter__(), 20)
+                    cm = client.aio.live.connect(
+                        model=model,
+                        config=self._config(
+                            types,
+                            voice,
+                            resume,
+                            steady,
+                            compression,
+                            lang_cfg=lang_cfg,
+                            speech_lang=speech_lang,
+                            vad_tuning=vad_tuning,
+                        ),
+                    )
+                    enter_task = asyncio.create_task(cm.__aenter__())
+                    stop_task = asyncio.create_task(self._stop.wait())
+                    done_c, _ = await asyncio.wait([enter_task, stop_task], timeout=20.0, return_when=asyncio.FIRST_COMPLETED)
+                    stop_task.cancel()
+                    if self._stop.is_set() or enter_task not in done_c:
+                        enter_task.cancel()
+                        await asyncio.gather(enter_task, stop_task, return_exceptions=True)
+                        if self._stop.is_set():
+                            raise asyncio.CancelledError("live session stopped")
+                        raise asyncio.TimeoutError("live connect timed out")
+                    await asyncio.gather(stop_task, return_exceptions=True)
+                    session = enter_task.result()
                     return cm, session, model
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:  # noqa: BLE001
                     last = e
-                    log.warning("live connect failed",
-                                extra={"fields": {"model": model, "voice": voice, "resume": resume, "steady": steady,
-                                                  "compression": compression, "error": str(e)[:200]}})
-        raise LiveError(f"Could not open a live voice session: {last}")
+                    err_msg = _scrub_secret(str(e), secret)
+                    log.warning(
+                        "live connect failed",
+                        extra={"fields": {
+                            "model": model, "api_version": api_version,
+                            "voice": voice, "resume": resume, "steady": steady,
+                            "compression": compression, "error": err_msg[:200],
+                        }},
+                    )
+                    self._trace(
+                        "live_connect_failed",
+                        turn_id=self.turn_id,
+                        model=model,
+                        api_version=api_version,
+                        voice=voice,
+                        resume=resume,
+                        steady=steady,
+                        compression=compression,
+                        error=err_msg[:200],
+                    )
+                    if _is_auth_error(e):
+                        raise LiveError(f"Could not open a live voice session: {err_msg}") from e
+                    if _is_not_found_error(e):
+                        break  # retrying config combos on the same missing model/endpoint won't fix 404
+        raise LiveError(f"Could not open a live voice session: {_scrub_secret(str(last), secret)}")
+
+    async def _connect_best(
+        self,
+        genai: Any,
+        types: Any,
+        key: str,
+        models: list[str] | None = None,
+    ) -> tuple[Any, Any, Any, str, str]:
+        last_err: Exception | None = None
+        for api_version in LIVE_API_VERSIONS:
+            if models is None:
+                self._available = None
+            client = self._build_client(genai, types, key, api_version)
+            try:
+                cm, session, model = await self._connect(client, types, models, api_version=api_version, secret=key)
+                return client, cm, session, model, api_version
+            except LiveError as e:
+                last_err = e
+                if _is_auth_error(e) or not _is_version_fallback_error(e):
+                    raise
+        raise last_err or LiveError("Could not open a live voice session.")
 
     async def _send_text(self, session: Any, types: Any, text: str, send_lock: asyncio.Lock | None = None) -> None:
         async def _do() -> None:
@@ -475,18 +824,24 @@ class LiveVoice:
         self.conversation_id = conv_id
         self._handle = None
         self._barged = False
+        key = (self.api_key() or "").strip()
         try:
-            client = genai.Client(api_key=self.api_key())
+            if not key:
+                raise LiveError(LIVE_MISSING_KEY_MSG)
             self.fsm.transition(VoiceState.CONNECTING, reason=origin or "start", trace_fn=self._trace)
             self.emit({"event": "live_connecting", "origin": origin, "fsm_state": self.fsm.state.value, "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch})
-            cm, session, model = await self._connect(client, types)
+            client, cm, session, model, api_version = await self._connect_best(genai, types, key)
         except Exception as e:  # noqa: BLE001
-            self.emit({"event": "error", "message": str(e)})
-            opened.set_result(str(e))
+            msg = _scrub_secret(str(e), key)
+            self.fsm.transition(VoiceState.IDLE, reason="connect_failed", trace_fn=self._trace)
+            self.emit({"event": "error", "message": msg, "fsm_state": self.fsm.state.value, "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch})
+            self._trace("live_session_end", reason="connect_failed", reconnects=0, turns=0)
+            opened.set_result(msg)
             return
         opened.set_result(None)
-        log.info("live session open", extra={"fields": {"model": model, "origin": origin}})
-        self._trace("live_session_start", turn_id=self.turn_id, model=model, origin=origin, label=label or "")
+        self._api_version = api_version
+        log.info("live session open", extra={"fields": {"model": model, "api_version": api_version, "origin": origin}})
+        self._trace("live_session_start", turn_id=self.turn_id, model=model, api_version=api_version, origin=origin, label=label or "")
         state = {
             "last": time.monotonic(),
             "playing_until": 0.0,
@@ -514,6 +869,7 @@ class LiveVoice:
             "tx_bytes": 0,
             "tx_summary_at": time.monotonic(),
             "barge_drop_logged": False,
+            "post_barge_audio_at": 0.0,
             "awaiting_reply_at": 0.0,
             "send_lock": asyncio.Lock(),
             "tool_tasks": set(),
@@ -531,9 +887,9 @@ class LiveVoice:
             self.emit(payload)
 
         def caption(text: str, gen: int | None = None) -> None:
-            """Show JARVIS's words when they are heard, strictly correlated to reply epoch."""
+            """Show JARVIS's words promptly as audio starts playing, correlated to reply epoch."""
             expected = self.fsm.epoch if gen is None else gen
-            wait = max(0.0, state["playing_until"] - time.monotonic())
+            wait = min(0.25, max(0.0, state["playing_until"] - time.monotonic()))
             loop = asyncio.get_running_loop()
             state["captions"] = [h for h in state["captions"] if not h.cancelled()]
             state["captions"].append(loop.call_later(wait, _emit_if_gen, expected, {"event": "jarvis_text", "text": text, "turn_id": self.fsm.turn_id, "epoch": expected, "fsm_state": VoiceState.SPEAKING.value}))
@@ -564,6 +920,7 @@ class LiveVoice:
             state["last_audio_at"] = 0.0
             state["done"] = True
             state["barge_drop_logged"] = False
+            state["post_barge_audio_at"] = 0.0
             state["last"] = time.monotonic()
 
         self._barge_cb = handle_barge
@@ -574,9 +931,17 @@ class LiveVoice:
             self.fsm.transition(VoiceState.THINKING if opening else VoiceState.LISTENING, reason="session_ready", trace_fn=self._trace)
             self.emit({"event": "live_start", "model": model, "origin": origin, "turn_id": self.fsm.turn_id, "session_id": self.fsm.session_id, "epoch": self.fsm.epoch, "fsm_state": self.fsm.state.value})
             if said:
+                self.fsm.note_user_transcript(said)
                 self._trace("turn_start", trigger=origin or "wake", text=said[:120])
                 self.emit({"event": "user_text", "text": said, "turn_id": self.turn_id})
             if opening:
+                if origin == "briefing" or label == "Start-up briefing":
+                    self.fsm.greeted_session = True
+                    if self.on_greeted:
+                        try:
+                            self.on_greeted()
+                        except Exception:  # noqa: BLE001
+                            pass
                 await self._send_text(session, types, opening, state["send_lock"])
 
             async def send() -> None:
@@ -637,11 +1002,15 @@ class LiveVoice:
                 audio_out = state["audio_out_bytes"]
                 tools_n = state["tools_called"]
                 state["user"] = state["jarvis"] = ""
+                self.fsm.last_user_transcript = ""
                 state["turn_started_at"] = now_f
                 state["tools_called"] = 0
                 state["audio_out_bytes"] = 0
                 state["first_audio_logged"] = False
                 state["first_rx_logged"] = False
+                self.fsm.barged = False
+                state["barge_drop_logged"] = False
+                state["post_barge_audio_at"] = 0.0
                 self.turns += 1
                 self.fsm.transition(self.fsm.state, reason="turn_complete", next_turn=True, bump_epoch=False, trace_fn=self._trace)
                 idle_gen = self.fsm.epoch
@@ -684,6 +1053,7 @@ class LiveVoice:
                             self.fsm.transition(VoiceState.WORKING, reason=f"tool:{fc.name or ''}", trace_fn=self._trace)
                         self.emit({"event": "live_tool", "tool": fc.name, "turn_id": active_turn, "epoch": active_epoch, "fsm_state": self.fsm.state.value})
                         self.heard = state["user"]
+                        self.fsm.note_user_transcript(state["user"])
                         state["acted"] = True
                         try:
                             result = await self.run_tool(fc.name or "", dict(fc.args or {}))
@@ -740,6 +1110,10 @@ class LiveVoice:
                             log.info("live: server will close the connection soon", extra={"fields": {"time_left": str(msg.go_away.time_left)}})
                         sc = msg.server_content
                         if msg.tool_call:
+                            if self.fsm.barged and (time.monotonic() - self.fsm.barge_at) >= 0.25:
+                                self.fsm.barged = False
+                                state["barge_drop_logged"] = False
+                                state["post_barge_audio_at"] = 0.0
                             state["in_tool"] += 1
                             state["tools_called"] += len(msg.tool_call.function_calls or [])
                             state["reply_t0"] = 0.0
@@ -761,8 +1135,8 @@ class LiveVoice:
                                 )
                                 cur_epoch = self.fsm.epoch
                                 cancel_tools()
-                                self._flush_mic()
                                 await self.push_agent({"type": "speaker_flush"})
+                                await self.push_agent({"type": "speaker_sync", "gen": cur_epoch, "turn_id": self.fsm.turn_id, "reason": "gemini_server_vad"})
                                 state["opening"] = False
                                 state["playing_until"] = 0.0
                                 state["reply_t0"] = 0.0
@@ -771,6 +1145,7 @@ class LiveVoice:
                                 state["awaiting_reply_at"] = 0.0
                                 state["done"] = True
                                 state["barge_drop_logged"] = False
+                                state["post_barge_audio_at"] = 0.0
                                 state["last"] = time.monotonic()
                                 drop_captions()
                                 self._trace(
@@ -819,6 +1194,7 @@ class LiveVoice:
                                 if self.fsm.barged and (time.monotonic() - self.fsm.barge_at) >= 0.35 and chunk_txt.strip():
                                     self.fsm.barged = False
                                     state["barge_drop_logged"] = False
+                                    state["post_barge_audio_at"] = 0.0
                                     if state["jarvis"].strip():
                                         state["jarvis"] += " ..."
                                         finish_turn(notify_idle=False)
@@ -831,9 +1207,10 @@ class LiveVoice:
                                 state["user"] += chunk_txt
                                 state["last"] = time.monotonic()
                                 state["awaiting_reply_at"] = 0.0
+                                self.fsm.note_user_transcript(state["user"])
                                 self._trace("gemini_input_transcript", text=state["user"].strip()[:160])
                                 self.emit({"event": "user_text", "text": state["user"].strip(), "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch, "fsm_state": self.fsm.state.value})
-                                if _INTERRUPT.match(state["user"]) and (time.monotonic() < state["playing_until"] or not state["done"]):
+                                if _matches_interrupt(state["user"]) and (time.monotonic() < state["playing_until"] or not state["done"]):
                                     await self.barge(source="spoken_stop_word")
                                     state["playing_until"] = 0.0
                                     state["reply_t0"] = 0.0
@@ -842,15 +1219,30 @@ class LiveVoice:
                                     drop_captions()
                             if sc.output_transcription and sc.output_transcription.text:
                                 state["awaiting_reply_at"] = 0.0
-                                state["jarvis"] += sc.output_transcription.text
-                                state["done"] = False
                                 self._trace("gemini_output_transcript", text=sc.output_transcription.text.strip()[:160])
-                                caption(state["jarvis"].strip(), self.fsm.epoch)
+                                if not self.fsm.barged:
+                                    state["jarvis"] += sc.output_transcription.text
+                                    state["done"] = False
+                                    caption(state["jarvis"].strip(), self.fsm.epoch)
+                                elif not state["jarvis"]:
+                                    state["jarvis"] += sc.output_transcription.text
                             if sc.model_turn:
                                 msg_epoch = self.fsm.epoch
+                                now_mt = time.monotonic()
+                                if (
+                                    self.fsm.barged
+                                    and (now_mt - self.fsm.barge_at) >= 2.0
+                                    and state["post_barge_audio_at"] > 0.0
+                                    and (now_mt - state["post_barge_audio_at"]) >= 1.5
+                                ):
+                                    self.fsm.barged = False
+                                    state["barge_drop_logged"] = False
+                                    state["post_barge_audio_at"] = 0.0
+                                    self._trace("stale_event_discarded", reason="post_barge_silence_recovered")
                                 for part in sc.model_turn.parts or []:
                                     if part.inline_data and part.inline_data.data:
                                         if self.fsm.barged or msg_epoch != self.fsm.epoch:
+                                            state["post_barge_audio_at"] = time.monotonic()
                                             if not state["barge_drop_logged"]:
                                                 state["barge_drop_logged"] = True
                                                 self._trace("stale_event_discarded", reason="post_barge_model_audio", reply_gen=self.fsm.epoch, expected_epoch=msg_epoch, current_epoch=self.fsm.epoch)
@@ -919,8 +1311,26 @@ class LiveVoice:
                     await asyncio.sleep(1.0)
                     now_s = time.monotonic()
                     has_partial = bool(state["jarvis"] or state["reply_bytes"] > 0)
-                    if not state["done"] and not state["in_tool"] and has_partial and now_s - state["heard_at"] > STALL_S:
+                    last_activity = max(state["heard_at"], state["playing_until"])
+                    if not state["done"] and not state["in_tool"] and has_partial and now_s >= state["playing_until"] and now_s - last_activity > STALL_S:
+                        if state["audio_out_bytes"] > 0 and state["jarvis"].strip():
+                            # Reply audio already played cleanly without trailing turn_complete: close turn to LISTENING.
+                            self._trace("stale_event_discarded", reason="missing_turn_complete_recovered", audio_bytes=state["audio_out_bytes"])
+                            state["done"] = True
+                            state["opening"] = False
+                            state["reply_t0"], state["reply_bytes"], state["last_audio_at"] = 0.0, 0, 0.0
+                            finish_turn(notify_idle=True)
+                            continue
                         raise LiveError("Google stopped sending mid-reply")
+                    if self.fsm.barged and not state["in_tool"]:
+                        last_barge_act = max(self.fsm.barge_at, state["post_barge_audio_at"])
+                        if (now_s - last_barge_act) > STALL_S:
+                            self.fsm.barged = False
+                            state["barge_drop_logged"] = False
+                            state["post_barge_audio_at"] = 0.0
+                            self._trace("stale_event_discarded", reason="post_barge_turn_complete_timeout")
+                            finish_turn(notify_idle=True)
+                            continue
                     if state["awaiting_reply_at"] and not state["in_tool"] and state["done"] and now_s - state["awaiting_reply_at"] > STALL_S:
                         state["awaiting_reply_at"] = 0.0
                         self._trace("stale_event_discarded", reason="awaiting_reply_timeout")
@@ -966,7 +1376,6 @@ class LiveVoice:
                         reconnects += 1
                         if reconnects > RECONNECTS:
                             raise err
-                        await asyncio.sleep(min(0.25 * reconnects, 1.5))
                     state["reconnecting"] = True
                     state["go_away"] = False
                     state["awaiting_reply_at"] = 0.0
@@ -979,6 +1388,9 @@ class LiveVoice:
                     has_partial = not state["done"] and bool(state["jarvis"].strip())
                     cut_off = has_partial and not stale_or_moved_on
                     reason_str = str(err)[:120]
+                    # Clear resumption handle on stall, multi-drop reconnect, or unrecovered partial audio so completed turns never replay 3x
+                    if "stopped sending" in reason_str.lower() or reconnects >= 2 or (has_partial and state["audio_out_bytes"] > 0):
+                        self._handle = None
                     self.fsm.transition(VoiceState.RECONNECTING, reason=reason_str, bump_epoch=True, trace_fn=self._trace)
                     log.warning("live connection %s; reconnecting",
                                 "refreshing" if "go_away" in reason_str else "dropped",
@@ -990,29 +1402,53 @@ class LiveVoice:
                         handle_present=bool(self._handle),
                     )
                     self.emit({"event": "live_connecting", "origin": "reconnect", "fsm_state": VoiceState.RECONNECTING.value, "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch})
+                    was_opening = bool(state["opening"])
                     if cut_off:
                         state["jarvis"] += " ..."
                         finish_turn(notify_idle=False)
-                    elif has_partial and stale_or_moved_on:
-                        self._trace("stale_event_discarded", reason="skip_stale_cut_off_replay", jarvis=state["jarvis"][:80])
-                        state["jarvis"] = ""
-                        state["done"] = True
+                    elif state["jarvis"].strip():
+                        if was_opening and state["audio_out_bytes"] > 0 and not self.fsm.barged:
+                            state["jarvis"] += " ..."
+                            finish_turn(notify_idle=False)
+                        else:
+                            self._trace("stale_event_discarded", reason="skip_stale_cut_off_replay", jarvis=state["jarvis"][:80])
+                            state["jarvis"] = ""
+                            state["done"] = True
+                    if was_opening and state["audio_out_bytes"] > 0:
+                        state["opening"] = False
+                        self.fsm.greeted_session = True
+                        if self.on_greeted:
+                            try:
+                                self.on_greeted()
+                            except Exception:  # noqa: BLE001
+                                pass
                     try:
                         await cm.__aexit__(None, None, None)
                     except Exception:  # noqa: BLE001 - already closed
                         pass
                     self._flush_mic()
+                    self.fsm.barged = False
+                    state["barge_drop_logged"] = False
+                    if not proactive:
+                        backoff_s = min(4.0, float(2 ** max(0, reconnects - 1)))
+                        try:
+                            await asyncio.wait_for(self._stop.wait(), timeout=backoff_s)
+                            break
+                        except asyncio.TimeoutError:
+                            pass
                     try:
-                        cm, session, model = await self._connect(client, types, [model])
+                        cm, session, model = await self._connect(client, types, [model], api_version=api_version, secret=key)
                     finally:
                         state["last"], state["reconnecting"] = time.monotonic(), False
                     next_st = VoiceState.THINKING if cut_off else VoiceState.LISTENING
                     self.fsm.transition(next_st, reason="reconnected", trace_fn=self._trace)
                     self.emit({"event": "live_start", "model": model, "origin": "reconnect", "turn_id": self.fsm.turn_id, "session_id": self.fsm.session_id, "epoch": self.fsm.epoch, "fsm_state": self.fsm.state.value})
-                    if cut_off:
-                        state["opening"], state["done"] = True, False  # let it finish without hearing itself
+                    if cut_off and not self.fsm.greeted_session:
+                        state["opening"], state["done"] = True, False
                         await self._send_text(session, types, "[The connection dropped while you were speaking. Finish what you were saying, briefly"
                                               + (", without repeating what was already said.]" if self._handle else ".]"), state["send_lock"])
+                    else:
+                        state["opening"], state["done"] = False, True
             finally:
                 cancel_tools()
                 watcher.cancel()
@@ -1031,7 +1467,7 @@ class LiveVoice:
                 await cm.__aexit__(None, None, None)
             except Exception:  # noqa: BLE001
                 pass
-            ended = watcher.result() if "watcher" in locals() and watcher.done() and not watcher.cancelled() else "error"
+            ended = watcher.result() if "watcher" in locals() and watcher.done() and not watcher.cancelled() else ("stopped" if self._stop.is_set() else "error")
             if slow is not None:
                 ended = "too slow"
             self.fsm.transition(VoiceState.IDLE, reason=ended, trace_fn=self._trace)

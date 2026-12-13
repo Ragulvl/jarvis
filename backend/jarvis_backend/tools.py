@@ -39,17 +39,24 @@ TOOLS: list[ToolSpec] = [
              "processes and abnormal flags. Call it every time the user asks about these: earlier results are out of date.",
              obj(), agent_action="system_status", timeout=15, label="Checking system status"),
     ToolSpec("open_app", "Open an installed application by name (fuzzy matched against the Start menu), e.g. 'chrome', 'spotify', 'vs code'. "
+             "Focuses an already-open window by default for browsers and single-instance GUI apps unless new_window=true. "
              "Tracks newly opened window identity (hwnd, pid, process_name, title, launched_by_jarvis=true) and reports whether a new "
              "window opened or an existing one focused.",
-             obj({"name": S, "wait_seconds": {"type": "number"}}, ["name"]), agent_action="open_app", timeout=40, label="Opening {name}"),
+             obj({"name": S, "wait_seconds": {"type": "number"}, "new_window": B}, ["name"]), agent_action="open_app", timeout=40, label="Opening {name}"),
     ToolSpec("find_apps", "List installed apps whose names match a query. Use when unsure which app the user means.",
              obj({"query": S}, ["query"]), agent_action="find_apps", timeout=40, label="Looking up apps matching {query}"),
-    ToolSpec("close_app", "Safely close ONE matching application window via WM_CLOSE (never kills all processes of an app). Pass name "
-             "and optionally hwnd, title, only_jarvis_opened=true (to close only the window JARVIS launched), or latest=true. If multiple "
-             "windows match without unique disambiguation, refuses to close any and returns status='ambiguous' with candidates so you "
-             "can ask the user; if blocked (e.g. unsaved dialog), returns status='still_open' without force-killing.",
+    ToolSpec("close_app", "Safely close ONE matching entire application window via WM_CLOSE (never kills all processes of an app; "
+             "use close_tab instead to close a single browser tab). Pass name and optionally hwnd, title, only_jarvis_opened=true "
+             "(to close only the window JARVIS launched), or latest=true. If multiple windows match without unique disambiguation, "
+             "refuses to close any and returns status='ambiguous' with candidates so you can ask the user; if blocked (e.g. unsaved "
+             "dialog), returns status='still_open' without force-killing.",
              obj({"name": S, "hwnd": I, "title": S, "only_jarvis_opened": B, "newly_opened": B, "latest": B}, []),
              risk="confirm", agent_action="close_app", label="Close {name}"),
+    ToolSpec("close_tab", "Safely close ONE browser tab via Ctrl+W (never closes the entire browser application unless closing its "
+             "only remaining tab). Optionally pass browser (chrome, edge, brave, firefox), title/tab/url to close a specific tab, "
+             "or hwnd/only_jarvis_opened/latest.",
+             obj({"browser": S, "title": S, "tab": S, "url": S, "hwnd": I, "only_jarvis_opened": B, "latest": B}, []),
+             risk="confirm", agent_action="close_tab", label="Close tab {title}"),
     ToolSpec("open_url", "Open a web address in the default browser, or in a specific browser (chrome, edge, firefox, brave, opera). "
              "By default (reuse_existing=true), checks existing desktop browser windows/tabs and focuses a matching open tab instead of "
              "opening a duplicate; pass new_tab=true to force opening a fresh tab.",
@@ -155,10 +162,10 @@ TOOLS: list[ToolSpec] = [
              "minimized, active, state ('fullscreen'|'minimized'|'maximized'|'normal'), is_fullscreen, launched_by_jarvis, and opened_at.",
              obj(), agent_action="list_windows", label="Checking open windows"),
     ToolSpec("window_control", "State-aware window control: focus, minimize, maximize, restore, enter_fullscreen, exit_fullscreen, fullscreen, "
-             "or safely close a window via WM_CLOSE. Target by window (part of its title or app name), title, and/or exact hwnd, optionally "
-             "scoped with only_jarvis_opened=true (or newly_opened=true) or latest=true. Checks and verifies real OS window state before and after "
-             "acting (never blind-toggles fullscreen), verifies foreground focus before keys, returns status='ambiguous' on multiple matches, "
-             "status='still_open' on blocked close, and verified=false on unchanged state or focus failure.",
+             "or safely close a window via WM_CLOSE. Target by window (part of its title or app name), exact title (e.g. 'Google Chrome' vs "
+             "'Jarvis Project Handoff'), and/or exact hwnd, optionally scoped with only_jarvis_opened=true (or newly_opened=true) or latest=true. "
+             "Checks and verifies real OS window state before and after acting (never blind-toggles fullscreen), verifies foreground focus before "
+             "keys, returns status='ambiguous' on multiple matches, status='still_open' on blocked close, and verified=false on unchanged state or focus failure.",
              obj({"action": S, "window": S, "title": S, "hwnd": I, "only_jarvis_opened": B, "newly_opened": B, "latest": B}, ["action"]),
              agent_action="window_control", label="{action} {window}"),
     ToolSpec("wait_for_window", "Wait up to 15 s for a window whose title contains `title` to come to the front (or, with no title, for "
@@ -359,7 +366,7 @@ TOOLS: list[ToolSpec] = [
 
 # Repeating these is normal (another key press, the next track), never a loop.
 STEPWISE_TOOLS = frozenset({"set_plan", "press_keys", "type_text", "volume", "media", "brightness", "web_click", "web_type", "screen_click", "screen_scroll",
-                            "click_text", "window_control", "screen_drag", "wait_for_window", "type_into"})
+                            "click_text", "window_control", "close_tab", "screen_drag", "wait_for_window", "type_into"})
 # Read-only looks whose answer can change after other actions.
 OBSERVE_TOOLS = frozenset({"look_at_screen", "system_status", "clipboard_get", "list_folder", "find_files", "list_reminders", "web_read",
                            "gmail_list", "gmail_open", "whatsapp_chats", "whatsapp_read", "find_apis", "call_api",

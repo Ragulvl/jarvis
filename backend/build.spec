@@ -13,6 +13,8 @@ hiddenimports = (
     + collect_submodules("uvicorn")
     + collect_submodules("fastapi")
     + collect_submodules("pydantic")
+    + collect_submodules("google.genai")
+    + collect_submodules("cryptography")
     + [
         "google.genai",
         "httpx",
@@ -37,7 +39,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "matplotlib", "onnxruntime", "sherpa_onnx"],
+    excludes=["tkinter", "matplotlib", "onnxruntime", "sherpa_onnx", "pytest", "_pytest", "hypothesis"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

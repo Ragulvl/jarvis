@@ -171,6 +171,7 @@ class StreamResampler:
         self.src_channels = max(1, int(src_channels))
         self.dst_rate = int(dst_rate)
         self._tail = np.empty(0, dtype=np.float32)
+        self._fir_hist = np.empty(0, dtype=np.float32)
         self._phase = 0.0
 
     def process_bytes(self, pcm: bytes) -> np.ndarray:
@@ -188,11 +189,14 @@ class StreamResampler:
             if usable == 0:
                 self._tail = data
                 return np.empty(0, dtype=np.float32)
-            # Decimate by 3 with Blackman anti-alias FIR filter
-            pad = np.pad(data[:usable], (10, 10), mode="edge")
-            filt = np.convolve(pad, _LP_48_TO_16, mode="valid")
+            # Phase-continuous Blackman anti-alias FIR decimation using rolling left history (no 20 ms seam clicks).
+            head_len = _LP_48_TO_16.size - 1
+            hist = self._fir_hist if self._fir_hist.size == head_len else np.repeat(data[0], head_len).astype(np.float32)
+            buf = np.concatenate([hist, data[:usable]])
+            self._fir_hist = buf[-head_len:].copy()
+            filt = np.convolve(buf, _LP_48_TO_16, mode="valid")
             self._tail = data[usable:].copy()
-            return filt[:usable:3].astype(np.float32)
+            return filt[::3].astype(np.float32)
         # General rate fallback (e.g. 44100 -> 16000) via smoothed linear interpolation
         ratio = self.src_rate / float(self.dst_rate)
         data = np.concatenate([self._tail, raw]) if self._tail.size else raw
@@ -328,6 +332,20 @@ class EchoCancellerNLMS:
         self._prev_env_rms = 0.0
         self._prev_inst_ref = 0.0
         self._surge_hold = 0
+        self._output_hint = "auto"  # "speakers" | "headphones" | "auto"
+        self._session_speaker_detected = False
+        self._session_speaker_coupling = 0.0
+        self._session_speaker_confirm_frames = 0
+
+    def set_output_hint(self, hint: str) -> None:
+        norm = str(hint or "auto").strip().lower()
+        if norm not in ("speakers", "headphones", "auto"):
+            norm = "auto"
+        if norm == "headphones" and self._output_hint != "headphones":
+            self._session_speaker_detected = False
+            self._session_speaker_coupling = 0.0
+            self._session_speaker_confirm_frames = 0
+        self._output_hint = norm
 
     def reset_turn(self) -> None:
         self._barge_streak = 0
@@ -335,15 +353,21 @@ class EchoCancellerNLMS:
         self._env_hist.clear()
         self._turn_frames = 0
         self._last_echo_at = -10.0
-        self._calibrated_coupling = 0.0
-        self._learned_leak = 0.0
         self._leak_samples = 0
-        self._onset_speaker_detected = False
         self._linear_locked = False
         self._linear_streak = 0
         self._prev_env_rms = 0.0
         self._prev_inst_ref = 0.0
         self._surge_hold = 0
+        if (self._output_hint == "speakers" or self._session_speaker_detected) and self._output_hint != "headphones":
+            self._onset_speaker_detected = True
+            seeded = self._session_speaker_coupling if self._session_speaker_coupling > 0.0 else 0.85
+            self._calibrated_coupling = max(0.85, seeded)
+            self._learned_leak = self._calibrated_coupling
+        else:
+            self._onset_speaker_detected = False
+            self._calibrated_coupling = 0.0
+            self._learned_leak = 0.0
 
     def reset(self) -> None:
         self._W.fill(0)
@@ -352,6 +376,9 @@ class EchoCancellerNLMS:
         self._bulk_delay = 0
         self._delay_conf = 0.0
         self._delay_tick = 0
+        self._session_speaker_detected = False
+        self._session_speaker_coupling = 0.0
+        self._session_speaker_confirm_frames = 0
         self.reset_turn()
 
     def _estimate_bulk_delay(self, mic: np.ndarray, ref_ring: np.ndarray) -> tuple[int, float]:
@@ -484,7 +511,7 @@ class EchoCancellerNLMS:
 
         subs = ((0, B), (B, n)) if n == FRAME_SAMPLES else ((0, min(B, n)),)
         need_filter = w_norm > 0.0
-        can_consider_update = aligned_ref_rms > 40.0 and (est_corr >= 0.42 or self._linear_locked) and n == FRAME_SAMPLES
+        can_consider_update = aligned_ref_rms > 40.0 and (est_corr >= 0.50 or self._linear_locked) and n == FRAME_SAMPLES
 
         X_subs: list[np.ndarray] = []
         y_prior_parts: list[np.ndarray] = []
@@ -538,7 +565,7 @@ class EchoCancellerNLMS:
             self._linear_streak += 1
             if self._linear_streak >= 2:
                 self._linear_locked = True
-        elif w_norm < 0.02 or (corr < 0.15 and est_corr < 0.42):
+        elif w_norm < 0.02 or (corr < 0.25 and res_ratio >= 0.90) or (corr < 0.15 and est_corr < 0.42):
             self._linear_streak = 0
             self._linear_locked = False
         cur_coupling = (mic_rms / max(1.0, env_rms)) if env_rms >= 200.0 else 0.0
@@ -554,8 +581,15 @@ class EchoCancellerNLMS:
             if cur_coupling >= 0.25 and mic_rms >= 600.0:
                 self._onset_speaker_detected = True
         else:
-            if self._turn_frames <= ONSET_CALIBRATION_FRAMES and cur_coupling >= 0.25 and mic_rms >= 600.0:
+            if not self._onset_speaker_detected and (
+                (self._turn_frames <= ONSET_CALIBRATION_FRAMES and cur_coupling >= 0.25 and mic_rms >= 600.0)
+                or (self._output_hint == "speakers" and cur_coupling >= 0.20 and mic_rms >= 500.0)
+                or (est_corr >= 0.30 and 0.22 <= cur_coupling <= 1.25 and mic_rms >= 600.0 and env_rms >= 800.0)
+                or (0.30 <= cur_coupling <= 1.35 and mic_rms >= 1400.0 and env_rms >= 1500.0)
+            ):
                 self._onset_speaker_detected = True
+                self._barge_streak = 0
+                self._calibrated_coupling = max(self._calibrated_coupling, min(3.2, cur_coupling))
             regime = "speakers" if self._onset_speaker_detected else "headphones"
 
         in_onset = (
@@ -634,12 +668,17 @@ class EchoCancellerNLMS:
                 self._linear_streak += 1
                 if self._linear_streak >= 2:
                     self._linear_locked = True
-            elif w_norm < 0.02 or (corr < 0.15 and est_corr < 0.42):
+            elif w_norm < 0.02 or (corr < 0.25 and res_ratio >= 0.90) or (corr < 0.15 and est_corr < 0.42):
                 self._linear_streak = 0
                 self._linear_locked = False
         self._delay_conf *= 0.995
 
-        linear_aec_ok = self._linear_locked and w_norm >= 0.05 and max(corr, est_corr) >= 0.35
+        linear_aec_ok = (
+            self._linear_locked
+            and w_norm >= 0.05
+            and corr >= 0.26
+            and max(corr, est_corr) >= 0.35
+        )
         if mode == "manual" or not barge_enabled:
             echo_ceiling = max(self.BARGE_MIN_RESIDUAL, env_rms * max(self._calibrated_coupling, 1.0) * 1.5 + 320.0)
             consec_needed = 999999
@@ -654,14 +693,31 @@ class EchoCancellerNLMS:
             consec_needed = 5  # ~100 ms in headphone regime
             is_dt = (not in_onset) and mic_rms >= self.BARGE_MIN_MIC and res_rms >= echo_ceiling
         else:
-            sat_boost = 1.70 if mode == "conservative" else 1.42
-            norm_boost = 1.48 if mode == "conservative" else 1.28
+            if env_rms >= 200.0 and cur_coupling <= 1.25:
+                peak_target = max(0.85, cur_coupling)
+                if cur_coupling >= self._calibrated_coupling:
+                    self._calibrated_coupling = max(0.85, 0.70 * self._calibrated_coupling + 0.30 * min(3.2, peak_target))
+                else:
+                    self._calibrated_coupling = max(0.85, 0.98 * self._calibrated_coupling + 0.02 * peak_target)
+                self._learned_leak = self._calibrated_coupling
+            speaker_coupling = max(self._calibrated_coupling, 0.85)
+            sat_boost = 1.80 if mode == "conservative" else 1.48
+            norm_boost = 1.65 if mode == "conservative" else 1.35
             safety = sat_boost if mic_rms > 8000.0 else norm_boost
-            mult = max(self._calibrated_coupling, 1.0) * safety
-            echo_ceiling = max(950.0, env_rms * mult + 320.0)
-            consec_needed = 11 if mode == "conservative" else 10  # 200-220 ms sustained
+            mult = speaker_coupling * safety
+            echo_ceiling = max(850.0, env_rms * mult + 400.0)
+            consec_needed = 10 if mode == "conservative" else 7  # ~140 ms sustained in auto mode
             surge_ok = self._surge_hold == 0
             is_dt = (not in_onset) and surge_ok and mic_rms >= self.BARGE_MIN_MIC and res_rms >= echo_ceiling
+            if not is_dt and mode == "auto" and 0.22 <= cur_coupling <= 1.25 and mic_rms >= 600.0 and env_rms >= 600.0:
+                self._session_speaker_confirm_frames += 1
+                if self._session_speaker_confirm_frames >= 5:
+                    self._session_speaker_detected = True
+                self._session_speaker_coupling = (
+                    max(0.85, cur_coupling)
+                    if self._session_speaker_coupling <= 0.0
+                    else max(0.85, 0.85 * self._session_speaker_coupling + 0.15 * min(1.25, cur_coupling))
+                )
 
         if is_dt:
             self._barge_streak += 1
@@ -709,6 +765,15 @@ class AudioDSP:
         self.ref = ReferenceRingBuffer()
         self.aec = EchoCancellerNLMS()
 
+    def set_output_device(self, device_name: str) -> None:
+        low = str(device_name or "").lower()
+        if any(tok in low for tok in ("headphone", "headset", "earbud", "buds", "airpod")):
+            self.aec.set_output_hint("headphones")
+        elif "speaker" in low:
+            self.aec.set_output_hint("speakers")
+        else:
+            self.aec.set_output_hint("auto")
+
     def push_speaker_24k(self, pcm_24k: bytes, duration_s: float = 0.0, now: float | None = None) -> np.ndarray:
         ref_16k = self.downsampler.process(pcm_24k)
         self.ref.write(ref_16k, duration_s=duration_s, now=now)
@@ -719,17 +784,16 @@ class AudioDSP:
         self.ref.clear_on_flush()
         self.aec.reset_turn()
 
-    def process_mic_frame(
+    def process_mic_samples(
         self,
-        pcm_16k: bytes,
+        samples_16k: np.ndarray,
         *,
         talking_hint: bool = False,
         barge_enabled: bool = True,
         barge_mode: str = "auto",
         now: float | None = None,
     ) -> FrameDSPResult:
-        raw = pcm_to_float(pcm_16k)
-        conditioned = self.hpf.process(raw)
+        conditioned = self.hpf.process(samples_16k)
         ref_buf, ref_active, ref_env_rms, _ = self.ref.state_snapshot(
             tail_samples=self.aec.MAX_BULK_DELAY + FRAME_SAMPLES + self.aec.FFT_N + 64,
             now=now,
@@ -741,5 +805,23 @@ class AudioDSP:
             barge_enabled=barge_enabled,
             barge_mode=barge_mode,
             ref_env_rms=ref_env_rms,
+            now=now,
+        )
+
+    def process_mic_frame(
+        self,
+        pcm_16k: bytes,
+        *,
+        talking_hint: bool = False,
+        barge_enabled: bool = True,
+        barge_mode: str = "auto",
+        now: float | None = None,
+    ) -> FrameDSPResult:
+        raw = pcm_to_float(pcm_16k)
+        return self.process_mic_samples(
+            raw,
+            talking_hint=talking_hint,
+            barge_enabled=barge_enabled,
+            barge_mode=barge_mode,
             now=now,
         )

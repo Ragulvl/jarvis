@@ -1,6 +1,6 @@
 import { KeyboardEvent, ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ActionEvent, BROWSER_TOOLS, ConnectionLostError, Message, answerConfirmation, forSpeech, getMessages, listenNow, speak, streamChat, toggleBrowserPanel } from "../api";
-import { AlertCircleIcon, ArrowRightIcon, BanIcon, CheckIcon, KeyboardIcon, MicIcon, StopSquareIcon, WaveformIcon, XCircleIcon } from "../components/Icons";
+import { ActionEvent, BROWSER_TOOLS, ConnectionLostError, Message, answerConfirmation, bargeVoice, forSpeech, getMessages, listenNow, speak, stopSpeaking, streamChat, toggleBrowserPanel } from "../api";
+import { AlertCircleIcon, ArrowRightIcon, BanIcon, CheckIcon, KeyboardIcon, MicIcon, PhoneOffIcon, StopSquareIcon, WaveformIcon, XCircleIcon } from "../components/Icons";
 import { Activity, emitPulse, emitSend } from "../fx/activity";
 import { t } from "../i18n";
 import type { Connection } from "../shell";
@@ -60,8 +60,8 @@ const HINT: Record<Voice, string> = {
   live: "Listening. Just talk",
   thinking: "Thinking…",
   working: "Working…",
-  awaiting_confirm: "Say Yes or Cancel · tap to stop",
-  speaking: "Speaking. Talk to interrupt",
+  awaiting_confirm: "Say Yes or Cancel · End Call to hang up",
+  speaking: "Speaking · Space or talk to interrupt",
   listening: "Listening…",
   transcribing: "Understanding…",
 };
@@ -308,11 +308,23 @@ export default function ChatView({
   };
   const talkRef = useRef(talk);
   talkRef.current = talk;
+  const voiceRef = useRef(voice);
+  voiceRef.current = voice;
+  const connRef = useRef(conn);
+  connRef.current = conn;
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.ctrlKey && e.code === "Space") {
         e.preventDefault();
         talkRef.current();
+        return;
+      }
+      if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.code === "Space" && voiceRef.current === "speaking") {
+        const el = e.target as HTMLElement | null;
+        const tag = el?.tagName ?? "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable) return;
+        e.preventDefault();
+        if (connRef.current) bargeVoice(connRef.current).catch(() => {});
       }
     };
     window.addEventListener("keydown", onKey);
@@ -389,13 +401,26 @@ export default function ChatView({
         )}
         {!typing ? (
           <div className="voice-dock">
-            <span />
+            {voice !== "off" ? (
+              <button
+                className="end-call"
+                disabled={!conn}
+                onClick={() => conn && stopSpeaking(conn).catch(() => {})}
+                aria-label="End live voice session"
+                title="End live voice session"
+              >
+                <PhoneOffIcon size={16} />
+                <span>End Call</span>
+              </button>
+            ) : (
+              <span />
+            )}
             <button
               className={`orb-mic v-${voice}`}
               disabled={!conn}
               onClick={talk}
-              aria-label={voice === "off" ? "Talk to JARVIS" : "End the conversation"}
-              title={voice === "off" ? "Talk (Ctrl+Space)" : "End (or say “that's all”)"}
+              aria-label={voice === "off" ? "Talk to JARVIS" : "End live voice session"}
+              title={voice === "off" ? "Talk (Ctrl+Space)" : "End live voice session"}
             >
               <span className="orb-ring" />
               <span className="orb-ring r2" />
@@ -421,6 +446,17 @@ export default function ChatView({
             onKeyDown={onKey}
             aria-label="Message JARVIS"
           />
+          {voice !== "off" && (
+            <button
+              className="end-call compact"
+              disabled={!conn}
+              onClick={() => conn && stopSpeaking(conn).catch(() => {})}
+              aria-label="End live voice session"
+              title="End live voice session"
+            >
+              <PhoneOffIcon size={15} />
+            </button>
+          )}
           <button className="mic" disabled={!configured || !conn || streaming} onClick={talk} aria-label="Talk to JARVIS" title="Talk (Ctrl+Space)">
             <MicIcon size={18} />
           </button>

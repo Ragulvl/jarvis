@@ -8,6 +8,9 @@ export interface AgentStats {
   ram_used_gb?: number;
   ram_total_gb?: number;
   disk_percent?: number | null;
+  disk_used_gb?: number | null;
+  disk_total_gb?: number | null;
+  disk_free_gb?: number | null;
   battery_percent?: number | null;
   battery_plugged?: boolean | null;
   net_down_kbps?: number;
@@ -103,7 +106,9 @@ export function useTelemetry(conn: Connection | null, logFile: LogFile, details 
             prev.agent?.connected === a.connected &&
             prev.agent?.stats?.cpu_percent === a.stats.cpu_percent &&
             prev.agent?.stats?.ram_percent === a.stats.ram_percent &&
-            prev.agent?.stats?.disk_percent === a.stats.disk_percent
+            prev.agent?.stats?.disk_percent === a.stats.disk_percent &&
+            prev.agent?.stats?.disk_used_gb === a.stats.disk_used_gb &&
+            prev.agent?.stats?.ram_used_gb === a.stats.ram_used_gb
           ) {
             return prev;
           }
@@ -123,7 +128,7 @@ export function useTelemetry(conn: Connection | null, logFile: LogFile, details 
     };
 
     tick(true);
-    const id = window.setInterval(() => tick(false), details ? 2500 : 5000);
+    const id = window.setInterval(() => tick(false), 2000);
     const onVis = () => {
       if (!document.hidden) tick(true);
     };

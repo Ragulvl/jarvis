@@ -25,7 +25,7 @@ MORE_TOOLS_SCHEMA: dict[str, Any] = {
 CORE = (
     "system_status", "open_app", "open_url", "web_search", "web_research", "search_everything", "look_at_screen", "click_text", "screen_click",
     "type_text", "press_keys", "find_files", "open_path", "read_file", "run_command", "set_reminder", "set_plan",
-    "list_windows", "window_control", "volume", "media", "play_music", "maps_search", "my_location",
+    "list_windows", "window_control", "close_tab", "volume", "media", "play_music", "maps_search", "my_location",
 )
 EXTRA = 12  # matched tools added on top of the core set
 
@@ -53,7 +53,7 @@ SYNONYMS = {
     "shutdown": "power", "restart": "power", "sleep": "sleep_pc", "lock": "lock_screen", "brightness": "brightness",
     "settings": "open_settings", "bluetooth": "open_settings", "wifi": "open_settings", "clipboard": "clipboard_get clipboard_set",
     "paste": "clipboard_get", "gpu": "hardware_info", "temperature": "hardware_info", "hot": "hardware_info",
-    "process": "list_processes kill_process", "kill": "kill_process", "close": "close_app window_control", "edit": "edit_file write_file",
+    "process": "list_processes kill_process", "kill": "kill_process", "close": "close_tab close_app window_control", "tab": "close_tab window_control", "edit": "edit_file write_file",
     "write": "write_file edit_file", "code": "write_file edit_file run_command run_sandboxed", "analyse": "run_sandboxed", "analyze": "run_sandboxed",
     "calculate": "run_sandboxed", "csv": "run_sandboxed read_document", "data": "run_sandboxed", "sandbox": "run_sandboxed", "screenshot": "screenshot", "scroll": "screen_scroll",
     "drag": "screen_drag", "type": "type_into type_text", "fill": "type_into", "field": "type_into", "form": "type_into", "select": "select_files", "startup": "autostart", "start": "autostart",

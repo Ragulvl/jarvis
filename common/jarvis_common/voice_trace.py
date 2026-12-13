@@ -48,10 +48,11 @@ def _scrub_value(val: Any, secrets: tuple[str, ...]) -> Any:
         clean: dict[str, Any] = {}
         for k, v in val.items():
             ks = str(k)
+            clean_k = _scrub_value(ks, secrets)
             if ks.lower() in {"pcm", "audio", "raw", "b64", "api_key", "token", "secret", "password"} and isinstance(v, (str, bytes, bytearray)):
-                clean[ks] = f"<redacted:{len(v)}>"
+                clean[clean_k] = f"<redacted:{len(v)}>"
             else:
-                clean[ks] = _scrub_value(v, secrets)
+                clean[clean_k] = _scrub_value(v, secrets)
         return clean
     if isinstance(val, (list, tuple)):
         return [_scrub_value(x, secrets) for x in val[:20]]

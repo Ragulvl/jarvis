@@ -59,7 +59,16 @@ export default function SystemPanel({ status, conn, tel }: { status: ShellStatus
       </section>
       <section className="sys-block">
         <h3>Machine</h3>
-        <Stat k="System drive" v={s.disk_percent != null ? `${s.disk_percent.toFixed(0)}% used` : "—"} />
+        <Stat
+          k="Storage (C:)"
+          v={
+            s.disk_percent != null
+              ? s.disk_used_gb != null && s.disk_total_gb != null
+                ? `${s.disk_used_gb} / ${s.disk_total_gb} GB (${s.disk_percent.toFixed(0)}% used)`
+                : `${s.disk_percent.toFixed(0)}% used`
+              : "—"
+          }
+        />
         <Stat k="Battery" v={s.battery_percent != null ? `${s.battery_percent}%${s.battery_plugged ? " (charging)" : ""}` : "none"} />
         <Stat k="Network" v={s.net_down_kbps !== undefined ? `↓ ${s.net_down_kbps} · ↑ ${s.net_up_kbps} KB/s` : "—"} />
       </section>

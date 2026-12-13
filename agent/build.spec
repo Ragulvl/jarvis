@@ -14,9 +14,12 @@ COMMON = ROOT.parent / "common"
 hiddenimports = (
     collect_submodules("jarvis_agent")
     + collect_submodules("jarvis_common")
+    + collect_submodules("numpy")
     + [
         "sounddevice",
         "_sounddevice",
+        "_sounddevice_data",
+        "numpy",
         "psutil",
         "websockets",
         "pyperclip",
@@ -30,8 +33,15 @@ hiddenimports = (
     ]
 )
 
-datas = collect_data_files("sounddevice", include_py_files=False)
-binaries = collect_dynamic_libs("sounddevice")
+datas = (
+    collect_data_files("sounddevice", include_py_files=False)
+    + collect_data_files("_sounddevice_data", include_py_files=False)
+)
+binaries = (
+    collect_dynamic_libs("sounddevice")
+    + collect_dynamic_libs("_sounddevice_data")
+    + collect_dynamic_libs("numpy")
+)
 
 a = Analysis(
     [str(ROOT / "pyinstaller_entry.py")],
@@ -50,6 +60,9 @@ a = Analysis(
         "onnxruntime",
         "sherpa_onnx",
         "openwakeword",
+        "pytest",
+        "_pytest",
+        "hypothesis",
     ],
     noarchive=False,
 )

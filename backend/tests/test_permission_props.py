@@ -51,6 +51,31 @@ _JSON_VALUE = st.recursive(
     max_leaves=20,
 )
 
+_SCRUB_TEXT = st.text(
+    alphabet=st.characters(blacklist_categories=("Cc", "Cs")),
+    max_size=30,
+)
+_SCRUB_LEAF = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(min_value=-999, max_value=999),
+    _SCRUB_TEXT,
+)
+# Exclude control characters in scrub JSON payloads so json.dumps() does not
+# synthesize \u00XX hex escapes (e.g. \u0000 matching secret='0000').
+_SCRUB_JSON_VALUE = st.recursive(
+    _SCRUB_LEAF,
+    lambda children: st.one_of(
+        st.lists(children, max_size=5),
+        st.dictionaries(
+            st.text(alphabet=st.characters(blacklist_categories=("Cc", "Cs")), min_size=1, max_size=10),
+            children,
+            max_size=5,
+        ),
+    ),
+    max_leaves=20,
+)
+
 # A saved_permissions dict: maps capability ids to random policy values
 _SAVED = st.dictionaries(
     st.sampled_from(_CAP_IDS),
@@ -196,8 +221,8 @@ class TestScrubRemovesSecrets:
         secret=st.text(min_size=4, max_size=40, alphabet=st.characters(
             whitelist_categories=("Lu", "Ll", "Nd"),
             whitelist_characters="-_",
-        )).filter(lambda s: s not in ("null", "true", "false")),
-        value=_JSON_VALUE,
+        )).filter(lambda s: s not in ("null", "true", "false", "data", "injected", "nested")),
+        value=_SCRUB_JSON_VALUE,
         inject_as=st.sampled_from(["plain", "url_encoded", "both"]),
     )
     @settings(max_examples=200)

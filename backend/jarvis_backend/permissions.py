@@ -1,4 +1,4 @@
-﻿"""Per-action permissions: Allow, Ask or Block for each kind of thing JARVIS can do.
+"""Per-action permissions: Allow, Ask or Block for each kind of thing JARVIS can do.
 
 Every tool call is mapped to a capability (or to none, for harmless and read-only steps), and the user's
 policy for that capability decides whether it runs, asks first, or is refused. A few capabilities are
@@ -106,6 +106,8 @@ def capability(spec: ToolSpec, args: dict[str, Any]) -> str | None:
         return "delete_files"
     if name in ("kill_process", "close_app"):
         return "end_processes"
+    if name == "close_tab":
+        return "close_windows"
     if name == "window_control":
         return "close_windows" if str(args.get("action", "")).lower() == "close" else None
     if name in ("create_automation", "delete_automation", "create_agent", "delete_agent", "create_workflow"):  # runs later, unattended: always asks first

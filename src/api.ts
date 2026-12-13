@@ -350,6 +350,7 @@ export const deleteApiKey = (c: Connection, service: string) =>
 export const speak = (c: Connection, text: string, queue = false) =>
   call<{ spoken: boolean }>(c, "/api/voice/speak", { method: "POST", body: JSON.stringify({ text, queue }) });
 export const stopSpeaking = (c: Connection) => call<{ stopped: boolean }>(c, "/api/voice/stop", { method: "POST", body: "{}" });
+export const bargeVoice = (c: Connection) => call<{ barged: boolean; live?: boolean }>(c, "/api/voice/barge", { method: "POST", body: "{}" });
 
 /** A reply as it should sound: the whole of it, without markdown symbols, link targets or list bullets.
  *  A code block is not read out symbol by symbol; it is announced instead. */

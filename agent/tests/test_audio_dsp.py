@@ -245,6 +245,120 @@ class AudioDSPTests(unittest.TestCase):
             self.assertTrue(r.upstream_muted)
             self.assertFalse(any(r.pcm))
 
+    def test_0155_speaker_calibration_zero_false_barge_and_firm_stop_triggers_within_240ms(self) -> None:
+        rng = np.random.default_rng(155)
+        dsp = audio_dsp.AudioDSP()
+        t = 10.0
+        # Real 01:55 laptop speaker coupling: ref ~ 8252 RMS, bleed ~ 4319 RMS (coupling ~ 0.523)
+        for _ in range(25):
+            ref = rng.normal(0.0, 8252.0, 320).astype(np.float32)
+            bleed = rng.normal(0.0, 4319.0, 320).astype(np.float32)
+            dsp.ref.write(ref, duration_s=0.02, now=t)
+            r = dsp.process_mic_frame(audio_dsp.float_to_pcm(bleed), talking_hint=True, barge_mode="auto", now=t)
+            self.assertFalse(r.barge_trigger)
+            self.assertTrue(r.upstream_muted)
+            t += 0.02
+
+        # Loud direct speech/shout clearly above the 0.85 * 1.35 speaker ceiling still triggers within 240 ms
+        triggered_ms: int | None = None
+        stop_voice = (19000.0 * np.sin(2.0 * math.pi * 380.0 * np.arange(320) / 16000.0)).astype(np.float32)
+        for k in range(12):
+            ref = rng.normal(0.0, 8252.0, 320).astype(np.float32)
+            mixed = rng.normal(0.0, 4319.0, 320).astype(np.float32) + stop_voice
+            dsp.ref.write(ref, duration_s=0.02, now=t)
+            r = dsp.process_mic_frame(audio_dsp.float_to_pcm(mixed), talking_hint=True, barge_mode="auto", now=t)
+            if r.barge_trigger:
+                triggered_ms = (k + 1) * 20
+                self.assertFalse(r.upstream_muted)
+                self.assertTrue(any(r.pcm))
+                break
+            t += 0.02
+        self.assertIsNotNone(triggered_ms)
+        self.assertLessEqual(triggered_ms, 240)
+
+    def test_turn12_gradual_speaker_ramp_does_not_stay_headphones_or_false_barge(self) -> None:
+        rng = np.random.default_rng(2054)
+        dsp = audio_dsp.AudioDSP()
+        dsp.set_output_device("Speaker (Realtek(R) Audio)")
+        t = 10.0
+        # Turn 1..11 establish Realtek Speaker bleed at ~0.41 coupling
+        for _ in range(12):
+            dsp.ref.write(rng.normal(0.0, 9000.0, 320).astype(np.float32), duration_s=0.02, now=t)
+            r = dsp.process_mic_frame(
+                audio_dsp.float_to_pcm(rng.normal(0.0, 3690.0, 320).astype(np.float32)),
+                talking_hint=True,
+                barge_mode="auto",
+                now=t,
+            )
+            self.assertFalse(r.barge_trigger)
+            self.assertEqual(r.regime, "speakers")
+            t += 0.02
+        dsp.flush_speaker()
+        t += 0.6
+
+        # Turn 12: soft start then sudden loud "Assuming you" echo (ref=11700, mic=4797 -> coupling=0.41)
+        dsp.ref.write(rng.normal(0.0, 3500.0, 320).astype(np.float32), duration_s=0.02, now=t)
+        r0 = dsp.process_mic_frame(
+            audio_dsp.float_to_pcm(rng.normal(0.0, 300.0, 320).astype(np.float32)),
+            talking_hint=True,
+            barge_mode="auto",
+            now=t,
+        )
+        self.assertEqual(r0.regime, "speakers")
+        self.assertFalse(r0.barge_trigger)
+        t += 0.02
+        for _ in range(25):
+            dsp.ref.write(rng.normal(0.0, 11700.0, 320).astype(np.float32), duration_s=0.02, now=t)
+            r = dsp.process_mic_frame(
+                audio_dsp.float_to_pcm(rng.normal(0.0, 4797.3, 320).astype(np.float32)),
+                talking_hint=True,
+                barge_mode="auto",
+                now=t,
+            )
+            self.assertEqual(r.regime, "speakers")
+            self.assertFalse(r.barge_trigger)
+            self.assertTrue(r.upstream_muted)
+            t += 0.02
+
+    def test_turn18_false_barge_replay_holds_echo_ceiling_above_7500_with_zero_barge(self) -> None:
+        """Replay exact 21:29:37Z Turn 18 values (ref=7223.9, mic=4909.6, corr=0.184, speakers)."""
+        rng = np.random.default_rng(318)
+        dsp = audio_dsp.AudioDSP()
+        dsp.set_output_device("Speaker (Realtek(R) Audio)")
+        dsp.aec._onset_speaker_detected = True
+        # Simulate stale linear-AEC lock + delay confidence just before APO decorrelated bleed
+        dsp.aec._W[1] = complex(0.3, 0.0)
+        dsp.aec._linear_locked = True
+        dsp.aec._delay_conf = 0.45
+
+        t = 50.0
+        # Seed reference ring so ref_env_rms sits right around 7223.9 RMS
+        for _ in range(8):
+            dsp.ref.write(np.full(320, 7223.9, dtype=np.float32), duration_s=0.02, now=t)
+            t += 0.02
+
+        false_barges = 0
+        for _ in range(30):
+            # Constant + small deterministic AC gives ref_rms=7223.9, mic_rms=4909.6, low waveform corr (~0.18)
+            base_ref = rng.normal(0.0, 1.0, 320).astype(np.float32)
+            base_ref *= 7223.9 / max(1e-3, audio_dsp.rms_float(base_ref))
+            dsp.ref.write(base_ref, duration_s=0.02, now=t)
+            mic_uncorr = (0.184 * (4909.6 / 7223.9)) * base_ref + rng.normal(0.0, 4825.0, 320).astype(np.float32)
+            mic_uncorr *= 4909.6 / max(1e-3, audio_dsp.rms_float(mic_uncorr))
+            r = dsp.process_mic_frame(
+                audio_dsp.float_to_pcm(mic_uncorr),
+                talking_hint=True,
+                barge_mode="auto",
+                now=t,
+            )
+            self.assertEqual(r.regime, "speakers")
+            self.assertGreater(r.echo_ceiling, 7500.0)
+            self.assertTrue(r.upstream_muted)
+            if r.barge_trigger:
+                false_barges += 1
+            t += 0.02
+        self.assertEqual(false_barges, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

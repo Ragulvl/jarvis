@@ -21,7 +21,7 @@ from .live_audio import LiveAudio
 from .perf import Meter
 from .actions import SCREENSHOT_TTL_S, ActionError, purge_old_screenshots, run, warm_app_index
 
-HEARTBEAT_INTERVAL_S = 5.0
+HEARTBEAT_INTERVAL_S = 2.0
 MAX_BACKOFF_S = 10.0
 
 
@@ -43,7 +43,11 @@ def _stats() -> dict:
     }
     try:
         drive = os.environ.get("SystemDrive", "C:") + "\\"
-        out["disk_percent"] = psutil.disk_usage(drive).percent
+        du = psutil.disk_usage(drive)
+        out["disk_percent"] = round(du.percent, 1)
+        out["disk_used_gb"] = round(du.used / 1024**3, 1)
+        out["disk_total_gb"] = round(du.total / 1024**3, 1)
+        out["disk_free_gb"] = round(du.free / 1024**3, 1)
     except OSError:
         out["disk_percent"] = None
     battery = psutil.sensors_battery()
@@ -173,7 +177,10 @@ async def _session(url: str, token: str, log: logging.Logger) -> None:
                     live.play(msg.get("pcm", ""), gen=msg.get("gen"), turn_id=msg.get("turn_id"))
                     continue
                 if msg.get("type") == "speaker_flush":
-                    live.flush(reason=str(msg.get("reason") or "flush"), min_gen=msg.get("gen"))
+                    live.flush(reason=str(msg.get("reason") or "backend_flush"), min_gen=msg.get("gen"))
+                    continue
+                if msg.get("type") == "speaker_sync":
+                    live.sync_gen(min_gen=msg.get("gen"), turn_id=msg.get("turn_id"))
                     continue
                 if msg.get("type") == "call":
                     t = asyncio.create_task(_handle_call(ws, msg, log))

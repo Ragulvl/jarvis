@@ -157,7 +157,12 @@ def resolve_device_info(name: str, kind: str) -> dict[str, Any]:
     pref = next((e for e in entries if _same_device_name(e["name"].lower(), wanted) or wanted in e["name"].lower()), None)
     if pref is not None:
         return pref
-    return fallback
+    # Saved device (e.g. unplugged Bluetooth headset) is not connected: fall back to active WASAPI default.
+    picked = next((e for e in entries if e["is_default"] and e["is_wasapi"]), None)
+    if picked is None:
+        picked = next((e for e in entries if e["is_default"]), entries[0])
+    log.info("saved audio %s device %r not connected; using %s (%s)", kind, name, picked["name"], picked["host_api"])
+    return picked
 
 
 def resolve_device(name: str, kind: str) -> int | None:
@@ -318,7 +323,7 @@ def open_output(rate: int) -> Any:
 
 
 def open_input_stream(target_rate: int = 16000, frame_ms: int = 20, preferred_name: str = "") -> tuple[Any, dict[str, Any]]:
-    """Open shared-mode WASAPI input stream (auto-convert or native sample rate fallback) without exclusive lock."""
+    """Open shared-mode WASAPI input stream, preferring native device rate + clean FIR resampling over noisy OS SRC."""
     import sounddevice as sd
 
     info = resolve_device_info(preferred_name or _INPUT_DEVICE, "input")
@@ -326,23 +331,30 @@ def open_input_stream(target_rate: int = 16000, frame_ms: int = 20, preferred_na
     is_wasapi = bool(info.get("is_wasapi"))
     native_sr = int(round(float(info.get("default_samplerate") or target_rate)))
     max_ch = max(1, int(info.get("channels") or 1))
-    extra = _wasapi_shared_extra(sd, is_wasapi, auto_convert=True)
+    extra_native = _wasapi_shared_extra(sd, is_wasapi, auto_convert=False)
+    extra_auto = _wasapi_shared_extra(sd, is_wasapi, auto_convert=True)
     latency = "low" if is_wasapi else "high"
 
     target_block = max(160, int(target_rate * frame_ms // 1000))
     native_block = max(160, int(native_sr * frame_ms // 1000))
-    configs: list[tuple[int, int, int, Any, str, int | None]] = [
-        (target_rate, 1, target_block, extra, latency, dev),
-    ]
-    if native_sr != target_rate or extra is not None:
-        configs.append((native_sr, 1, native_block, None, latency, dev))
+    configs: list[tuple[int, int, int, Any, str, int | None, bool]] = []
+    if is_wasapi and native_sr != target_rate:
+        # Native hardware rate with auto_convert=False avoids Windows WASAPI 16 kHz SRC boost/noise on Intel SST arrays.
+        configs.append((native_sr, 1, native_block, extra_native, latency, dev, False))
         if max_ch >= 2:
-            configs.append((native_sr, 2, native_block, None, latency, dev))
+            configs.append((native_sr, min(2, max_ch), native_block, extra_native, latency, dev, False))
+        configs.append((target_rate, 1, target_block, extra_auto, latency, dev, True))
+    else:
+        configs.append((target_rate, 1, target_block, extra_auto, latency, dev, bool(extra_auto)))
+        if native_sr != target_rate or extra_auto is not None:
+            configs.append((native_sr, 1, native_block, None, latency, dev, False))
+            if max_ch >= 2:
+                configs.append((native_sr, min(2, max_ch), native_block, None, latency, dev, False))
     if dev is not None:
-        configs.append((target_rate, 1, target_block, None, "high", None))
+        configs.append((target_rate, 1, target_block, None, "high", None, False))
 
     last_err: Exception | None = None
-    for sr, ch, bs, ext, lat, d_idx in configs:
+    for sr, ch, bs, ext, lat, d_idx, auto_conv in configs:
         kw: dict[str, Any] = {
             "samplerate": sr,
             "channels": ch,
@@ -365,6 +377,7 @@ def open_input_stream(target_rate: int = 16000, frame_ms: int = 20, preferred_na
                 "target_sr": target_rate,
                 "frame_ms": frame_ms,
                 "is_wasapi": is_wasapi,
+                "auto_convert": auto_conv,
             }
             return stream, meta
         except TypeError:
@@ -380,6 +393,7 @@ def open_input_stream(target_rate: int = 16000, frame_ms: int = 20, preferred_na
                 "target_sr": target_rate,
                 "frame_ms": frame_ms,
                 "is_wasapi": is_wasapi,
+                "auto_convert": False,
             }
         except Exception as e:  # noqa: BLE001
             last_err = e

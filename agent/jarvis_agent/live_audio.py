@@ -8,13 +8,16 @@ interruption is instant."""
 from __future__ import annotations
 
 import base64
+from collections import deque
 import logging
+import os
 import queue
 import threading
 import time
+import wave
 from typing import Any, Callable
 
-from jarvis_common import voice_trace
+from jarvis_common import paths as common_paths, voice_trace
 
 from . import speech, win
 from .audio_dsp import (
@@ -118,11 +121,13 @@ class LiveAudio:
         self._mic_thread: threading.Thread | None = None
         self._play: queue.Queue[Any] = queue.Queue(maxsize=400)
         self._speaker: threading.Thread | None = None
+        self._out_lock = threading.Lock()
         self._active_out: Any = None
         self._generation = 0
         self._min_backend_gen = 0
         self._cur_turn_id = 0
         self._session_id: str = ""
+        self._need_reopen: bool = False
         self._playing_until = 0.0  # when the audio written so far finishes coming out of the speakers
         self._out_rms = 0.0
         self._out_rms_at = 0.0
@@ -131,6 +136,7 @@ class LiveAudio:
         self._preroll: list[bytes] = []
         self._first_spk_logged_gen = -1
         self.last_barge_telemetry: dict[str, Any] = {}
+        self._debug_ring: deque[bytes] = deque(maxlen=500)  # ~10 s at 20 ms, only filled when JARVIS_VOICE_DEBUG_WAV=1
         self._stream_meta: dict[str, Any] = {
             "host_api": "idle",
             "device": "default",
@@ -151,6 +157,22 @@ class LiveAudio:
             "reverb_tail_s": REVERB_TAIL_S,
             "session_id": self._session_id,
         }
+
+    def _write_debug_wav(self) -> None:
+        if os.environ.get("JARVIS_VOICE_DEBUG_WAV") != "1" or not self._debug_ring:
+            return
+        try:
+            dest = common_paths.logs_dir() / "debug_mic_out.wav"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(".tmp")
+            with wave.open(str(tmp), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(MIC_RATE)
+                wf.writeframes(b"".join(self._debug_ring))
+            os.replace(tmp, dest)
+        except Exception:  # noqa: BLE001 - diagnostic helper must never affect live voice
+            pass
 
     def _trace(self, stage: str, **data: Any) -> None:
         voice_trace.trace_event(
@@ -195,6 +217,7 @@ class LiveAudio:
             if on:
                 if self.mic_on:
                     return  # idempotent: keep the already-open healthy WASAPI stream running
+                self._debug_ring.clear()
                 try:
                     import sounddevice as _sd  # noqa: F401
                 except ImportError as e:
@@ -213,6 +236,7 @@ class LiveAudio:
                 self._mic_thread = None
                 if t is not None and t.is_alive():
                     t.join(timeout=0.35)
+                self._write_debug_wav()
                 self.flush()
 
     def gate(self, chunk: bytes) -> bytes:
@@ -271,6 +295,8 @@ class LiveAudio:
                 host_api=meta["host_api"],
                 device=meta["device"],
                 native_sr=meta["native_sr"],
+                channels=meta.get("channels", 1),
+                auto_convert=meta.get("auto_convert", False),
                 target_sr=MIC_RATE,
                 frame_ms=MIC_FRAME_MS,
                 aec_enabled=self.barge_in and self.barge_in_mode != "manual",
@@ -281,6 +307,7 @@ class LiveAudio:
             blocksize = int(meta["blocksize"])
             in_speech = False
             barge_preroll: list[bytes] = []
+            debug_wav = os.environ.get("JARVIS_VOICE_DEBUG_WAV") == "1"
             with mic:
                 while not stop.is_set():
                     data, _ = mic.read(blocksize)
@@ -294,17 +321,18 @@ class LiveAudio:
                     while pending.size >= MIC_FRAME:
                         frame_f = pending[:MIC_FRAME]
                         pending = pending[MIC_FRAME:]
-                        raw = float_to_pcm(frame_f)
                         frames: list[bytes]
                         eff_mode = normalize_barge_mode(self.barge_in_mode, barge_enabled=self.barge_in)
+                        _, ref_active, _, _ = self.dsp.ref.state_snapshot(now=None)
+                        echo_now = self.talking or ref_active
                         if self.dsp.ref.total_written > 0:
-                            dsp_res = self.dsp.process_mic_frame(
-                                raw,
+                            dsp_res = self.dsp.process_mic_samples(
+                                frame_f,
                                 talking_hint=self.talking,
                                 barge_enabled=(eff_mode != "manual"),
                                 barge_mode=eff_mode,
                             )
-                            barge_preroll = (barge_preroll + [raw])[-15:]  # 300 ms local pre-roll
+                            barge_preroll = (barge_preroll + [dsp_res.pcm if not dsp_res.upstream_muted else float_to_pcm(frame_f)])[-15:]  # 300 ms pre-roll
                             if dsp_res.barge_trigger:
                                 t0 = time.monotonic()
                                 self.flush(reason="aec_barge_in")
@@ -334,9 +362,18 @@ class LiveAudio:
                             cur_rms = dsp_res.raw_rms
                             ref_rms = dsp_res.ref_env_rms or dsp_res.ref_rms
                             res_rms = dsp_res.residual_rms
+                        elif not echo_now:
+                            # Zero-Chop LISTENING invariant: continuous clean 16 kHz PCM with zero local VAD gating.
+                            cond = self.dsp.hpf.process(frame_f)
+                            frames = [float_to_pcm(cond)]
+                            gate_state = "passthrough"
+                            cur_rms = rms_float(cond)
+                            ref_rms = 0.0
+                            res_rms = cur_rms
                         else:
-                            # Direct unit-test / idle path before any speaker output has played
-                            if self.talking and eff_mode != "manual" and self.detect_barge(raw):
+                            # Direct unit-test / early playback fallback before DSP ref writes start
+                            raw = float_to_pcm(frame_f)
+                            if eff_mode != "manual" and self.detect_barge(raw):
                                 preroll = list(self._preroll)
                                 t0 = time.monotonic()
                                 self.flush(reason="rms_barge_in")
@@ -359,10 +396,6 @@ class LiveAudio:
                                 self.send({"type": "voice", "event": "barge"})
                                 frames = preroll[:-1] + [raw] if preroll else [raw]
                                 gate_state = "double_talk"
-                            elif not self.talking:
-                                cond = self.dsp.hpf.process(frame_f)
-                                frames = [float_to_pcm(cond)]
-                                gate_state = "passthrough"
                             else:
                                 frames = [self.gate(raw)]
                                 gate_state = "echo_suppressed"
@@ -400,6 +433,8 @@ class LiveAudio:
                                 out_frames.extend(voices.feed(f))
                             frames = out_frames
                         for f in frames:
+                            if debug_wav:
+                                self._debug_ring.append(f)
                             self.send({"type": "mic", "pcm": base64.b64encode(f).decode()})
         except Exception as e:  # noqa: BLE001
             log.exception("live microphone failed")
@@ -413,7 +448,8 @@ class LiveAudio:
         if not b64:
             return
         if gen is not None and int(gen) < self._min_backend_gen:
-            self._trace("stale_event_discarded", reason="stale_speaker_chunk", chunk_gen=int(gen), min_gen=self._min_backend_gen)
+            log.warning("dropping stale speaker chunk (gen=%s < min_gen=%s)", gen, self._min_backend_gen)
+            self._trace("speaker_chunk_dropped", reason="stale_speaker_chunk", chunk_gen=int(gen), min_gen=self._min_backend_gen)
             return
         if turn_id is not None:
             self._cur_turn_id = int(turn_id)
@@ -424,15 +460,24 @@ class LiveAudio:
         except queue.Full:
             try:
                 self._play.get_nowait()  # bounded backpressure: drop oldest frame if queue saturated
-                self._trace("mic_frames_dropped", reason="speaker_queue_overflow", dropped_count=1, play_queue_depth=self._play.qsize())
+                log.warning("speaker queue overflow: dropped oldest frame (depth=%s)", self._play.qsize())
+                self._trace("speaker_chunk_dropped", reason="speaker_queue_overflow", dropped_count=1, play_queue_depth=self._play.qsize())
             except queue.Empty:
                 pass
             try:
                 self._play.put_nowait(item)
             except queue.Full:
+                self._trace("speaker_chunk_dropped", reason="speaker_queue_full_drop", dropped_count=1, play_queue_depth=self._play.qsize())
                 return
         if self._speaker is None or not self._speaker.is_alive():
             self._ensure_speaker()
+
+    def sync_gen(self, min_gen: int | None = None, turn_id: int | None = None) -> None:
+        """Synchronize minimum accepted backend reply generation cleanly with backend FSM epoch."""
+        if min_gen is not None:
+            self._min_backend_gen = max(0, int(min_gen))
+        if turn_id is not None:
+            self._cur_turn_id = max(self._cur_turn_id, int(turn_id))
 
     def flush(self, reason: str = "flush", min_gen: int | None = None) -> None:
         """The user interrupted: forget everything not yet played and decay echo ref cleanly."""
@@ -447,12 +492,16 @@ class LiveAudio:
         self._barge_frames = 0
         self._preroll.clear()
         self.dsp.flush_speaker()
-        active_out = self._active_out
-        if active_out is not None and reason != "flush":
+        with self._out_lock:
+            active_out = self._active_out
+            should_abort = active_out is not None and reason != "flush" and not self._need_reopen
+            if active_out is not None and reason != "flush":
+                self._need_reopen = True
+        if should_abort and active_out is not None:
             try:
                 active_out.abort()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                log.warning("speaker abort error: %s", e)
         while True:
             try:
                 self._play.get_nowait()
@@ -500,9 +549,37 @@ class LiveAudio:
 
         win.boost_thread()
         out = None
+
+        def _open_out_safe(prev: Any = None) -> Any:
+            if prev is not None:
+                try:
+                    prev.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                if hasattr(speech, "resolve_device_info"):
+                    out_info = speech.resolve_device_info(getattr(speech, "_OUTPUT_DEVICE", ""), "output")
+                    self.dsp.set_output_device(str(out_info.get("name") or ""))
+            except Exception:  # noqa: BLE001
+                pass
+            for attempt in range(2):
+                try:
+                    stream = open_output(SPEAKER_RATE)
+                    with self._out_lock:
+                        self._active_out = stream
+                        self._need_reopen = False
+                    return stream
+                except Exception as e:  # noqa: BLE001
+                    log.warning("speaker open error (attempt=%s): %s", attempt + 1, e)
+                    self._trace("speaker_stream_error", error=str(e)[:200], recovering=(attempt == 0))
+                    with self._out_lock:
+                        self._active_out = None
+                    if attempt == 0:
+                        time.sleep(0.15)
+            return None
+
         try:
-            out = open_output(SPEAKER_RATE)
-            self._active_out = out
+            out = _open_out_safe()
             primed = False
             while True:
                 try:
@@ -523,7 +600,13 @@ class LiveAudio:
                     continue
                 chunk_raw, b_gen = self._unpack_play_item(raw_item)
                 if b_gen >= 0 and b_gen < self._min_backend_gen:
+                    self._trace("speaker_chunk_dropped", reason="stale_queued_chunk", chunk_gen=b_gen, min_gen=self._min_backend_gen)
                     continue
+                if out is None or self._need_reopen:
+                    out = _open_out_safe(out)
+                    primed = False
+                    if out is None:
+                        continue
                 gen = self._generation
                 if not primed:
                     chunk = self._prime(chunk_raw, gen)
@@ -538,14 +621,13 @@ class LiveAudio:
                 # write in small ~20 ms pieces and abort PortAudio output immediately if flushed
                 step = SPEAKER_RATE // 50 * 2
                 for i in range(0, len(chunk), step):
-                    if gen != self._generation:
+                    if gen != self._generation or self._need_reopen:
                         try:
-                            out.abort()
+                            if out is not None:
+                                out.abort()
                         except Exception:  # noqa: BLE001
                             pass
-                        out.close()
-                        out = open_output(SPEAKER_RATE)
-                        self._active_out = out
+                        out = _open_out_safe(out)
                         primed = False
                         break
                     piece = chunk[i:i + step]
@@ -555,23 +637,45 @@ class LiveAudio:
                     if self.levels is not None:
                         self.levels.feed("jarvis", piece, SPEAKER_RATE)
                     try:
+                        if out is None or self._need_reopen or getattr(out, "stopped", False):
+                            out = _open_out_safe(out)
+                        if out is None:
+                            primed = False
+                            break
                         out.write(piece)
-                    except sd.PortAudioError as e:  # the device vanished (Bluetooth mode switch, unplugged): reopen once
+                    except (sd.PortAudioError, OSError) as e:  # the device vanished or aborted: reopen cleanly
                         log.warning("sound device changed while speaking (%s); reopening", e)
-                        out.close()
-                        time.sleep(0.4)
-                        out = open_output(SPEAKER_RATE)
-                        self._active_out = out
-                        out.write(piece)
+                        self._trace("speaker_stream_error", error=str(e)[:200], recovering=True)
+                        time.sleep(0.15)
+                        out = _open_out_safe(out)
+                        if out is None:
+                            primed = False
+                            break
+                        try:
+                            out.write(piece)
+                        except (sd.PortAudioError, OSError) as e2:
+                            log.warning("speaker retry write failed (%s); resetting stream", e2)
+                            self._trace("speaker_stream_error", error=str(e2)[:200], recovering=False)
+                            try:
+                                out.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            out = None
+                            with self._out_lock:
+                                self._active_out = None
+                            primed = False
+                            break
                     # Feed far-end reference right as out.write() submits audio to PortAudio (not at queue enqueue)
                     self.dsp.push_speaker_24k(piece, duration_s=len(piece) / BYTES_PER_S)
                     now = time.monotonic()
                     self._playing_until = max(self._playing_until, now) + len(piece) / BYTES_PER_S
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             log.exception("live speaker failed")
+            self._trace("speaker_stream_error", error=str(e)[:200], recovering=False)
         finally:
             self._playing_until = 0.0
-            self._active_out = None
+            with self._out_lock:
+                self._active_out = None
             if out is not None:
                 try:
                     out.close()

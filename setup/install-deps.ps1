@@ -1,6 +1,7 @@
 # JARVIS dependency installer: makes the app's Python environment (.venv) and installs everything in
 # requirements.txt and the window's packages. Safe to re-run: what is installed is skipped, and a package that
-# fails (slow network) is retried. A summary of anything that still failed is printed at the end.
+# fails (slow network) is retried. Pass -Dev to also install dev/test tools from requirements-dev.txt.
+param([switch]$Dev)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $venv = Join-Path $root '.venv'
@@ -36,6 +37,13 @@ for ($i = 1; $i -le 3 -and -not $ok; $i++) {
     if ($LASTEXITCODE -eq 0) { $ok = $true }
 }
 if (-not $ok) { $failed += 'Python packages (requirements.txt)' }
+
+$reqDev = Join-Path $root 'requirements-dev.txt'
+if ($Dev -and (Test-Path $reqDev)) {
+    Step 'Installing dev/test packages (requirements-dev.txt)'
+    & $py -m pip install -r $reqDev @net
+    if ($LASTEXITCODE -ne 0) { $failed += 'Python dev packages (requirements-dev.txt)' }
+}
 
 Step 'Installing the window''s packages (npm install)'
 Push-Location $root

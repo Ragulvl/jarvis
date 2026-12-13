@@ -1091,5 +1091,379 @@ class ArchitectureFSMAndSettingsTests(unittest.IsolatedAsyncioTestCase):
                 svc.db.close()
 
 
+class GatewayIsolationAndEndpointTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gateway_provider_with_antigravity_uses_direct_google_live_endpoint(self) -> None:
+        import os
+        from google import genai as real_genai
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ,
+            {
+                "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:20128/v1",
+                "GOOGLE_GENAI_API_VERSION": "v1",
+                "GOOGLE_GENAI_USE_VERTEXAI": "true",
+            },
+        ):
+            app, svc = _make_backend_app(td)
+            try:
+                svc.settings.set_provider("gateway")
+                svc.settings.set_provider_cfg(
+                    "gateway",
+                    base_url="http://127.0.0.1:20128/v1",
+                    chat_model="antigravity-preview-05-2026",
+                )
+                svc.settings.set_api_key("gemini", "AIzaDirectGeminiLiveKey123")
+
+                captured_uris: list[str] = []
+                captured_models: list[str] = []
+                session = _ActionSession([_content(turn_complete=True)])
+
+                def fake_connect(model, config):
+                    captured_models.append(model)
+
+                    class CM:
+                        async def __aenter__(self_inner):
+                            return session
+
+                        async def __aexit__(self_inner, *a):
+                            return None
+
+                    return CM()
+
+                import inspect as _inspect
+
+                real_client_cls = real_genai.Client
+
+                def client_factory(*, api_key, vertexai=None, http_options=None):
+                    real_client = real_client_cls(api_key=api_key, vertexai=vertexai, http_options=http_options)
+                    ac = real_client.aio._api_client
+                    sig = _inspect.signature(ac._websocket_base_url)
+                    ws_base = ac._websocket_base_url(ac._http_options) if sig.parameters else ac._websocket_base_url()
+                    ver = ac._http_options.api_version
+                    captured_uris.append(
+                        f"{ws_base}/ws/google.ai.generativelanguage.{ver}.GenerativeService.BidiGenerateContent"
+                    )
+                    return pytypes.SimpleNamespace(
+                        aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=fake_connect)),
+                        models=pytypes.SimpleNamespace(list=lambda: []),
+                    )
+
+                async def fake_push(_msg: dict):
+                    return None
+
+                async def fake_call(action: str, args: dict | None = None, timeout: float = 20.0):
+                    return {"ok": True}
+
+                svc.bridge.push = fake_push  # type: ignore[assignment]
+                svc.bridge.call = fake_call  # type: ignore[assignment]
+                svc.live.push_agent = fake_push
+                svc.live.call_agent = fake_call
+                with mock.patch("google.genai.Client", side_effect=client_factory), mock.patch.object(live, "IDLE_S", 0.2):
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                        r = await client.post("/api/voice/listen")
+                        self.assertEqual(r.status_code, 200)
+                    await asyncio.wait_for(svc.live._task, 10)
+
+                self.assertNotIn("error", [e.get("event") for e in svc.bridge.voice_events])
+
+                self.assertEqual(
+                    captured_uris,
+                    ["wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"],
+                )
+                self.assertEqual(captured_models[0], live.MODELS[0])
+                self.assertNotIn("antigravity-preview-05-2026", captured_models)
+                self.assertNotIn("127.0.0.1:20128", captured_uris[0])
+            finally:
+                svc.db.close()
+
+    async def test_gateway_or_kiro_without_gemini_key_returns_actionable_error_without_ws_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, svc = _make_backend_app(td)
+            try:
+                async def fake_push(_msg: dict):
+                    return None
+
+                async def fake_call(action: str, args: dict | None = None, timeout: float = 20.0):
+                    return {"ok": True}
+
+                svc.bridge.push = fake_push  # type: ignore[assignment]
+                svc.bridge.call = fake_call  # type: ignore[assignment]
+                svc.live.push_agent = fake_push
+                svc.live.call_agent = fake_call
+                transport = httpx.ASGITransport(app=app)
+                for pid, chat_model in (("gateway", "antigravity-preview-05-2026"), ("kiro", "")):
+                    svc.settings.set_provider(pid)
+                    svc.settings.set_provider_cfg(pid, chat_model=chat_model)
+                    svc.settings.set_api_key("gemini", "")
+                    with mock.patch("google.genai.Client") as ctor:
+                        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                            r = await client.post("/api/voice/listen")
+                    self.assertEqual(r.status_code, 400)
+                    self.assertIn("Live voice requires a Gemini API key in Settings -> AI & models", r.json()["detail"])
+                    ctor.assert_not_called()
+            finally:
+                svc.db.close()
+
+
+class SessionStabilityParityAndStopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reconnect_caps_at_3_drops_stale_handle_and_stop_cancels_backoff_fast(self) -> None:
+        self.assertEqual(live.RECONNECTS, 3)
+        sessions = [
+            _ActionSession([types.LiveServerMessage(session_resumption_update=types.LiveServerSessionResumptionUpdate(new_handle="h-stale", resumable=True)), _audio_msg(4800), _content(turn_complete=True), RuntimeError("Google stopped sending mid-reply")]),
+            _ActionSession([types.LiveServerMessage(session_resumption_update=types.LiveServerSessionResumptionUpdate(new_handle="h-drop2", resumable=True)), RuntimeError("drop2")]),
+            _ActionSession([RuntimeError("drop3")]),
+            _ActionSession([RuntimeError("drop4")]),
+        ]
+        connect = _ConnectPool(sessions)
+        client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        events: list[dict] = []
+        v = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=lambda *_a: asyncio.sleep(0),
+            call_agent=lambda *_a, **_k: asyncio.sleep(0, result={}),
+            emit=events.append,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda *_a: "conv-cap",
+        )
+        # Override internal sleep scale indirectly by letting stop() abort backoff fast in part 2,
+        # and here assert reconnects cap at 3 and drop stale handle after completed turn drop1.
+        orig_wait_for = asyncio.wait_for
+
+        async def fast_backoff(coro, timeout=None, **kw):
+            # Speed up 1s/2s/4s reconnect backoff only for the cap assertion loop
+            if timeout in (1.0, 2.0, 4.0):
+                timeout = 0.02
+            return await orig_wait_for(coro, timeout=timeout, **kw)
+
+        with mock.patch("google.genai.Client", return_value=client), mock.patch.object(live.asyncio, "wait_for", side_effect=fast_backoff):
+            await v.start("button", wait=True)
+            await asyncio.wait_for(v._task, 5)
+
+        self.assertEqual(len(connect.configs), 4)  # initial + 3 bounded reconnect attempts
+        # After drop1 on a completed turn with audio, stale resumption handle must NOT be sent
+        sr = connect.configs[1].session_resumption
+        self.assertIsNone(sr.handle if sr is not None else None)
+        self.assertEqual([e.get("event") for e in events if e.get("event") in ("error", "live_end")][-2:], ["error", "live_end"])
+
+        # Part 2: stop() cancels an active 4s reconnect backoff sleep immediately (< 0.35s)
+        slow_connect = _ConnectPool([_ActionSession([RuntimeError("drop-fast")]), _ActionSession([])])
+        slow_client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=slow_connect)),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        v2 = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=lambda *_a: asyncio.sleep(0),
+            call_agent=lambda *_a, **_k: asyncio.sleep(0, result={}),
+            emit=lambda _e: None,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda *_a: "conv-fast-stop",
+        )
+        with mock.patch("google.genai.Client", return_value=slow_client):
+            await v2.start("button", wait=True)
+            await asyncio.sleep(0.05)  # now inside 1.0s reconnect backoff sleep
+            t0 = time.monotonic()
+            await v2.stop()
+            await asyncio.wait_for(v2._task, 1.0)
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.35)
+        self.assertEqual(len(slow_connect.configs), 1)
+
+    async def test_played_reply_without_turn_complete_recovers_with_captions_and_zero_replay(self) -> None:
+        session = _ActionSession([
+            _content(input_transcription=types.Transcription(text="why did you access my location")),
+            _content(output_transcription=types.Transcription(text="I checked your location for weather context.")),
+            _audio_msg(9600),
+            # Missing turn_complete -> must recover cleanly to LISTENING with 1 connection (no 3x replay!)
+        ])
+        connect = _ConnectPool([session])
+        client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        events, saved, pushed = [], [], []
+
+        async def push(m):
+            pushed.append(m)
+
+        v = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=push,
+            call_agent=lambda *_a, **_k: asyncio.sleep(0, result={}),
+            emit=events.append,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda _c, u, r, _l=None: saved.append((u, r)) or "conv-rec",
+        )
+        with mock.patch("google.genai.Client", return_value=client), mock.patch.object(live, "STALL_S", 0.25), mock.patch.object(live, "IDLE_S", 1.2):
+            await v.start("button", wait=True)
+            await asyncio.wait_for(v._task, 5)
+
+        self.assertEqual(len(connect.configs), 1)
+        self.assertTrue(any(m.get("type") == "speaker" for m in pushed))
+        self.assertTrue(any(e.get("event") == "jarvis_text" and "location" in e.get("text", "") for e in events))
+        self.assertEqual(len(saved), 1)
+
+    async def test_unprompted_hello_blocks_my_location_while_weather_allows_it_and_barge_endpoint(self) -> None:
+        self.assertIsNotNone(live.check_live_tool_grounding("my_location", {}, "Hello."))
+        self.assertIsNone(live.check_live_tool_grounding("my_location", {}, "what is the weather near me"))
+        self.assertIsNone(live.check_live_tool_grounding("maps_search", {"query": "coffee"}, "coffee shops nearby"))
+
+        with tempfile.TemporaryDirectory() as td:
+            app, svc = _make_backend_app(td)
+            try:
+                svc.live.barge = mock.AsyncMock()  # type: ignore[method-assign]
+                svc.live._task = asyncio.create_task(asyncio.sleep(1.0))
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    rb = await client.post("/api/voice/barge")
+                self.assertEqual(rb.status_code, 200)
+                self.assertTrue(rb.json()["barged"])
+                svc.live.barge.assert_awaited_once_with(source="ui_interrupt")
+                svc.live._task.cancel()
+                await asyncio.gather(svc.live._task, return_exceptions=True)
+            finally:
+                svc.db.close()
+
+    async def test_barge_syncs_speaker_flush_gen_and_subsequent_turn_audio_always_plays(self) -> None:
+        class _TwoTurnBargeSession:
+            def __init__(self, barge_ev: asyncio.Event, trigger_next_ev: asyncio.Event) -> None:
+                self.barge_ev = barge_ev
+                self.trigger_next_ev = trigger_next_ev
+                self.sent_audio = []
+
+            async def send_realtime_input(self, **kwargs) -> None:
+                if kwargs.get("audio"):
+                    self.sent_audio.append(kwargs["audio"])
+
+            async def send_client_content(self, **_kwargs) -> None:
+                pass
+
+            async def send_tool_response(self, **_kwargs) -> None:
+                pass
+
+            async def receive(self):
+                # Turn 1 starts speaking
+                yield _audio_msg(4800)
+                yield _content(output_transcription=types.Transcription(text="Assuming you mean"))
+                # Wait until barge fires, then keep dripping stale Turn 1 audio + turn_complete
+                await asyncio.wait_for(self.barge_ev.wait(), timeout=2.0)
+                yield _audio_msg(4800)
+                yield _content(output_transcription=types.Transcription(text="the executables"), turn_complete=True)
+                # Next turn begins cleanly after turn_complete
+                await asyncio.wait_for(self.trigger_next_ev.wait(), timeout=2.0)
+                yield _content(input_transcription=types.Transcription(text="next question"))
+                yield _audio_msg(4800)
+                yield _content(output_transcription=types.Transcription(text="Here is the next answer."), turn_complete=True)
+                await asyncio.sleep(5.0)
+
+        barge_ev = asyncio.Event()
+        next_ev = asyncio.Event()
+        sess = _TwoTurnBargeSession(barge_ev, next_ev)
+        connect = _ConnectPool([sess])
+        client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        events, pushed = [], []
+
+        async def push(m):
+            pushed.append(m)
+
+        v = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=push,
+            call_agent=lambda *_a, **_k: asyncio.sleep(0, result={}),
+            emit=events.append,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda _c, _u, _r, _l=None: "conv-barge",
+        )
+        with mock.patch("google.genai.Client", return_value=client), mock.patch.object(live, "IDLE_S", 1.2):
+            await v.start("button", wait=True)
+            for _ in range(40):
+                if any(m.get("type") == "speaker" for m in pushed):
+                    break
+                await asyncio.sleep(0.02)
+            await v.barge(source="agent_barge_in")
+            barge_ev.set()
+            await asyncio.sleep(0.1)
+            next_ev.set()
+            for _ in range(50):
+                if any(m.get("type") == "speaker" and (m.get("gen") or 0) >= 1 for m in pushed):
+                    break
+                await asyncio.sleep(0.02)
+            # After Turn 2 starts/completes cleanly, fsm.barged must be False before explicit stop()
+            for _ in range(40):
+                if not v.fsm.barged and any(e.get("event") == "jarvis_text" and "next answer" in e.get("text", "") for e in events):
+                    break
+                await asyncio.sleep(0.02)
+            self.assertFalse(v.fsm.barged)
+            await v.stop()
+            await asyncio.wait_for(v._task, 3)
+
+        self.assertIn({"type": "speaker_flush"}, pushed)
+        syncs = [m for m in pushed if m.get("type") == "speaker_sync"]
+        self.assertTrue(syncs)
+        self.assertEqual(syncs[0].get("gen"), 1)
+        next_speakers = [m for m in pushed if m.get("type") == "speaker" and m.get("gen") == 1]
+        self.assertTrue(next_speakers)
+
+    async def test_live_config_passes_english_transcription_codes_and_falls_back_gracefully(self) -> None:
+        v = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=lambda *_a: asyncio.sleep(0),
+            call_agent=lambda *_a, **_k: asyncio.sleep(0, result={}),
+            emit=lambda _e: None,
+            system_prompt=lambda: "You are JARVIS.",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda _c, _u, _r, _l=None: "conv",
+            language=lambda: "en",
+        )
+        cfg = v._config(types, voice=True, resume=False, steady=True, compression=True)
+        self.assertEqual(getattr(cfg.input_audio_transcription, "language_codes", None), ["en-IN", "en-US"])
+        self.assertEqual(getattr(cfg.speech_config, "language_code", None), "en-GB")
+        self.assertIn("non-English script", cfg.system_instruction)
+
+        # Simulate server rejecting language_codes / speech language_code on first attempts and succeeding on plain fallback
+        seen_configs = []
+
+        class _RejectLangConnect:
+            def __call__(self, model, config):
+                seen_configs.append(config)
+
+                class CM:
+                    async def __aenter__(self_inner):
+                        if getattr(config.input_audio_transcription, "language_codes", None):
+                            raise RuntimeError("1007 Invalid argument: language_codes unsupported")
+                        return _ActionSession([_content(turn_complete=True)])
+
+                    async def __aexit__(self_inner, *a):
+                        return None
+
+                return CM()
+
+        client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=_RejectLangConnect())),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        cm, _sess, used_model = await v._connect(client, types, ["gemini-3.1-flash-live-preview"])
+        await cm.__aexit__(None, None, None)
+        self.assertEqual(used_model, "gemini-3.1-flash-live-preview")
+        self.assertGreaterEqual(len(seen_configs), 3)
+        self.assertEqual(getattr(seen_configs[-1].input_audio_transcription, "language_codes", None), None)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

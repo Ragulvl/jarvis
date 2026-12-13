@@ -216,5 +216,181 @@ class Continuity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved[0][2], "Let me explain at length ...")
 
 
+class EndpointAndFallback(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_gemini_key_fails_fast_without_connecting(self) -> None:
+        async def noop(*_a, **_k):
+            return {}
+
+        v = live.LiveVoice(
+            api_key=lambda: "   ",
+            push_agent=noop,
+            call_agent=noop,
+            emit=lambda _e: None,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda *_a: "conv",
+        )
+        with mock.patch("google.genai.Client") as client_ctor:
+            with self.assertRaises(live.LiveError) as ctx:
+                await v.start("button")
+        self.assertIn("Live voice requires a Gemini API key", str(ctx.exception))
+        client_ctor.assert_not_called()
+
+    async def test_models_list_excludes_non_live_chat_models(self) -> None:
+        async def noop(*_a, **_k):
+            return {}
+
+        fake_client = pytypes.SimpleNamespace(
+            models=pytypes.SimpleNamespace(
+                list=lambda: [
+                    pytypes.SimpleNamespace(name="models/antigravity-preview-05-2026", supported_actions=["generateContent"]),
+                    pytypes.SimpleNamespace(name="models/gemini-2.5-flash", supported_actions=["generateContent"]),
+                    pytypes.SimpleNamespace(
+                        name="models/gemini-2.5-flash-native-audio-latest",
+                        supported_actions=["bidiGenerateContent"],
+                    ),
+                    pytypes.SimpleNamespace(
+                        name="models/gemini-3.9-native-audio-live-new",
+                        supported_actions=["bidiGenerateContent"],
+                    ),
+                ]
+            )
+        )
+        v = live.LiveVoice(
+            api_key=lambda: "AIzaDummySecretKey1234",
+            push_agent=noop,
+            call_agent=noop,
+            emit=lambda _e: None,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda *_a: "conv",
+        )
+        chosen = v._models(fake_client)
+        self.assertEqual(
+            chosen,
+            ["gemini-2.5-flash-native-audio-latest", "gemini-3.9-native-audio-live-new"],
+        )
+        self.assertNotIn("antigravity-preview-05-2026", chosen)
+        self.assertNotIn("gemini-2.5-flash", chosen)
+
+    async def test_retired_404_model_falls_back_cleanly_to_next_live_model(self) -> None:
+        attempts: list[str] = []
+        second = FakeSession([content(turn_complete=True)], fail=None)
+
+        def connect(model, config):
+            attempts.append(model)
+            if model == live.MODELS[0]:
+                raise RuntimeError("server rejected WebSocket connection: HTTP 404")
+
+            class CM:
+                async def __aenter__(self_inner):
+                    return second
+
+                async def __aexit__(self_inner, *a):
+                    return None
+
+            return CM()
+
+        client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        events: list[dict] = []
+
+        async def noop(*_a, **_k):
+            return {}
+
+        v = live.LiveVoice(
+            api_key=lambda: "AIzaSecretValueNotLogged",
+            push_agent=noop,
+            call_agent=noop,
+            emit=events.append,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda *_a: "conv",
+        )
+        with mock.patch("google.genai.Client", return_value=client) as ctor, mock.patch.object(live, "IDLE_S", 0.2):
+            await v.start("button", wait=True)
+            await asyncio.wait_for(v._task, 10)
+
+        # 404 skips redundant config combos on the retired model (only 1 attempt before moving to model #2)
+        self.assertEqual(attempts, [live.MODELS[0], live.MODELS[1]])
+        start_ev = next(e for e in events if e["event"] == "live_start")
+        self.assertEqual(start_ev["model"], live.MODELS[1])
+        kwargs = ctor.call_args.kwargs
+        self.assertFalse(kwargs["vertexai"])
+        self.assertEqual(kwargs["http_options"].base_url, live.GOOGLE_LIVE_BASE_URL)
+        self.assertEqual(kwargs["http_options"].api_version, "v1beta")
+
+    async def test_v1beta_404_falls_back_to_v1alpha_and_scrubs_secrets(self) -> None:
+        import os
+        import tempfile
+
+        created: list[tuple[str, str]] = []
+        ok_session = FakeSession([content(turn_complete=True)], fail=None)
+
+        def make_client(*, api_key, vertexai=None, http_options=None):
+            ver = http_options.api_version if http_options else "unset"
+            created.append((ver, http_options.base_url if http_options else ""))
+
+            def connect(model, config):
+                if ver == "v1beta":
+                    raise RuntimeError(f"server rejected WebSocket connection: HTTP 404 ?key={api_key}")
+
+                class CM:
+                    async def __aenter__(self_inner):
+                        return ok_session
+
+                    async def __aexit__(self_inner, *a):
+                        return None
+
+                return CM()
+
+            return pytypes.SimpleNamespace(
+                aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+                models=pytypes.SimpleNamespace(list=lambda: []),
+            )
+
+        async def noop(*_a, **_k):
+            return {}
+
+        secret = "AIzaSuperSecretKey9988"
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": td}):
+            from jarvis_common import voice_trace
+
+            voice_trace.close_trace_handlers()
+            try:
+                v = live.LiveVoice(
+                    api_key=lambda: secret,
+                    push_agent=noop,
+                    call_agent=noop,
+                    emit=lambda _e: None,
+                    system_prompt=lambda: "",
+                    tools=[],
+                    run_tool=None,
+                    save_turn=lambda *_a: "conv",
+                )
+                with mock.patch("google.genai.Client", side_effect=make_client), mock.patch.object(live, "IDLE_S", 0.2):
+                    await v.start("button", wait=True)
+                    await asyncio.wait_for(v._task, 10)
+
+                self.assertEqual([ver for ver, _ in created], ["v1beta", "v1alpha"])
+                self.assertTrue(all(base == live.GOOGLE_LIVE_BASE_URL for _, base in created))
+                traces = voice_trace.read_voice_trace(100)
+                fail_traces = [t for t in traces if t["stage"] == "live_connect_failed"]
+                start_traces = [t for t in traces if t["stage"] == "live_session_start"]
+                self.assertTrue(fail_traces)
+                self.assertEqual(fail_traces[0]["data"]["api_version"], "v1beta")
+                self.assertIn("model", fail_traces[0]["data"])
+                self.assertEqual(start_traces[0]["data"]["api_version"], "v1alpha")
+                raw_dump = str(traces)
+                self.assertNotIn(secret, raw_dump)
+            finally:
+                voice_trace.close_trace_handlers()
+
+
 if __name__ == "__main__":
     unittest.main()

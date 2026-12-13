@@ -499,6 +499,247 @@ def _candidate_summary(w: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_browser_window(w: dict[str, Any], browser: str = "") -> bool:
+    proc = str(w.get("process_name") or "").lower()
+    app = str(w.get("app") or "").lower()
+    bq = browser.strip().lower()
+    if bq:
+        target_exe = _DESKTOP_BROWSERS.get(bq, bq if bq.endswith(".exe") else f"{bq}.exe")
+        stem = target_exe.removesuffix(".exe")
+        return proc == target_exe or app in (bq, stem)
+    return proc in _BROWSER_EXES or app in _BROWSER_NAMES
+
+
+def _tab_matches_query(tab_name: str, active_url: str, query: str) -> bool:
+    q = (query or "").strip()
+    if not q:
+        return False
+    ql = q.lower()
+    tl = (tab_name or "").strip().lower()
+    if ql in tl:
+        return True
+    if active_url and (ql in active_url.lower() or webdrive.urls_match(active_url, q)):
+        return True
+    if "://" in q or "." in q:
+        try:
+            if webdrive.urls_match(tab_name, q) or _tab_title_matches_url(tab_name, q):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+@action
+def close_tab(args: dict[str, Any]) -> dict[str, Any]:
+    """Safely close ONE browser tab via verified focus + Ctrl+W (never WM_CLOSE or process kill)."""
+    browser_arg = _str(args, "browser", False) or ""
+    tab_query = _str(args, "url", False) or _str(args, "title", False) or _str(args, "tab", False) or ""
+    hwnd_arg = args.get("hwnd")
+    only_jarvis_opened = bool(args.get("only_jarvis_opened") or args.get("newly_opened"))
+    latest = bool(args.get("latest") or args.get("most_recent"))
+    poll_timeout = float(args["timeout"]) if args.get("timeout") is not None else 1.2
+    focus_timeout = float(args["focus_timeout"]) if args.get("focus_timeout") is not None else 0.6
+
+    all_wins = [w for w in _windows() if not w.get("jarvis")]
+    browser_wins = [w for w in all_wins if _is_browser_window(w, browser_arg)]
+    if not browser_wins:
+        return {
+            "ok": False,
+            "done": False,
+            "verified": False,
+            "status": "not_found",
+            "keys_sent": [],
+            "message": f"No visible {browser_arg or 'browser'} window found.",
+        }
+
+    candidates = browser_wins
+    if hwnd_arg is not None or only_jarvis_opened or latest:
+        candidates, _ = resolve_window_candidates(
+            browser_wins,
+            window=browser_arg,
+            hwnd=hwnd_arg,
+            only_jarvis_opened=only_jarvis_opened,
+            latest=latest,
+        )
+        if not candidates:
+            return {
+                "ok": False,
+                "done": False,
+                "verified": False,
+                "status": "not_found",
+                "keys_sent": [],
+                "message": "No matching browser window found for tab close.",
+            }
+
+    before_uia = _inspect_desktop_browser_tabs([int(w["hwnd"]) for w in candidates[:6]], timeout=2.0)
+
+    target_win: dict[str, Any] | None = None
+    target_tab_name = ""
+    if tab_query:
+        matched_pairs: list[tuple[dict[str, Any], str, bool]] = []
+        for w in candidates:
+            hw = int(w["hwnd"])
+            info = before_uia.get(hw) or {}
+            active_url = str(info.get("active_url") or "")
+            tabs = list(info.get("tabs") or [])
+            if tabs:
+                for tab in tabs:
+                    tname = str(tab.get("name") or "")
+                    is_sel = bool(tab.get("selected"))
+                    if _tab_matches_query(tname, active_url if is_sel else "", tab_query):
+                        matched_pairs.append((w, tname, is_sel))
+            elif _tab_matches_query(str(w.get("title") or ""), active_url, tab_query):
+                matched_pairs.append((w, str(w.get("title") or ""), True))
+        if not matched_pairs:
+            return {
+                "ok": False,
+                "done": False,
+                "verified": False,
+                "status": "tab_not_found",
+                "keys_sent": [],
+                "query": tab_query,
+                "message": f"No open browser tab matched '{tab_query}'.",
+            }
+        uniq_hwnds = {int(w["hwnd"]) for w, _, _ in matched_pairs}
+        if len(uniq_hwnds) > 1 or len(matched_pairs) > 1:
+            return {
+                "ok": False,
+                "done": False,
+                "verified": False,
+                "status": "ambiguous",
+                "query": tab_query,
+                "keys_sent": [],
+                "candidates": [
+                    {**_candidate_summary(w), "tab_title": tname, "selected": is_sel}
+                    for w, tname, is_sel in matched_pairs
+                ],
+                "message": f"Multiple tabs matched '{tab_query}'; refusing to close blindly.",
+            }
+        target_win, target_tab_name, is_sel = matched_pairs[0]
+        if not is_sel and target_tab_name:
+            if not _select_desktop_browser_tab(int(target_win["hwnd"]), target_tab_name, timeout=1.5):
+                return {
+                    "ok": False,
+                    "done": False,
+                    "verified": False,
+                    "status": "tab_select_failed",
+                    "hwnd": int(target_win["hwnd"]),
+                    "keys_sent": [],
+                    "message": f"Could not activate tab '{target_tab_name}' before closing.",
+                }
+            # Refresh selected snapshot after activating target tab
+            refreshed = _inspect_desktop_browser_tabs([int(target_win["hwnd"])], timeout=1.5)
+            if refreshed.get(int(target_win["hwnd"])):
+                before_uia[int(target_win["hwnd"])] = refreshed[int(target_win["hwnd"])]
+    elif len(candidates) == 1:
+        target_win = candidates[0]
+    else:
+        fg_info = win.get_foreground_window_info(candidates) or {}
+        fg_hwnd = int(fg_info.get("hwnd") or 0)
+        fg_matches = [w for w in candidates if int(w["hwnd"]) == fg_hwnd]
+        if len(fg_matches) == 1:
+            target_win = fg_matches[0]
+        else:
+            return {
+                "ok": False,
+                "done": False,
+                "verified": False,
+                "status": "ambiguous",
+                "keys_sent": [],
+                "candidates": [_candidate_summary(w) for w in candidates],
+                "message": "Multiple browser windows are open and none is uniquely focused; specify browser or tab title.",
+            }
+
+    hwnd = int(target_win["hwnd"])
+    before_info = before_uia.get(hwnd) or {}
+    before_tabs = [str(t.get("name") or "") for t in (before_info.get("tabs") or [])]
+    selected_before = next(
+        (str(t.get("name") or "") for t in (before_info.get("tabs") or []) if t.get("selected")),
+        target_tab_name or str(target_win.get("title") or ""),
+    )
+    before_title = str(target_win.get("title") or "")
+
+    if not _bring_up(hwnd, timeout=focus_timeout):
+        return {
+            "ok": False,
+            "done": False,
+            "verified": False,
+            "status": "focus_failed",
+            "hwnd": hwnd,
+            "app": target_win.get("app", ""),
+            "process_name": target_win.get("process_name", ""),
+            "target_tab": selected_before,
+            "keys_sent": [],
+            "message": f"Failed to focus browser window '{before_title}' before sending Ctrl+W.",
+        }
+
+    win.press("ctrl", "w")
+    deadline = time.monotonic() + max(0.15, poll_timeout)
+    window_gone = False
+    after_tabs = list(before_tabs)
+    after_title = before_title
+    after_selected = selected_before
+    verified = False
+    while True:
+        live_wins = {int(w["hwnd"]): w for w in _windows() if not w.get("jarvis")}
+        live_w = live_wins.get(hwnd)
+        if live_w is None:
+            window_gone = True
+            after_tabs = []
+            verified = len(before_tabs) <= 1
+            break
+        after_title = str(live_w.get("title") or "")
+        after_uia = _inspect_desktop_browser_tabs([hwnd], timeout=1.0).get(hwnd) or {}
+        if after_uia.get("tabs") is not None:
+            after_tabs = [str(t.get("name") or "") for t in (after_uia.get("tabs") or [])]
+            after_selected = next(
+                (str(t.get("name") or "") for t in (after_uia.get("tabs") or []) if t.get("selected")),
+                after_title,
+            )
+        if before_tabs:
+            if len(after_tabs) < len(before_tabs) or (after_tabs and after_tabs != before_tabs and selected_before not in after_tabs):
+                verified = True
+                break
+        elif after_title != before_title:
+            verified = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.08)
+
+    if window_gone:
+        status = "last_tab_closed_window" if len(before_tabs) <= 1 else "window_closed_unexpectedly"
+        return {
+            "ok": status == "last_tab_closed_window",
+            "done": status == "last_tab_closed_window",
+            "verified": status == "last_tab_closed_window",
+            "status": status,
+            "hwnd": hwnd,
+            "app": target_win.get("app", ""),
+            "process_name": target_win.get("process_name", ""),
+            "closed_tab": selected_before,
+            "before_tab_count": len(before_tabs),
+            "after_tab_count": 0,
+            "keys_sent": ["ctrl+w"],
+        }
+
+    return {
+        "ok": verified,
+        "done": verified,
+        "verified": verified,
+        "status": "tab_closed" if verified else "unchanged",
+        "hwnd": hwnd,
+        "app": target_win.get("app", ""),
+        "process_name": target_win.get("process_name", ""),
+        "closed_tab": selected_before if verified else "",
+        "active_tab_after": after_selected,
+        "before_tab_count": len(before_tabs),
+        "after_tab_count": len(after_tabs),
+        "keys_sent": ["ctrl+w"],
+        **({} if verified else {"message": f"Browser tab state did not change in '{before_title}' after Ctrl+W."}),
+    }
+
+
 @action
 def list_windows(_: dict[str, Any]) -> dict[str, Any]:
     wins = [{k: v for k, v in w.items() if k != "jarvis"} for w in _windows() if not w["jarvis"]]

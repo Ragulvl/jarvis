@@ -31,7 +31,7 @@ from .providers.base import DYNAMIC_MARK, ToolCall
 from .monitor import Monitor
 from .reminders import ReminderError, Reminders
 from .research import ResearchError, read_webpage, web_research
-from .live import LiveError, LiveVoice
+from .live import LiveError, LiveVoice, check_live_tool_grounding
 from .connectors import ConnectorError
 from .automations import AutomationError
 from . import a2a, backup as backups, deep_research as researcher, heartbeat as heartbeats
@@ -98,6 +98,8 @@ class Services:
     recent_paths: list[dict[str, Any]] = field(default_factory=list)  # files JARVIS worked with lately, newest last
     recent_actions: list[str] = field(default_factory=list)  # recent verified/reversible desktop actions, newest last
     active_kiro: dict[str, Any] = field(default_factory=dict)  # active Kiro turn {"cancel_event", "client"} for emergency stop
+    briefing_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    briefing_delivered: bool = False
     emergency_stop: Callable[[], Awaitable[dict[str, Any]]] | None = None  # set by the router: returns the stop summary
     offline_voice_until: float = 0.0  # Live voice paused until then: the connection was too slow for it
     agent_event: Callable[[dict[str, Any]], None] | None = None  # set by the router: events the agent reports on its own
@@ -237,7 +239,10 @@ def scrub(value: Any, secrets: list[str]) -> Any:
                 value = value.replace(q, "[hidden key]")
         return value
     if isinstance(value, dict):
-        return {k: scrub(v, secrets) for k, v in value.items()}
+        return {
+            (scrub(k, secrets) if isinstance(k, str) else k): scrub(v, secrets)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)):
         return [scrub(v, secrets) for v in value]
     return value
@@ -1350,6 +1355,35 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                                            read_private=read_private, autonomy=str(svc.settings.get("autonomy_level") or "standard"))
         sid = svc.live.session_id if svc.live else ""
         tid = svc.live.turn_id if svc.live else 0
+        cur_transcript = (svc.live.fsm.last_user_transcript if svc.live else "") or (svc.live.heard if svc.live else "")
+        recent_transcripts = list(svc.live.fsm.recent_user_transcripts) if svc.live else []
+        awaiting_cfg = bool(voice_pending) or bool(svc.live and svc.live.fsm.awaiting_confirm)
+        live_active = bool(svc.live and svc.live.active)
+        if not (decision == "ask" and not voice_pending and (
+            (not live_active and not cur_transcript.strip()) or bool(SPOKEN_YES.search(cur_transcript))
+        )):
+            blocked_grounding = check_live_tool_grounding(
+                spec.name,
+                args,
+                cur_transcript,
+                recent_transcripts,
+                awaiting_confirm=awaiting_cfg,
+            )
+            if blocked_grounding is not None:
+                voice_trace.trace_event(
+                    "backend",
+                    "tool_blocked_unclear_transcript",
+                    session_id=sid,
+                    turn_id=tid,
+                    data={
+                        "tool_name": spec.name,
+                        "reason": blocked_grounding.get("reason", ""),
+                        "transcript": cur_transcript[:120],
+                        "args": args,
+                    },
+                    secrets=svc.secrets(),
+                )
+                return blocked_grounding
         voice_trace.trace_event(
             "backend",
             "gemini_tool_call",
@@ -1562,8 +1596,14 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                                 busy=lambda: bool(svc.live and svc.live.active) or svc.tasks.current is not None,
                                 happenings=_happenings)
 
+    def _mark_greeted() -> None:
+        svc.briefing_delivered = True
+        briefing_state["done"] = True
+        if svc.live is not None:
+            svc.live.fsm.greeted_session = True
+
     svc.live = LiveVoice(
-        api_key=lambda: svc.settings.api_key("gemini"),
+        api_key=lambda: (svc.settings.api_key("gemini") or "").strip(),
         push_agent=svc.bridge.push,
         call_agent=svc.bridge.call,
         emit=lambda e: svc.bridge.voice_event({"type": "voice", **e}),
@@ -1576,6 +1616,8 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         on_slow=_live_too_slow,
         language=lambda: str(svc.settings.get("language") or "en"),
         on_interrupt=lambda: _clear_voice_pending("interrupted"),
+        on_greeted=_mark_greeted,
+        is_greeted=lambda: bool(svc.briefing_delivered),
     )
 
     briefing_state = {"done": False}
@@ -1605,51 +1647,54 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
     @r.post("/briefing")
     async def start_briefing(force: bool = False) -> dict[str, Any]:
         """The start-up briefing, spoken. Runs once per launch (the window may reload); force repeats it."""
-        if briefing_state["done"] and not force:
-            return {"started": False, "reason": "already given"}
-        if not svc.settings.get("startup_briefing") and not force:
-            return {"started": False, "reason": "turned off"}
-        briefing_state["done"] = True
-        status, report = await _briefing_facts()
-        address = (svc.settings.get("address") or "sir").strip()
-        now = datetime.now()
-        if svc.live.active:
-            return {"started": False, "reason": "a voice conversation is already open"}
-        piper_ready = False
-        if svc.voice_mode() == "live":
+        async with svc.briefing_lock:
+            if (svc.briefing_delivered or briefing_state["done"]) and not force:
+                return {"started": False, "already_delivered": True, "reason": "already given"}
+            if not svc.settings.get("startup_briefing") and not force:
+                return {"started": False, "reason": "turned off"}
+            if svc.live.active and not force:
+                return {"started": False, "reason": "a voice conversation is already open"}
+            _mark_greeted()
+            status, report = await _briefing_facts()
+            address = (svc.settings.get("address") or "sir").strip()
+            now = datetime.now()
+            if svc.live.active:
+                return {"started": False, "reason": "a voice conversation is already open"}
+            piper_ready = False
+            if svc.voice_mode() == "live":
+                try:
+                    from .bridge import AgentError, AgentUnavailable
+                    result = await svc.bridge.call("voice_status", timeout=10)
+                    piper_ready = bool(result.get("piper_ready")) if "piper_ready" in result else (
+                        bool(result.get("piper")) and not bool(result.get("missing"))
+                    )
+                    if not piper_ready and (svc.settings.api_key("gemini") or "").strip():
+                        # No Piper: use Live briefly only when Gemini key is configured
+                        await svc.live.start("briefing", opening=briefing.opening_prompt(report, address, now), label="Start-up briefing", wait=True)
+                        return {"started": True, "mode": "live"}
+                except LiveError as e:
+                    log.warning("briefing: live voice unavailable, degrading cleanly: %s", e)
+                except (AgentUnavailable, AgentError) as e:
+                    log.warning("briefing: could not check voice status: %s", e)
+            else:
+                try:
+                    st = await svc.bridge.call("voice_status", timeout=10)
+                    piper_ready = bool(st.get("piper_ready")) if "piper_ready" in st else bool(st.get("piper"))
+                except (AgentUnavailable, AgentError):
+                    piper_ready = False
+            text = briefing.spoken(status, svc.reminders.pending(), address, now)
+            if not piper_ready:
+                return {"started": True, "mode": "text", "text": text}
+            svc.bridge.voice_event({"type": "voice", "event": "briefing", "text": text})
             try:
-                from .bridge import AgentError, AgentUnavailable
-                result = await svc.bridge.call("voice_status", timeout=10)
-                piper_ready = bool(result.get("piper_ready")) if "piper_ready" in result else (
-                    bool(result.get("piper")) and not bool(result.get("missing"))
-                )
-                if not piper_ready and svc.settings.api_key("gemini"):
-                    # No Piper: use Live briefly only when Gemini key is configured
-                    await svc.live.start("briefing", opening=briefing.opening_prompt(report, address, now), label="Start-up briefing", wait=True)
-                    return {"started": True, "mode": "live"}
-            except LiveError as e:
-                log.warning("briefing: live voice unavailable, degrading cleanly: %s", e)
+                spoke = await svc.bridge.call("speak", {"text": text}, timeout=120)
             except (AgentUnavailable, AgentError) as e:
-                log.warning("briefing: could not check voice status: %s", e)
-        else:
-            try:
-                st = await svc.bridge.call("voice_status", timeout=10)
-                piper_ready = bool(st.get("piper_ready")) if "piper_ready" in st else bool(st.get("piper"))
-            except (AgentUnavailable, AgentError):
-                piper_ready = False
-        text = briefing.spoken(status, svc.reminders.pending(), address, now)
-        if not piper_ready:
-            return {"started": True, "mode": "text", "text": text}
-        svc.bridge.voice_event({"type": "voice", "event": "briefing", "text": text})
-        try:
-            spoke = await svc.bridge.call("speak", {"text": text}, timeout=120)
-        except (AgentUnavailable, AgentError) as e:
-            svc.bridge.voice_event({"type": "voice", "event": "idle", "reason": "spoken"})
-            return {"started": True, "mode": "text", "text": text, "error": str(e)}
-        if isinstance(spoke, dict) and spoke.get("spoken") is False:
-            svc.bridge.voice_event({"type": "voice", "event": "idle", "reason": "spoken"})
-            return {"started": True, "mode": "text", "text": text}
-        return {"started": True, "mode": "local", "text": text}
+                svc.bridge.voice_event({"type": "voice", "event": "idle", "reason": "spoken"})
+                return {"started": True, "mode": "text", "text": text, "error": str(e)}
+            if isinstance(spoke, dict) and spoke.get("spoken") is False:
+                svc.bridge.voice_event({"type": "voice", "event": "idle", "reason": "spoken"})
+                return {"started": True, "mode": "text", "text": text}
+            return {"started": True, "mode": "local", "text": text}
 
     @r.get("/voice/events")
     async def voice_events(after: int = 0) -> list[dict[str, Any]]:
@@ -2088,6 +2133,21 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
             return await svc.bridge.call("speak", {"text": body.text, "queue": body.queue}, timeout=120)
         except (AgentUnavailable, AgentError) as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
+
+    @r.post("/voice/barge")
+    async def voice_barge() -> dict[str, Any]:
+        """Interrupt active JARVIS speech cleanly without ending the Live Voice call."""
+        _clear_voice_pending("interrupted")
+        if svc.live and svc.live.active:
+            await svc.live.barge(source="ui_interrupt")
+            return {"barged": True, "live": True}
+        try:
+            await svc.bridge.push({"type": "speaker_flush"})
+            await svc.bridge.call("stop_speaking", {}, timeout=5)
+        except (AgentUnavailable, AgentError):
+            pass
+        svc.bridge.voice_event({"type": "voice", "event": "idle", "reason": "interrupted"})
+        return {"barged": True, "live": False}
 
     @r.post("/voice/stop")
     async def voice_stop() -> dict[str, Any]:
