@@ -676,7 +676,11 @@ export class WebVoiceAudioSession {
         throw new Error(`autoplay_${ctx.state}`);
       }
 
-      await ctx.audioWorklet.addModule("/voice-worklet.js");
+      const workletUrl =
+        typeof window !== "undefined" && window.location?.href
+          ? new URL("./voice-worklet.js", window.location.href).href
+          : "/voice-worklet.js";
+      await ctx.audioWorklet.addModule(workletUrl);
       if (seq !== this.sessionSeq) return false;
 
       const worklet = new AudioWorkletNode(ctx, "jarvis-voice-worklet", {

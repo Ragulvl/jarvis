@@ -26,6 +26,9 @@ export interface AgentDetails {
 
 export interface BackendHealth {
   version: string;
+  build_sha?: string;
+  build_time?: string;
+  frozen?: boolean;
   pid: number;
   uptime_s: number;
   agent_connected: boolean;

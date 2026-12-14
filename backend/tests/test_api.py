@@ -866,7 +866,15 @@ class AuthSurfaceTests(unittest.TestCase):
         self.assertIn(self.client.post("/a2a", json={}).status_code, (401, 404))
 
     def test_health_and_docs(self):
-        self.assertEqual(self.client.get("/health").status_code, 200)
+        r = self.client.get("/health")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertIn("build_sha", body)
+        self.assertIn("build_time", body)
+        self.assertIn("frozen", body)
+        auth_r = self.client.get("/api/health", headers={"Authorization": f"Bearer {TOKEN}"})
+        self.assertEqual(auth_r.status_code, 200)
+        self.assertEqual(auth_r.json()["build_sha"], body["build_sha"])
         # The schema/docs pages are disabled: they would have been open to anyone.
         self.assertIn(self.client.get("/openapi.json").status_code, (404, 401))
         self.assertIn(self.client.get("/docs").status_code, (404, 401))

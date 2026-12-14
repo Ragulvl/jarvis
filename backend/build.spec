@@ -16,12 +16,22 @@ hiddenimports = (
     + collect_submodules("google.genai")
     + collect_submodules("cryptography")
     + [
+        "jarvis_backend.build_info",
+        "jarvis_backend.email_client",
         "google.genai",
         "httpx",
         "websockets",
         "psutil",
         "cryptography",
         "sqlite3",
+        "smtplib",
+        "imaplib",
+        "email",
+        "email.header",
+        "email.message",
+        "email.utils",
+        "ssl",
+        "hmac",
         "tzdata",
     ]
 )
@@ -29,6 +39,9 @@ hiddenimports = (
 datas = [
     (str(ROOT / "jarvis_backend" / "data" / "public_apis.json"), "jarvis_backend/data"),
 ] + collect_data_files("tzdata")
+_meta_file = ROOT / "jarvis_backend" / "build_meta.json"
+if _meta_file.is_file():
+    datas.append((str(_meta_file), "jarvis_backend"))
 
 a = Analysis(
     [str(ROOT / "pyinstaller_entry.py")],

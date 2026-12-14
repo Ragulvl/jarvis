@@ -5,7 +5,7 @@ import BackupCard from "./BackupCard";
 import DeveloperCard from "./DeveloperCard";
 import { LANGS, setLang, t as tr } from "../i18n";
 import { THEMES, setTheme, useTheme } from "../theme";
-import { ApiError, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, enrollVoice, forgetVoice, getModels, getProviders, getSettings, getVoice, getVoiceDevices, kiroConnect, kiroDisconnect, kiroStatus, putSettings, setVoice, setVoiceMode, startGateway, testEmail } from "../api";
+import { ApiError, BackendHealthInfo, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, enrollVoice, forgetVoice, getHealth, getModels, getProviders, getSettings, getVoice, getVoiceDevices, kiroConnect, kiroDisconnect, kiroStatus, putSettings, setVoice, setVoiceMode, startGateway, testEmail } from "../api";
 import { MicIcon, RefreshIcon, StarIcon, WaveformIcon } from "../components/Icons";
 import type { Connection } from "../shell";
 
@@ -42,6 +42,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const [devices, setDevices] = useState<VoiceDevices | null>(null);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [kiroInfo, setKiroInfo] = useState<KiroStatus | null>(null);
+  const [health, setHealth] = useState<BackendHealthInfo | null>(null);
   const note = (k: Section, n: Note) => setNotes((prev) => ({ ...prev, [k]: n }));
   const [tab, setTab] = useState<Tab>(() => {
     try {
@@ -66,8 +67,14 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const load = useCallback(async () => {
     if (!conn) return;
     try {
-      const [fresh, ps, ks] = await Promise.all([getSettings(conn), getProviders(conn), kiroStatus(conn).catch(() => null)]);
+      const [fresh, ps, ks, h] = await Promise.all([
+        getSettings(conn),
+        getProviders(conn),
+        kiroStatus(conn).catch(() => null),
+        getHealth(conn).catch(() => null),
+      ]);
       if (ks) setKiroInfo(ks);
+      if (h) setHealth(h);
       setS(fresh);
       setPresets(ps);
       setName(fresh.user_name);
@@ -794,6 +801,11 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
           />
         )}
         {tab === "system" && <SystemCard conn={conn} />}
+        <footer className="dim small" style={{ marginTop: 12, textAlign: "right" }}>
+          Build {health?.build_sha ?? __JARVIS_BUILD_SHA__} · {health?.build_time ?? __JARVIS_BUILD_TIME__}
+          {health ? (health.frozen ? " · Release" : " · Dev") : ""}
+          {health?.build_sha && health.build_sha !== __JARVIS_BUILD_SHA__ ? ` (UI ${__JARVIS_BUILD_SHA__})` : ""}
+        </footer>
       </div>
     </div>
   );

@@ -21,6 +21,7 @@ from jarvis_common import logs, voice_trace
 from jarvis_common.paths import data_dir, logs_dir, runtime_file
 
 from . import __version__, gateway
+from .build_info import get_build_info
 from .api import Services, build_router
 from .providers import PRESETS
 from .bridge import AgentBridge, AgentError, AgentUnavailable, HEARTBEAT_TIMEOUT_S
@@ -137,7 +138,8 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         _write_runtime(port, token)
-        log.info("backend ready", extra={"fields": {"port": port, "pid": os.getpid(), "version": __version__}})
+        meta = get_build_info()
+        log.info("backend ready", extra={"fields": {"port": port, "pid": os.getpid(), "version": __version__, **meta}})
         watcher = asyncio.create_task(watch_parent(app))
         maintenance = asyncio.create_task(jobs.run())
         reminders = asyncio.create_task(services.reminders.run())
@@ -232,10 +234,14 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        meta = get_build_info()
         return {
             "service": "jarvis-backend",
             "status": "ok",
             "version": __version__,
+            "build_sha": meta["build_sha"],
+            "build_time": meta["build_time"],
+            "frozen": meta["frozen"],
             "pid": os.getpid(),
             "uptime_s": round(time.monotonic() - started, 1),
             "agent_connected": bridge.connected,
@@ -243,6 +249,10 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
             # How long since the window last checked in; the shell reloads a window that stays silent.
             "ui_age_s": round(time.monotonic() - ui_seen["at"], 1) if ui_seen["at"] else None,
         }
+
+    @app.get("/api/health", dependencies=[Depends(require_auth)])
+    async def api_health() -> dict[str, Any]:
+        return await health()
 
     @app.post("/ui/alive", dependencies=[Depends(require_auth)])
     async def ui_alive() -> dict[str, bool]:

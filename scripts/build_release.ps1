@@ -9,7 +9,8 @@ Alias for -CheckOnly.
 [CmdletBinding()]
 param(
     [switch]$CheckOnly,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$StopRunning
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,8 +95,47 @@ if ($IsCheck) {
 }
 
 # 5. Full release build
+$Running = @(Get-Process -Name 'jarvis', 'jarvis-backend', 'jarvis-agent' -ErrorAction SilentlyContinue)
+if ($Running.Count -gt 0) {
+    if ($StopRunning) {
+        Warn "Stopping $($Running.Count) running JARVIS process(es) before building..."
+        $Running | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    } else {
+        foreach ($proc in $Running) {
+            $pPath = try { $proc.Path } catch { '' }
+            if ($pPath -and ($pPath -like "$Root\src-tauri\binaries\*" -or $pPath -like "$Root\src-tauri\target\release\*")) {
+                throw "Running build process '$($proc.Name)' (PID $($proc.Id)) locks $pPath. Close JARVIS or pass -StopRunning."
+            }
+            Warn "Running JARVIS process '$($proc.Name)' (PID $($proc.Id)) at '$pPath'. Close JARVIS from the system tray before installing the NSIS package."
+        }
+    }
+}
+
+$BuildSha = (& git -C $Root rev-parse --short HEAD 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $BuildSha) { $BuildSha = 'unknown' } else { $BuildSha = $BuildSha.Trim() }
+$BuildTime = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+$env:JARVIS_BUILD_SHA = $BuildSha
+$env:JARVIS_BUILD_TIME = $BuildTime
+
+$MetaJson = @{ build_sha = $BuildSha; build_time = $BuildTime } | ConvertTo-Json -Compress
+$BackendMetaPath = Join-Path $Root 'backend\jarvis_backend\build_meta.json'
+[System.IO.File]::WriteAllText($BackendMetaPath, $MetaJson, [System.Text.UTF8Encoding]::new($false))
+Pass "Stamped build metadata: sha=$BuildSha time=$BuildTime"
+
 $BinRoot = Join-Path $Root 'src-tauri\binaries'
-if (Test-Path $BinRoot) { Remove-Item -Recurse -Force $BinRoot }
+$CleanDirs = @(
+    (Join-Path $Root 'dist'),
+    (Join-Path $Root 'backend\build'),
+    (Join-Path $Root 'agent\build'),
+    $BinRoot,
+    (Join-Path $Root 'src-tauri\target\release\jarvis-backend'),
+    (Join-Path $Root 'src-tauri\target\release\jarvis-agent'),
+    (Join-Path $Root 'src-tauri\target\release\bundle\nsis')
+)
+foreach ($dir in $CleanDirs) {
+    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+}
 New-Item -ItemType Directory -Force -Path $BinRoot | Out-Null
 
 Write-Host "`n=== Building jarvis-backend sidecar ===" -ForegroundColor Cyan
@@ -112,10 +152,10 @@ Write-Host "`n=== Building jarvis-agent sidecar ===" -ForegroundColor Cyan
     --noconfirm --clean
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed for agent" }
 
-foreach ($exe in @('jarvis-backend\jarvis-backend.exe', 'jarvis-agent\jarvis-agent.exe')) {
+foreach ($exe in @('jarvis-backend\jarvis-backend.exe', 'jarvis-agent\jarvis-agent.exe', 'jarvis-backend\_internal\jarvis_backend\build_meta.json')) {
     $target = Join-Path $BinRoot $exe
-    if (-not (Test-Path $target)) { throw "Expected sidecar executable missing: $target" }
-    Pass "Built sidecar: $exe"
+    if (-not (Test-Path $target)) { throw "Expected packaged artifact missing: $target" }
+    Pass "Verified packaged artifact: $exe"
 }
 
 Push-Location $Root
@@ -123,6 +163,10 @@ try {
     Write-Host "`n=== Building frontend bundle ===" -ForegroundColor Cyan
     npm run build
     if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }
+    if (-not (Test-Path (Join-Path $Root 'dist\voice-worklet.js'))) {
+        throw "dist/voice-worklet.js missing after npm run build"
+    }
+    Pass "Verified frontend asset: dist/voice-worklet.js"
 
     Write-Host "`n=== Building Tauri Windows installer ===" -ForegroundColor Cyan
     npx tauri build --config (Join-Path $Root 'src-tauri\tauri.release.conf.json')
@@ -131,4 +175,4 @@ try {
     Pop-Location
 }
 
-Pass "Release build completed. Check src-tauri/target/release/bundle/nsis/ for installer output."
+Pass "Release build completed ($BuildSha @ $BuildTime). Check src-tauri/target/release/bundle/nsis/ for installer output."

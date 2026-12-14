@@ -725,13 +725,13 @@ fn resolve_launch(
         return Err(format!("unknown service {name}"));
     }
 
-    // Release builds never use the source repository unless an explicit opt-in override
-    // (JARVIS_DEV_MODE=1 or an external side-by-side dev-mode.flag) is intentionally supplied.
+    // Release builds always launch packaged sidecars unless JARVIS_DEV_MODE=1 is explicitly set
+    // in the environment. Ignore any stale dev-mode.flag file beside an installed executable
+    // (especially since NSIS installs into %LOCALAPPDATA%\JARVIS alongside user runtime state).
     let explicit_env_dev = env_dev_mode
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
-    let external_flag = exe_dir.map(|d| d.join("dev-mode.flag").exists()).unwrap_or(false);
-    let is_dev = is_debug || explicit_env_dev || external_flag;
+    let is_dev = is_debug || explicit_env_dev;
 
     if is_dev {
         let runtime_root = exe_dir.and_then(|dir| {
@@ -1179,6 +1179,26 @@ mod tests {
         let env_dev = resolve_launch("agent", false, Some(&exe_dir), Some("1"), Some(&repo_root)).unwrap();
         assert_eq!(env_dev.args, vec!["-m", "jarvis_agent"]);
         assert_eq!(env_dev.cwd, repo_root.join("agent"));
+
+        let _ = fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn stale_dev_mode_flag_beside_release_exe_cannot_hijack_packaged_sidecars() {
+        let exe_dir = test_dir("stale-flag");
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+
+        // Simulate a leftover dev-mode.flag inside %LOCALAPPDATA%\JARVIS pointing at the source repo.
+        fs::write(exe_dir.join("dev-mode.flag"), repo_root.to_string_lossy().as_bytes()).unwrap();
+        let onedir = exe_dir.join("jarvis-backend");
+        fs::create_dir_all(&onedir).unwrap();
+        let backend_exe = onedir.join(sidecar_exe_name("backend"));
+        fs::write(&backend_exe, b"").unwrap();
+
+        let launched = resolve_launch("backend", false, Some(&exe_dir), None, Some(&repo_root)).unwrap();
+        assert_eq!(launched.program, backend_exe);
+        assert!(launched.args.is_empty());
+        assert_eq!(launched.python_path, None);
 
         let _ = fs::remove_dir_all(&exe_dir);
     }

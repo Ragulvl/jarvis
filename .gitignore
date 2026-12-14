@@ -30,4 +30,6 @@ agent/.pytest_cache/
 backend/build/
 agent/build/
 src-tauri/binaries/
+backend/jarvis_backend/build_meta.json
+src/build_meta.json
 

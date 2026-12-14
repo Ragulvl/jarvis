@@ -689,5 +689,18 @@ export const testEmail = (
   body: { gmail_address?: string; gmail_app_password?: string; smtp_host?: string; smtp_port?: number; imap_host?: string; imap_port?: number } = {},
 ) => call<EmailTestResult>(c, "/api/email/test", { method: "POST", body: JSON.stringify(body) });
 
+export type BackendHealthInfo = {
+  service: string;
+  status: string;
+  version: string;
+  build_sha?: string;
+  build_time?: string;
+  frozen?: boolean;
+  pid: number;
+  uptime_s: number;
+  agent_connected: boolean;
+};
+export const getHealth = (c: Connection) => call<BackendHealthInfo>(c, "/api/health");
+
 export const toggleBrowserPanel = (open: boolean) =>
   window.dispatchEvent(new CustomEvent("jarvis:browser", { detail: open }));
