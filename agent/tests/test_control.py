@@ -20,8 +20,8 @@ class Commands(unittest.TestCase):
         self.assertIn("hi there", out["output"])
 
     def test_wrecking_commands_refused(self) -> None:
-        for cmd in ("format C: /q", "diskpart", "bcdedit /deletevalue", "vssadmin delete shadows /all", "Remove-Item -Recurse -Force C:\Windows",
-                    "Set-MpPreference -DisableRealtimeMonitoring $true", "reg delete HKLM\SOFTWARE\X"):
+        for cmd in ("format C: /q", "diskpart", "bcdedit /deletevalue", "vssadmin delete shadows /all", r"Remove-Item -Recurse -Force C:\Windows",
+                    "Set-MpPreference -DisableRealtimeMonitoring $true", r"reg delete HKLM\SOFTWARE\X"):
             with self.assertRaises(actions.ActionError, msg=cmd):
                 actions.run_command({"command": cmd})
 

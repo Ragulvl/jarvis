@@ -46,7 +46,7 @@ MODELS = (
 )
 LIVE_MISSING_KEY_MSG = "Live voice requires a Gemini API key in Settings -> AI & models"
 VOICE = "Charon"  # a deep, composed male voice
-IDLE_S = 900.0  # 15 minutes of total silence before timing out; avoids premature hangs while reading screen
+IDLE_S = 120.0  # 2 minutes of total silence before auto-sleeping an idle Live session (default; configurable 30..1800s)
 RECONNECTS = 5  # bounded consecutive reconnect attempts without a healthy completed turn
 MIC_QUEUE_MAX_FRAMES = 25  # 500 ms drop-oldest ring buffer at 20 ms/frame
 CONTINUE_S = 10 * 60  # a new session within this long of the last exchange carries on that conversation
@@ -55,9 +55,37 @@ SLOW_RATIO = 0.55  # only flag sustained severe audio starvation, never short bu
 BYTES_PER_S = 48000  # Gemini's 24 kHz 16-bit mono
 DEBUG_WAV_MAX_BYTES = 16000 * 2 * 15  # 15 seconds rolling buffer at 16 kHz mono int16
 STALL_S = 10.0  # mid-reply with nothing from Google this long: treat connection as dead and reconnect
-_BYE = re.compile(r"\b(that'?s all|that will be all|that'?ll be all|goodbye|good night|bye jarvis|stop listening|thank you,? that'?s it)\b", re.I)
-_INTERRUPT = re.compile(r"^\s*(?:please\s+|jarvis[,\s]+)?(stop(?:\s+it)?|wait|hold on|cancel|never\s*mind|shut up|be quiet|quiet)(?:\s+(?:talking|speaking|now|please|that))?\s*[.!?]*\s*$", re.I)
-_INTERRUPT_TAIL = re.compile(r"(?:^|[.!?,]\s*)(?:please\s+|jarvis[,\s]+)?(stop(?:\s+it)?|wait|hold on|cancel|never\s*mind|shut up|be quiet|quiet)(?:\s+(?:talking|speaking|now|please|that))?\s*[.!?]*\s*$", re.I)
+_BYE_PHRASES = (
+    r"that'?s all|that will be all|that'?ll be all|goodbye|good night|bye jarvis|stop listening|"
+    r"thank you,?\s*that'?s it|end call|end this call|end the call|hang up|go to sleep|"
+    r"stand\s*by|be silent|stay silent|nothing for now|that'?s it for now"
+)
+_BYE = re.compile(
+    rf"(?:^|[.!?,;]\s*)(?:(?:ok(?:ay)?|alright|no|nope|nah|yes|yeah|yep|well|so|please|jarvis|thanks|thank you|there(?:'s| is))[,\s]+)*"
+    rf"(?:{_BYE_PHRASES})"
+    rf"(?:[,\s]+(?:please|now|for now|today|jarvis|sir|thanks|thank you))*\s*[.!?]*\s*$",
+    re.I,
+)
+_REPLY_BYE = re.compile(
+    r"(?:^|[.!?]\s*)(?:(?:very well|understood|of course|certainly|alright|okay|i shall be|i'll be|i will be|i am)[,\s]+)*(?:sir[,\s]+)?(?:"
+    r"standing\s*by|going silent|staying silent|(?:be|remain|go)\s+silent(?:\s+(?:now|until[^.!?]*))?|"
+    r"silent until\s+(?:you need me|further notice|called)|ending (?:the|this) call|signing off|going to sleep"
+    r")(?:[,\s]+(?:sir|now|for now|until you need me))*\s*[.!?]*\s*$",
+    re.I,
+)
+_INTERRUPT = re.compile(r"^\s*(?:(?:please|jarvis)[,\s]+)*(stop(?:\s+it)?|wait|hold on|cancel|never\s*mind|shut up|be quiet|be silent|silence|quiet)(?:\s+(?:talking|speaking|now|please|that|jarvis))*\s*[.!?]*\s*$", re.I)
+_INTERRUPT_TAIL = re.compile(r"(?:^|[.!?,]\s*)(?:(?:please|jarvis)[,\s]+)*(stop(?:\s+it)?|wait|hold on|cancel|never\s*mind|shut up|be quiet|be silent|silence|quiet)(?:\s+(?:talking|speaking|now|please|that|jarvis))*\s*[.!?]*\s*$", re.I)
+
+
+def _should_stand_down(user: str, reply: str = "") -> bool:
+    if _BYE.search(user or ""):
+        return True
+    user_words = re.findall(r"[a-z0-9']+", (user or "").lower())
+    reply_txt = (reply or "").strip()
+    reply_words = re.findall(r"[a-z0-9']+", reply_txt.lower())
+    if 1 <= len(user_words) <= 6 and 1 <= len(reply_words) <= 14:
+        return bool(_REPLY_BYE.search(reply_txt))
+    return False
 
 
 def _matches_interrupt(text: str) -> bool:
@@ -510,6 +538,14 @@ def format_live_instruction(base_prompt: str, language: str = "en", *, greeted: 
         "coughing, or unclear fragments, remain silent instead of repeatedly saying 'I didn't quite catch that', "
         "'nothing but background noise', or asking to check the microphone."
     )
+    session_rule = (
+        "You are currently in an active live voice session (call) with the user. "
+        "If the user asks to end the call, hang up, go silent, be quiet, stand by, or go to sleep "
+        "(e.g., 'end call', 'be silent', 'stand by', 'go to sleep'), acknowledge briefly in one short sentence "
+        "(such as 'Standing by, sir.') and never say you are not connected to a call."
+    )
+    if session_rule not in prompt:
+        prompt = f"{prompt}\n\n{session_rule}".strip()
     if apology_rule not in prompt:
         prompt = f"{prompt}\n\n{apology_rule}".strip()
     if telemetry_rule not in prompt:
@@ -740,6 +776,7 @@ class LiveVoice:
         on_greeted: Callable[[], None] | None = None,
         is_greeted: Callable[[], bool] | None = None,
         barge_in_mode: Callable[[], str] | str = "auto",
+        idle_timeout_s: Callable[[], float | int | None] | float | int | None = None,
         has_agent_sink: Callable[[], bool] | None = None,
         web_audio_pending: Callable[[], bool] | None = None,
     ) -> None:
@@ -753,6 +790,7 @@ class LiveVoice:
         self.on_greeted = on_greeted
         self.is_greeted = is_greeted
         self.barge_in_mode = barge_in_mode
+        self._idle_timeout_s = idle_timeout_s
         self._has_agent_sink = has_agent_sink
         self._web_audio_pending = web_audio_pending
         self.tools = tools
@@ -862,6 +900,18 @@ class LiveVoice:
             except asyncio.QueueEmpty:
                 break
         return dropped
+
+    def _effective_idle_s(self) -> float:
+        if self._idle_timeout_s is None:
+            return float(IDLE_S)
+        raw = self._idle_timeout_s() if callable(self._idle_timeout_s) else self._idle_timeout_s
+        if isinstance(raw, bool) or raw is None:
+            return float(IDLE_S)
+        try:
+            secs = float(raw)
+        except (TypeError, ValueError):
+            return float(IDLE_S)
+        return max(30.0, min(1800.0, secs))
 
     @property
     def active(self) -> bool:
@@ -1710,7 +1760,7 @@ class LiveVoice:
                             target_st = VoiceState.AWAITING_CONFIRMATION if self.fsm.awaiting_confirm else VoiceState.LISTENING
                             self.fsm.transition(target_st, reason="turn_finished", trace_fn=self._trace)
                             self.emit({"event": "live_idle", "conversation_id": conv_id, "turn_id": finished_turn, "epoch": idle_gen, "fsm_state": self.fsm.state.value})
-                if _BYE.search(user):
+                if _should_stand_down(user, reply):
                     state["bye"] = True
 
             async def _exec_tool_calls(tool_call: Any, active_turn: int, active_epoch: int) -> None:
@@ -2043,7 +2093,8 @@ class LiveVoice:
                         return "goodbye"
                     if state["reconnecting"] or state["in_tool"] or state["awaiting_reply_at"] or (not state["done"] and (state["jarvis"] or state["reply_bytes"] > 0)):
                         continue  # mid-reply or running a tool: stall() handles stalled replies
-                    if not speaking and now - max(state["last"], state["playing_until"]) > IDLE_S:
+                    idle_limit = self._effective_idle_s()
+                    if not speaking and now - max(state["last"], state["playing_until"]) > idle_limit:
                         return "quiet"
                 return "stopped"  # the mic button, the pill, or a stop request
 

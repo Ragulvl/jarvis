@@ -23,6 +23,20 @@ log = logging.getLogger("jarvis.settings")
 VERSION = 2
 SUPPORTED_LANGUAGES = ("en", "hi")
 BARGE_IN_MODES = ("auto", "sensitive", "conservative", "manual")
+LIVE_IDLE_TIMEOUT_MIN = 30
+LIVE_IDLE_TIMEOUT_MAX = 1800
+LIVE_IDLE_TIMEOUT_DEFAULT = 120
+
+
+def normalize_live_idle_timeout_s(value: Any) -> int:
+    """Clamp Live idle auto-sleep timeout in seconds to 30..1800 (default 120)."""
+    if isinstance(value, bool) or value is None:
+        return LIVE_IDLE_TIMEOUT_DEFAULT
+    try:
+        secs = int(float(value))
+    except (TypeError, ValueError):
+        return LIVE_IDLE_TIMEOUT_DEFAULT
+    return max(LIVE_IDLE_TIMEOUT_MIN, min(LIVE_IDLE_TIMEOUT_MAX, secs))
 
 
 def normalize_language(value: Any) -> str:
@@ -62,6 +76,7 @@ DEFAULTS: dict[str, Any] = {
     "voice_mode": "live",
     "voice_barge_in": True,
     "barge_in_mode": "auto",  # auto | sensitive | conservative | manual
+    "live_idle_timeout_s": LIVE_IDLE_TIMEOUT_DEFAULT,  # auto-sleep seconds when Live session is silent (30..1800)
     "audio_input_device": "",
     "audio_output_device": "",
     "instructions": "",  # Customize > Instructions: how the user wants JARVIS to behave, in their own words  # live: Gemini Live speech-to-speech; local: wake word + Whisper + Piper, offline
@@ -86,7 +101,7 @@ DEFAULTS: dict[str, Any] = {
     "key_binding": {},  # provider -> {url: the base URL its key was entered for, at: when}
 }
 PROFILE_FIELDS = ("user_name", "address", "proactive_alerts", "voice_enabled", "voice_mode", "voice_barge_in", "barge_in_mode",
-                  "audio_input_device", "audio_output_device", "startup_briefing",
+                  "live_idle_timeout_s", "audio_input_device", "audio_output_device", "startup_briefing",
                   "full_control", "autonomy_level", "permissions", "presence_greetings", "followups", "onboarded", "instructions",
                   "language", "embed_provider", "calendars", "calendar_outlook", "gmail_address", "smtp_host", "smtp_port",
                   "imap_host", "imap_port", "heartbeat", "sync", "apps", "a2a_server", "theme", "reduced_effects")
@@ -175,6 +190,8 @@ class SettingsStore:
                 return normalize_language(val)
             if key == "embed_provider":
                 return normalize_embed_provider(val)
+            if key == "live_idle_timeout_s":
+                return normalize_live_idle_timeout_s(val)
             if key == "barge_in_mode":
                 barge_bool = bool(self._data.get("voice_barge_in", True))
                 if val is None or str(val).strip().lower() not in BARGE_IN_MODES:
@@ -204,6 +221,8 @@ class SettingsStore:
                         self._data[k] = normalize_language(v)
                     elif k == "embed_provider":
                         self._data[k] = normalize_embed_provider(v)
+                    elif k == "live_idle_timeout_s":
+                        self._data[k] = normalize_live_idle_timeout_s(v)
                     else:
                         self._data[k] = v
             self._save()
@@ -359,6 +378,7 @@ class SettingsStore:
             gmail_pw = self._data["secrets"].get("email:gmail_app_password", "")
         profile["language"] = normalize_language(profile.get("language"))
         profile["embed_provider"] = normalize_embed_provider(profile.get("embed_provider"))
+        profile["live_idle_timeout_s"] = normalize_live_idle_timeout_s(profile.get("live_idle_timeout_s"))
         raw_barge = profile.get("voice_barge_in", True)
         if profile.get("barge_in_mode") in BARGE_IN_MODES:
             mode = str(profile["barge_in_mode"])

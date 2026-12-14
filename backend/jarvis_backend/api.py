@@ -415,6 +415,7 @@ class SettingsIn(BaseModel):
     reduced_effects: bool | None = None
     voice_barge_in: bool | None = None
     barge_in_mode: Literal["auto", "sensitive", "conservative", "manual"] | None = None
+    live_idle_timeout_s: int | None = None
     audio_input_device: str | None = Field(default=None, max_length=200)
     audio_output_device: str | None = Field(default=None, max_length=200)
     calendar_outlook: bool | None = None
@@ -672,6 +673,7 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         return [{"id": pid, **preset} for pid, preset in PRESETS.items()]
 
     @r.put("/settings")
+    @r.patch("/settings")
     async def put_settings(body: SettingsIn) -> dict[str, Any]:
         changes = body.model_dump(exclude_unset=True)
         profile = {k: changes.pop(k) for k in ("user_name", "address", "proactive_alerts", "startup_briefing",
@@ -679,7 +681,7 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                                                    "followups", "onboarded", "instructions",
                                                    "language", "embed_provider", "calendar_outlook", "gmail_address",
                                                    "smtp_host", "smtp_port", "imap_host", "imap_port", "theme", "reduced_effects",
-                                                   "voice_barge_in", "barge_in_mode", "audio_input_device", "audio_output_device") if k in changes}
+                                                   "voice_barge_in", "barge_in_mode", "live_idle_timeout_s", "audio_input_device", "audio_output_device") if k in changes}
         if "gmail_app_password" in changes:
             svc.settings.set_gmail_app_password(changes.pop("gmail_app_password") or "")
         if "permissions" in profile:
@@ -1832,6 +1834,7 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         on_greeted=_mark_greeted,
         is_greeted=lambda: bool(svc.briefing_delivered),
         barge_in_mode=lambda: str(svc.settings.get("barge_in_mode") or "auto"),
+        idle_timeout_s=lambda: svc.settings.get("live_idle_timeout_s"),
         has_agent_sink=lambda: bool(svc.bridge.connected),
         web_audio_pending=lambda: bool(svc.last_audio_ticket_at and (time.monotonic() - svc.last_audio_ticket_at) <= 4.0),
     )

@@ -786,6 +786,29 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                     ? "Automatic voice interruption disabled; mic stays gated while JARVIS speaks."
                     : "Calibrates speaker-to-mic coupling on each reply (~300 ms onset) to pick headphones or speaker protection automatically."}
             </p>
+            <label>
+              <span>Live idle auto-sleep</span>
+              <select
+                value={String(s.live_idle_timeout_s ?? 120)}
+                disabled={busy}
+                onChange={(e) => {
+                  const secs = Number(e.target.value) || 120;
+                  const label = secs < 120 ? `${secs}s` : `${Math.round(secs / 60)} min`;
+                  save("voice", { live_idle_timeout_s: secs }, `Live voice will auto-sleep after ${label} of silence.`);
+                }}
+              >
+                {![60, 120, 300, 900].includes(s.live_idle_timeout_s ?? 120) && (
+                  <option value={String(s.live_idle_timeout_s)}>{s.live_idle_timeout_s}s (custom)</option>
+                )}
+                <option value="60">60s</option>
+                <option value="120">2 min (Recommended)</option>
+                <option value="300">5 min</option>
+                <option value="900">15 min</option>
+              </select>
+            </label>
+            <p className="dim small">
+              Ends the Gemini Live session automatically after quiet inactivity while not speaking or running a tool.
+            </p>
             <div className="card-head">
               <span className="dim small">Audio devices</span>
               <button type="button" className="ghost small-btn icon-btn" onClick={loadDevices}>

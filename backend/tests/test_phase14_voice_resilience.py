@@ -300,7 +300,7 @@ class Phase14VoiceResilienceTests(unittest.IsolatedAsyncioTestCase):
     async def test_quiet_pause_over_60s_stays_alive(self) -> None:
         import time as _real_time
 
-        self.assertGreaterEqual(live.IDLE_S, 900.0)
+        self.assertGreaterEqual(live.IDLE_S, 120.0)
         delta = {"sec": 0.0}
         real_mono = _real_time.monotonic
         sess = _ScriptSession([_content(turn_complete=True)])
@@ -328,8 +328,8 @@ class Phase14VoiceResilienceTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     await v.start("button", wait=True)
                     await asyncio.sleep(0.08)
-                    # Advance simulated wall-monotonic clock by 120 seconds of silence -> watch() ticks and stays alive
-                    delta["sec"] = 120.0
+                    # Advance simulated wall-monotonic clock by >60s of silence (< 120s default IDLE_S) -> watch() stays alive
+                    delta["sec"] = 70.0
                     await asyncio.sleep(0.5)
                     self.assertTrue(v.active)
                     await v.stop()
