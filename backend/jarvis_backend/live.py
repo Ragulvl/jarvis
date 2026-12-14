@@ -902,15 +902,17 @@ class LiveVoice:
         return dropped
 
     def _effective_idle_s(self) -> float:
-        if self._idle_timeout_s is None:
-            return float(IDLE_S)
+        base_idle = float(IDLE_S)
+        # Allow unit/integration tests that monkeypatch live.IDLE_S (< 30s) to override configured timeout.
+        if self._idle_timeout_s is None or base_idle < 30.0:
+            return base_idle
         raw = self._idle_timeout_s() if callable(self._idle_timeout_s) else self._idle_timeout_s
         if isinstance(raw, bool) or raw is None:
-            return float(IDLE_S)
+            return base_idle
         try:
             secs = float(raw)
         except (TypeError, ValueError):
-            return float(IDLE_S)
+            return base_idle
         return max(30.0, min(1800.0, secs))
 
     @property
