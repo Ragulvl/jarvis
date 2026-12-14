@@ -8,6 +8,7 @@ export const THEMES: { id: Theme; label: string; hint: string }[] = [
   { id: "light", label: "Light", hint: "Clean paper and ink" },
 ];
 const KEY = "jarvis.theme";
+const REDUCED_KEY = "jarvis.reducedEffects";
 const listeners = new Set<() => void>();
 
 function stored(): Theme {
@@ -19,7 +20,16 @@ function stored(): Theme {
   }
 }
 
+function storedReduced(): boolean {
+  try {
+    return localStorage.getItem(REDUCED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 let current: Theme = stored();
+let reducedEffects: boolean = storedReduced();
 
 /** Switch themes; colours cross-fade for a moment instead of jumping. */
 export function setTheme(theme: Theme | undefined | null): void {
@@ -39,8 +49,21 @@ export function setTheme(theme: Theme | undefined | null): void {
   listeners.forEach((l) => l());
 }
 
+export function setReducedEffects(enabled: boolean | undefined | null): void {
+  const next = Boolean(enabled);
+  reducedEffects = next;
+  document.documentElement.classList.toggle("reduced-effects", next);
+  try {
+    localStorage.setItem(REDUCED_KEY, next ? "1" : "0");
+  } catch {
+    /* remembered for this visit only */
+  }
+  listeners.forEach((l) => l());
+}
+
 export function initTheme(): void {
   document.documentElement.dataset.theme = current;
+  document.documentElement.classList.toggle("reduced-effects", reducedEffects);
 }
 
 export function useTheme(): Theme {
@@ -50,5 +73,15 @@ export function useTheme(): Theme {
       return () => listeners.delete(l);
     },
     () => current,
+  );
+}
+
+export function useReducedEffects(): boolean {
+  return useSyncExternalStore(
+    (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    () => reducedEffects,
   );
 }

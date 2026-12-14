@@ -233,7 +233,11 @@ async def amain() -> int:
         psutil.Process().nice(psutil.ABOVE_NORMAL_PRIORITY_CLASS)
     except psutil.Error as e:
         log.warning("could not raise agent priority: %s", e)
-    asyncio.get_running_loop().run_in_executor(None, warm_app_index)
+    async def _deferred_warm_app_index() -> None:
+        await asyncio.sleep(8.0)
+        await asyncio.to_thread(warm_app_index)
+
+    asyncio.create_task(_deferred_warm_app_index())
     asyncio.create_task(_purge_screenshots(log))
     global _loop, _outbox
     _loop, _outbox = asyncio.get_running_loop(), asyncio.Queue(maxsize=200)

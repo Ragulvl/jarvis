@@ -18,22 +18,52 @@ export default function TaskPanel({ conn }: { conn: Connection | null }) {
   useEffect(() => {
     if (!conn) return;
     let alive = true;
+    let timer: number | undefined;
+    let lastTaskJson = "null";
+    let lastOfferJson = "null";
+
+    const schedule = (delayMs: number) => {
+      if (!alive) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void poll(), delayMs);
+    };
+
     const poll = async () => {
+      if (!alive) return;
+      if (document.hidden) {
+        schedule(5000);
+        return;
+      }
+      let nextDelay = 5000;
       try {
         const r = await getTask(conn);
-        if (alive) {
+        if (!alive) return;
+        const taskJson = JSON.stringify(r.task ?? null);
+        const offerJson = JSON.stringify(r.offer ?? null);
+        if (taskJson !== lastTaskJson) {
+          lastTaskJson = taskJson;
           setTask(r.task);
+        }
+        if (offerJson !== lastOfferJson) {
+          lastOfferJson = offerJson;
           setOffer(r.offer);
         }
+        if (r.task) nextDelay = 1200;
       } catch {
         /* backend restarting */
       }
+      schedule(nextDelay);
     };
-    poll();
-    const id = window.setInterval(poll, 1200);
+
+    const onVis = () => {
+      if (!document.hidden && alive) void poll();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    void poll();
     return () => {
       alive = false;
-      window.clearInterval(id);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [conn]);
 

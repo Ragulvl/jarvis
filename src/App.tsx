@@ -3,7 +3,7 @@ import { CloseIcon, CustomizeIcon, GlobeIcon, HistoryIcon, MemoryIcon, PlusIcon,
 import Reactor from "./Reactor";
 import type { Activity } from "./fx/activity";
 import { useTelemetry } from "./telemetry";
-import { setTheme } from "./theme";
+import { setReducedEffects, setTheme, useReducedEffects } from "./theme";
 import { Connection, Overall, ShellStatus, getConnection, getStatus, insideShell, onStatus } from "./shell";
 import { BROWSER_TOOLS, Quota, VoiceEvent, getQuota, getSettings, getVoiceEvents, getVoiceSeq, startBriefing, stopSpeaking, toggleBrowserPanel } from "./api";
 import { setWebAudioDevices, webVoiceAudio } from "./voiceAudio";
@@ -491,6 +491,7 @@ export default function App() {
   const [reload, setReload] = useState(0);
   const [availableUpdate, setAvailableUpdate] = useState<string | null>(null);
   const bgUpdateCheckedRef = useRef(false);
+  const reducedEffects = useReducedEffects();
   const onTurn = useCallback((id: string) => {
     setConversation(id);
     setReload((n) => n + 1);
@@ -522,6 +523,7 @@ export default function App() {
         setLang(s.language);
         setWebAudioDevices({ inputDevice: s.audio_input_device, outputDevice: s.audio_output_device });
         if (s.theme) setTheme(s.theme);
+        if (s.reduced_effects !== undefined) setReducedEffects(s.reduced_effects);
       })
       .catch(() => setConfigured(false));
   }, [conn]);
@@ -587,7 +589,7 @@ export default function App() {
   return (
     <div className={`app ${overall} act-${coreActivity}`} style={{ ["--core" as string]: COLOR[overall] }}>
       <div className="grid" aria-hidden="true" />
-      <Reactor activity={coreActivity} label={LABEL[overall]} />
+      <Reactor activity={coreActivity} label={LABEL[overall]} reducedEffects={reducedEffects} />
       <div className="aurora" aria-hidden="true"><i /><i /><i /></div>
       <div key={wake} className="aurora wake" aria-hidden="true"><i /><i /><i /></div>
 

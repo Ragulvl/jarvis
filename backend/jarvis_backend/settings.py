@@ -67,6 +67,7 @@ DEFAULTS: dict[str, Any] = {
     "instructions": "",  # Customize > Instructions: how the user wants JARVIS to behave, in their own words  # live: Gemini Live speech-to-speech; local: wake word + Whisper + Piper, offline
     "language": "en",  # en | hi: the interface, JARVIS's replies and the offline voice
     "theme": "scifi",  # scifi | dark | light: the look around the core, on this PC (not synced)
+    "reduced_effects": False,  # freeze Arc Reactor and background CSS animations for low CPU/battery use
     "calendars": [],  # calendars linked by their private address: {name}; the address itself is a secret (calendars.py)
     "calendar_outlook": False,  # also read and add events in classic Outlook on this PC
     "gmail_address": "",
@@ -88,7 +89,7 @@ PROFILE_FIELDS = ("user_name", "address", "proactive_alerts", "voice_enabled", "
                   "audio_input_device", "audio_output_device", "startup_briefing",
                   "full_control", "autonomy_level", "permissions", "presence_greetings", "followups", "onboarded", "instructions",
                   "language", "embed_provider", "calendars", "calendar_outlook", "gmail_address", "smtp_host", "smtp_port",
-                  "imap_host", "imap_port", "heartbeat", "sync", "apps", "a2a_server", "theme")
+                  "imap_host", "imap_port", "heartbeat", "sync", "apps", "a2a_server", "theme", "reduced_effects")
 PROVIDER_FIELDS = ("chat_model", "embed_model", "base_url")
 
 # A key entered together with a new provider address (one save) stays bound to the new address;

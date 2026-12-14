@@ -1307,76 +1307,98 @@ class LiveVoice:
         secret: str = "",
     ) -> tuple[Any, Any, str]:
         last: Exception | None = None
-        for model in models or self._models(client):
-            # Prefer language-pinned transcription & compression; fall back cleanly if rejected by model
-            combos = (
-                (True, True, True, True, True, True, True),
-                (True, True, True, True, True, False, False),
-                (True, True, True, True, False, False, False),
-                (True, True, False, True, False, False, False),
-                (True, False, True, True, False, False, False),
-                (True, False, False, True, False, False, False),
-                (True, False, False, False, False, False, False),
-                (False, False, False, False, False, False, False),
-            )
-            for voice, resume, steady, compression, lang_cfg, speech_lang, vad_tuning in combos:
-                if self._stop.is_set():
-                    raise asyncio.CancelledError("live session stopped")
-                try:
-                    cm = client.aio.live.connect(
-                        model=model,
-                        config=self._config(
-                            types,
-                            voice,
-                            resume,
-                            steady,
-                            compression,
-                            lang_cfg=lang_cfg,
-                            speech_lang=speech_lang,
-                            vad_tuning=vad_tuning,
-                        ),
-                    )
-                    enter_task = asyncio.create_task(cm.__aenter__())
-                    stop_task = asyncio.create_task(self._stop.wait())
-                    done_c, _ = await asyncio.wait([enter_task, stop_task], timeout=20.0, return_when=asyncio.FIRST_COMPLETED)
-                    stop_task.cancel()
-                    if self._stop.is_set() or enter_task not in done_c:
-                        enter_task.cancel()
-                        await asyncio.gather(enter_task, stop_task, return_exceptions=True)
-                        if self._stop.is_set():
-                            raise asyncio.CancelledError("live session stopped")
-                        raise asyncio.TimeoutError("live connect timed out")
-                    await asyncio.gather(stop_task, return_exceptions=True)
-                    session = enter_task.result()
-                    return cm, session, model
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:  # noqa: BLE001
-                    last = e
-                    err_msg = _scrub_secret(str(e), secret)
-                    log.warning(
-                        "live connect failed",
-                        extra={"fields": {
-                            "model": model, "api_version": api_version,
-                            "voice": voice, "resume": resume, "steady": steady,
-                            "compression": compression, "error": err_msg[:200],
-                        }},
-                    )
-                    self._trace(
-                        "live_connect_failed",
-                        turn_id=self.turn_id,
-                        model=model,
-                        api_version=api_version,
-                        voice=voice,
-                        resume=resume,
-                        steady=steady,
-                        compression=compression,
-                        error=err_msg[:200],
-                    )
-                    if _is_auth_error(e):
-                        raise LiveError(f"Could not open a live voice session: {err_msg}") from e
-                    if _is_not_found_error(e):
-                        break  # retrying config combos on the same missing model/endpoint won't fix 404
+
+        async def _try_pool(pool: list[str]) -> tuple[Any, Any, str] | None:
+            nonlocal last
+            for model in pool:
+                # Prefer language-pinned transcription & compression; fall back cleanly if rejected by model
+                combos = (
+                    (True, True, True, True, True, True, True),
+                    (True, True, True, True, True, False, False),
+                    (True, True, True, True, False, False, False),
+                    (True, True, False, True, False, False, False),
+                    (True, False, True, True, False, False, False),
+                    (True, False, False, True, False, False, False),
+                    (True, False, False, False, False, False, False),
+                    (False, False, False, False, False, False, False),
+                )
+                for voice, resume, steady, compression, lang_cfg, speech_lang, vad_tuning in combos:
+                    if self._stop.is_set():
+                        raise asyncio.CancelledError("live session stopped")
+                    try:
+                        cm = client.aio.live.connect(
+                            model=model,
+                            config=self._config(
+                                types,
+                                voice,
+                                resume,
+                                steady,
+                                compression,
+                                lang_cfg=lang_cfg,
+                                speech_lang=speech_lang,
+                                vad_tuning=vad_tuning,
+                            ),
+                        )
+                        enter_task = asyncio.create_task(cm.__aenter__())
+                        stop_task = asyncio.create_task(self._stop.wait())
+                        done_c, _ = await asyncio.wait([enter_task, stop_task], timeout=20.0, return_when=asyncio.FIRST_COMPLETED)
+                        stop_task.cancel()
+                        if self._stop.is_set() or enter_task not in done_c:
+                            enter_task.cancel()
+                            await asyncio.gather(enter_task, stop_task, return_exceptions=True)
+                            if self._stop.is_set():
+                                raise asyncio.CancelledError("live session stopped")
+                            raise asyncio.TimeoutError("live connect timed out")
+                        await asyncio.gather(stop_task, return_exceptions=True)
+                        session = enter_task.result()
+                        return cm, session, model
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        last = e
+                        err_msg = _scrub_secret(str(e), secret)
+                        log.warning(
+                            "live connect failed",
+                            extra={"fields": {
+                                "model": model, "api_version": api_version,
+                                "voice": voice, "resume": resume, "steady": steady,
+                                "compression": compression, "error": err_msg[:200],
+                            }},
+                        )
+                        self._trace(
+                            "live_connect_failed",
+                            turn_id=self.turn_id,
+                            model=model,
+                            api_version=api_version,
+                            voice=voice,
+                            resume=resume,
+                            steady=steady,
+                            compression=compression,
+                            error=err_msg[:200],
+                        )
+                        if _is_auth_error(e):
+                            raise LiveError(f"Could not open a live voice session: {err_msg}") from e
+                        if _is_not_found_error(e):
+                            break  # retrying config combos on the same missing model/endpoint won't fix 404
+            return None
+
+        if models is not None:
+            hit = await _try_pool(list(models))
+            if hit is not None:
+                return hit
+        else:
+            direct = list(self._available or MODELS)
+            hit = await _try_pool(direct)
+            if hit is not None:
+                return hit
+            # Direct known Live models all failed: discover additional bidi models off the event loop.
+            self._available = None
+            discovered = await asyncio.to_thread(self._models, client)
+            extra = [m for m in discovered if m not in direct]
+            if extra:
+                hit = await _try_pool(extra)
+                if hit is not None:
+                    return hit
         raise LiveError(f"Could not open a live voice session: {_scrub_secret(str(last), secret)}")
 
     async def _connect_best(

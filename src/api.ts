@@ -37,6 +37,7 @@ export interface Settings {
   instructions: string;
   language?: "en" | "hi";
   theme?: "scifi" | "dark" | "light";
+  reduced_effects?: boolean;
   calendar_outlook?: boolean;
   gmail_address?: string;
   has_gmail_app_password?: boolean;
@@ -80,7 +81,7 @@ export interface ModelInfo {
   kind: "chat" | "embed";
 }
 
-export type SettingsUpdate = Partial<Pick<Settings, "user_name" | "address" | "proactive_alerts" | "startup_briefing" | "full_control" | "autonomy_level" | "permissions" | "presence_greetings" | "followups" | "onboarded" | "instructions" | "language" | "theme" | "calendar_outlook" | "gmail_address" | "smtp_host" | "smtp_port" | "imap_host" | "imap_port" | "provider" | "base_url" | "chat_model" | "embed_model" | "embed_provider" | "voice_barge_in" | "barge_in_mode" | "audio_input_device" | "audio_output_device">> & {
+export type SettingsUpdate = Partial<Pick<Settings, "user_name" | "address" | "proactive_alerts" | "startup_briefing" | "full_control" | "autonomy_level" | "permissions" | "presence_greetings" | "followups" | "onboarded" | "instructions" | "language" | "theme" | "reduced_effects" | "calendar_outlook" | "gmail_address" | "smtp_host" | "smtp_port" | "imap_host" | "imap_port" | "provider" | "base_url" | "chat_model" | "embed_model" | "embed_provider" | "voice_barge_in" | "barge_in_mode" | "audio_input_device" | "audio_output_device">> & {
   api_key?: string;
   gmail_app_password?: string;
 };

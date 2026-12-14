@@ -412,6 +412,7 @@ class SettingsIn(BaseModel):
     instructions: str | None = Field(default=None, max_length=4000)
     language: Literal["en", "hi"] | None = None
     theme: Literal["scifi", "dark", "light"] | None = None
+    reduced_effects: bool | None = None
     voice_barge_in: bool | None = None
     barge_in_mode: Literal["auto", "sensitive", "conservative", "manual"] | None = None
     audio_input_device: str | None = Field(default=None, max_length=200)
@@ -677,7 +678,7 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                                                    "full_control", "autonomy_level", "permissions", "presence_greetings",
                                                    "followups", "onboarded", "instructions",
                                                    "language", "embed_provider", "calendar_outlook", "gmail_address",
-                                                   "smtp_host", "smtp_port", "imap_host", "imap_port", "theme",
+                                                   "smtp_host", "smtp_port", "imap_host", "imap_port", "theme", "reduced_effects",
                                                    "voice_barge_in", "barge_in_mode", "audio_input_device", "audio_output_device") if k in changes}
         if "gmail_app_password" in changes:
             svc.settings.set_gmail_app_password(changes.pop("gmail_app_password") or "")
@@ -1837,17 +1838,46 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
 
     briefing_state = {"done": False}
 
+    def _status_from_heartbeat(stats: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not stats:
+            return None
+        out: dict[str, Any] = {
+            "cpu_percent": float(stats.get("cpu_percent") or 0.0),
+            "memory": {
+                "used_percent": float(stats.get("ram_percent") or 0.0),
+                "used_gb": stats.get("ram_used_gb", "?"),
+                "total_gb": stats.get("ram_total_gb", "?"),
+            },
+            "flags": [],
+        }
+        if stats.get("disk_percent") is not None:
+            out["disks"] = [{
+                "drive": "System",
+                "used_percent": float(stats["disk_percent"]),
+                "free_gb": stats.get("disk_free_gb", "?"),
+            }]
+        if stats.get("battery_percent") is not None:
+            out["battery"] = {
+                "percent": stats["battery_percent"],
+                "charging": bool(stats.get("battery_plugged")),
+            }
+        if stats.get("net_down_kbps") is not None or stats.get("net_up_kbps") is not None:
+            out["network_kb_per_s"] = {
+                "down": stats.get("net_down_kbps", 0),
+                "up": stats.get("net_up_kbps", 0),
+            }
+        front_app = str(stats.get("front_app") or "").strip()
+        if front_app:
+            out["open_apps"] = [{"name": front_app, "windows": 1}]
+        return out
+
     async def _briefing_facts() -> tuple[dict[str, Any] | None, str]:
-        status = None
-        for _ in range(30):  # the agent connects a moment after the window opens
-            if svc.bridge.connected:
+        # Read the agent's cached 2s heartbeat telemetry instead of blocking startup on psutil.process_iter RPC.
+        for _ in range(10):
+            if svc.bridge.connected and svc.bridge.stats:
                 break
-            await asyncio.sleep(0.5)
-        if svc.bridge.connected:
-            try:
-                status = await svc.bridge.call("system_status", timeout=15)
-            except (AgentUnavailable, AgentError) as e:
-                log.warning("briefing: no system status: %s", e)
+            await asyncio.sleep(0.15)
+        status = _status_from_heartbeat(svc.bridge.stats if svc.bridge.connected else None)
         last = svc.db.one("SELECT updated_at FROM conversations ORDER BY updated_at DESC LIMIT 1")
         last_used = None
         if last:
@@ -1878,25 +1908,18 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
             if svc.live.active:
                 return {"started": False, "reason": "a voice conversation is already open"}
             piper_ready = False
-            if svc.voice_mode() == "live":
+            if svc.voice_mode() == "live" and (svc.settings.api_key("gemini") or "").strip():
                 try:
-                    from .bridge import AgentError, AgentUnavailable
-                    result = await svc.bridge.call("voice_status", timeout=10)
-                    piper_ready = bool(result.get("piper_ready")) if "piper_ready" in result else (
-                        bool(result.get("piper")) and not bool(result.get("missing"))
-                    )
-                    if not piper_ready and (svc.settings.api_key("gemini") or "").strip():
-                        # No Piper: use Live briefly only when Gemini key is configured
-                        await svc.live.start("briefing", opening=briefing.opening_prompt(report, address, now), label="Start-up briefing", wait=True)
-                        return {"started": True, "mode": "live"}
+                    await svc.live.start("briefing", opening=briefing.opening_prompt(report, address, now), label="Start-up briefing", wait=True)
+                    return {"started": True, "mode": "live"}
                 except LiveError as e:
                     log.warning("briefing: live voice unavailable, degrading cleanly: %s", e)
-                except (AgentUnavailable, AgentError) as e:
-                    log.warning("briefing: could not check voice status: %s", e)
             else:
                 try:
                     st = await svc.bridge.call("voice_status", timeout=10)
-                    piper_ready = bool(st.get("piper_ready")) if "piper_ready" in st else bool(st.get("piper"))
+                    piper_ready = bool(st.get("piper_ready")) if "piper_ready" in st else (
+                        bool(st.get("piper")) and not bool(st.get("missing"))
+                    )
                 except (AgentUnavailable, AgentError):
                     piper_ready = False
             text = briefing.spoken(status, svc.reminders.pending(), address, now)

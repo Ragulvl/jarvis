@@ -1,27 +1,24 @@
-// Shared frame pacing for the ambient background (particles, scan, core).
-// The glass panels blur whatever is behind them, so every background frame costs a full
-// re-blur. While nothing is happening the background drifts slowly and 30 fps is visually
-// identical; any interaction switches back to full rate for a moment.
+// Shared frame pacing for the Arc Reactor canvas/SVG loop.
+// Keeps idle CPU minimal (8 fps), smoothly steps up to 24 fps during active voice/thinking/interactions,
+// and stops completely when hidden or when Lightweight UI (reduced_effects) is enabled.
 
-const IDLE_FRAME_MS = 1000 / 30;
+export const ACTIVE_FRAME_MS = 1000 / 24;
 export const QUIET_FRAME_MS = 1000 / 8;
-const BOOST_MS = 1500;
+const BOOST_MS = 1200;
 
 let boostUntil = 0;
 const boost = () => {
   boostUntil = performance.now() + BOOST_MS;
 };
-// Voice levels deliberately do not boost: while JARVIS talks, the CPU belongs to the audio, and the core's
-// 20 level steps a second look the same at 30 fps.
-for (const ev of ["pointermove", "pointerdown", "keydown", "jarvis:send", "jarvis:pulse"]) {
+// Never boost on pointermove so hovering/moving the mouse stays low-CPU; never boost on levels so audio owns CPU.
+for (const ev of ["pointerdown", "keydown", "jarvis:send", "jarvis:pulse"]) {
   window.addEventListener(ev, boost, { passive: true });
 }
 
-/** Whether a loop should draw on this animation frame. When `frameMs` is overridden (e.g. QUIET_FRAME_MS
- *  while completely idle), loops throttle down cleanly while staying responsive on interaction boosts. */
-export function frameDue(now: number, lastSlot: { v: number }, frameMs = IDLE_FRAME_MS): boolean {
-  if (now < boostUntil) return true;
-  const slot = Math.floor(now / frameMs);
+/** Whether a loop should draw on this animation frame, capped at 24 fps active / 8 fps idle. */
+export function frameDue(now: number, lastSlot: { v: number }, frameMs = ACTIVE_FRAME_MS): boolean {
+  const effectiveMs = now < boostUntil ? Math.min(frameMs, ACTIVE_FRAME_MS) : frameMs;
+  const slot = Math.floor(now / effectiveMs);
   if (slot === lastSlot.v) return false;
   lastSlot.v = slot;
   return true;

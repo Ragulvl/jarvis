@@ -306,11 +306,15 @@ impl Supervisor {
                         self.log("startup", &format!("attached to running backend on port {}", found.port));
                         self.owns_backend.store(false, Ordering::SeqCst);
                         let port = found.port;
-                        *self.info.lock().unwrap() = Some(found);
+                        *self.info.lock().unwrap() = Some(found.clone());
                         self.set(&app, |s| {
+                            s.backend = "online".into();
+                            s.ever_online = true;
                             s.port = port;
                             s.attached_to_existing = true;
                         });
+                        let agent_up = self.health(found.port).map(|h| h.agent_connected).unwrap_or(false);
+                        self.supervise_agent(&app, &found, agent_up, &mut agent_restarts, &mut agent_wait_since);
                     } else if !within_budget(&mut backend_restarts) {
                         let msg = format!(
                             "Backend failed to stay up after {MAX_RESTARTS} attempts in {}s.\n{}",
@@ -330,12 +334,15 @@ impl Supervisor {
                             Ok(found) => {
                                 self.log("startup", &format!("backend ready on port {}", found.port));
                                 let port = found.port;
-                                *self.info.lock().unwrap() = Some(found);
+                                *self.info.lock().unwrap() = Some(found.clone());
                                 self.set(&app, |s| {
+                                    s.backend = "online".into();
+                                    s.ever_online = true;
                                     s.port = port;
                                     s.attached_to_existing = false;
                                     s.detail.clear();
                                 });
+                                self.supervise_agent(&app, &found, false, &mut agent_restarts, &mut agent_wait_since);
                             }
                             Err(e) => {
                                 self.log_error("startup", &format!("backend start failed: {e}"));
@@ -391,7 +398,11 @@ impl Supervisor {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(1000));
+            let fast_agent_boot = {
+                let st = self.status.lock().unwrap();
+                st.backend == "online" && matches!(st.agent.as_str(), "waiting" | "starting")
+            };
+            thread::sleep(Duration::from_millis(if fast_agent_boot { 150 } else { 1000 }));
         }
     }
 
@@ -518,7 +529,8 @@ impl Supervisor {
             .map_err(|e| format!("Could not launch backend ({}): {e}", launch.program.display()))?;
         self.log("startup", &format!("backend launched (pid {}, port {port})", child.id()));
 
-        let deadline = Instant::now() + BACKEND_READY_TIMEOUT;
+        let started = Instant::now();
+        let deadline = started + BACKEND_READY_TIMEOUT;
         loop {
             if let Ok(Some(code)) = child.try_wait() {
                 return Err(format!("Backend exited during startup ({code}). Output:\n{}", self.tail_of("backend")));
@@ -541,7 +553,15 @@ impl Supervisor {
                     self.tail_of("backend")
                 ));
             }
-            thread::sleep(Duration::from_millis(250));
+            let elapsed = started.elapsed();
+            let step = if elapsed < Duration::from_secs(3) {
+                Duration::from_millis(50)
+            } else if elapsed < Duration::from_secs(8) {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(250)
+            };
+            thread::sleep(step);
         }
     }
 

@@ -4,7 +4,7 @@ import SystemCard from "./SystemCard";
 import BackupCard from "./BackupCard";
 import DeveloperCard from "./DeveloperCard";
 import { LANGS, setLang, t as tr } from "../i18n";
-import { THEMES, setTheme, useTheme } from "../theme";
+import { THEMES, setReducedEffects, setTheme, useReducedEffects, useTheme } from "../theme";
 import { ApiError, BackendHealthInfo, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, enrollVoice, forgetVoice, getHealth, getModels, getProviders, getSettings, getVoice, getVoiceDevices, kiroConnect, kiroDisconnect, kiroStatus, putSettings, setVoice, setVoiceMode, startGateway, testEmail } from "../api";
 import { UpdateCheckResult, checkForAppUpdate, downloadAndInstallUpdate, getLastUpdateCheck, subscribeUpdateCheck } from "../updater";
 import { MicIcon, RefreshIcon, StarIcon, WaveformIcon } from "../components/Icons";
@@ -27,6 +27,7 @@ type Section = "provider" | "model" | "profile" | "voice" | "email";
 export default function SettingsView({ conn, onChanged }: { conn: Connection | null; onChanged: () => void }) {
   const [s, setS] = useState<Settings | null>(null);
   const theme = useTheme();
+  const reducedEffects = useReducedEffects();
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
   const [key, setKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
@@ -250,6 +251,23 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                 </button>
               ))}
             </div>
+            <label className="switch" style={{ marginTop: 12 }}>
+              <input
+                type="checkbox"
+                checked={reducedEffects}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setReducedEffects(next);
+                  save("profile", { reduced_effects: next }, next ? "Lightweight UI enabled." : "Lightweight UI disabled.");
+                }}
+              />
+              <span>
+                <strong>Lightweight UI</strong>
+                <small style={{ display: "block", opacity: 0.7 }}>
+                  Pause decorative animations and backdrop blur to cut GPU/CPU usage.
+                </small>
+              </span>
+            </label>
           </section>
           <section className="card">
             <h2>{tr("Language")}</h2>
