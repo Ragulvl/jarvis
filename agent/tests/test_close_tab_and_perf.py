@@ -433,7 +433,7 @@ class AudioCaptureAndDebugWavTests(unittest.TestCase):
             ):
                 res = actions.open_path({"path": str(folder)})
 
-        start_mock.assert_called_once_with(str(folder))
+        start_mock.assert_called_once_with(str(folder.resolve()))
         focus_mock.assert_called_once_with(8200, timeout=0.6)
         self.assertEqual(res["kind"], "folder")
         self.assertEqual(res["hwnd"], 8200)

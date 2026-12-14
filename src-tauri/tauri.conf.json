@@ -27,7 +27,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJFNEQ5MzlEQUVCQTNFQUQKUldTdFBycXVuWk5OTHU0RG9WNkZHYnFyeWc0YzdpL0RxcFpqUit5UGRyTlc4S1BBVUVvRkloSEgK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZFMjU1N0UwMDM3MkIwMzQKUldRMHNISUQ0RmNsYm1GUmpIc0xYU2tDYXhaZ1RhUVU0ZmVuVzdYU1ltYitVQVJqQkZBcjRmelIK",
       "endpoints": [
         "https://github.com/Ragulvl/jarvis/releases/latest/download/latest.json"
       ],
@@ -38,7 +38,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "windows": {
       "nsis": {
         "installerHooks": "installer.nsh"
