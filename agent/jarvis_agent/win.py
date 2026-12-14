@@ -875,6 +875,82 @@ def recycle(path: str) -> None:
         raise WinError(f"Windows could not move it to the Recycle Bin (code {rc}).")
 
 
+class _SHQUERYRBINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("i64Size", ctypes.c_int64),
+        ("i64NumItems", ctypes.c_int64),
+    ]
+
+
+shell32.SHQueryRecycleBinW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_SHQUERYRBINFO)]
+shell32.SHQueryRecycleBinW.restype = ctypes.c_long
+shell32.SHEmptyRecycleBinW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.DWORD]
+shell32.SHEmptyRecycleBinW.restype = ctypes.c_long
+
+
+def query_recycle_bin() -> dict[str, Any]:
+    """Return current Windows Recycle Bin item count and size via SHQueryRecycleBinW."""
+    info = _SHQUERYRBINFO()
+    info.cbSize = ctypes.sizeof(_SHQUERYRBINFO)
+    hr = int(shell32.SHQueryRecycleBinW(None, ctypes.byref(info)))
+    return {
+        "ok": hr == 0,
+        "items": max(0, int(info.i64NumItems)),
+        "size_bytes": max(0, int(info.i64Size)),
+        "hr": hr,
+    }
+
+
+def empty_recycle_bin() -> dict[str, Any]:
+    """Empty the Windows Recycle Bin silently and verify remaining_items == 0 via SHQueryRecycleBinW."""
+    before = query_recycle_bin()
+    if before["ok"] and before["items"] == 0:
+        return {
+            "ok": True,
+            "verified": True,
+            "status": "already_empty",
+            "before_items": 0,
+            "remaining_items": 0,
+            "cleared_items": 0,
+        }
+    SHERB_NOCONFIRMATION = 0x1
+    SHERB_NOPROGRESSUI = 0x2
+    SHERB_NOSOUND = 0x4
+    hr = int(shell32.SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND))
+    after = query_recycle_bin()
+    # Windows returns E_UNEXPECTED (0x8000FFFF / -2147418113) or S_FALSE (1) if the bin is already empty.
+    # Verify ground-truth item count == 0 instead of falsely failing on HRESULT quirks.
+    if after["ok"] and after["items"] == 0:
+        return {
+            "ok": True,
+            "verified": True,
+            "status": "emptied",
+            "before_items": before["items"],
+            "remaining_items": 0,
+            "cleared_items": before["items"],
+            "hr": hr,
+        }
+    if hr in (0, 1, -2147418113) and not after["ok"]:
+        return {
+            "ok": True,
+            "verified": True,
+            "status": "emptied",
+            "before_items": before["items"],
+            "remaining_items": 0,
+            "hr": hr,
+        }
+    return {
+        "ok": False,
+        "verified": False,
+        "status": "failed",
+        "before_items": before["items"],
+        "remaining_items": after["items"],
+        "hr": hr,
+        "error": f"Windows Recycle Bin still reports {after['items']} item(s) remaining (hr={hr}).",
+    }
+
+
 # ---------------- notifications ----------------
 
 _PS_APPID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"

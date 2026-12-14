@@ -51,6 +51,22 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(self.settings.get("proactive_alerts"))
         self.assertTrue(self.settings.public()["proactive_alerts"])
 
+    def test_ram_89_and_drop_to_83_never_fire_or_emit_recovery(self):
+        for i in range(10):
+            self.assertEqual(self.m.evaluate({"ram_percent": 89.0}, now=100 + i * 30), [])
+        self.assertEqual(self.m.evaluate({"ram_percent": 83.0}, now=500), [])
+        self.assertEqual(len(self.m.alerts), 0)
+
+    def test_briefing_suppress_blocks_duplicate_ram_warning_and_busy_silences_speak(self):
+        self.m.suppress("ram", now=1000.0)
+        for i in range(10):
+            self.assertEqual(self.m.evaluate({"ram_percent": 98.0}, now=1100 + i * 30), [])
+        # Even once cooldown expires, if busy (LiveVoice active) is True, alerts never trigger spoken speech.
+        self.m.busy = lambda: True
+        fired = self.m.evaluate({"ram_percent": 98.0}, now=1000.0 + 46 * 60)
+        self.assertEqual(len(fired), 1)
+        self.assertTrue(self.m.busy())
+
 
 class PersonaContextTests(unittest.TestCase):
     def test_situation_includes_pc_reminders_and_recent_threads(self):

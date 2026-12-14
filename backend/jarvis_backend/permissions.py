@@ -61,19 +61,19 @@ _COMMANDS: list[tuple[str, re.Pattern[str]]] = [
 
 # Tools that bring private data into the conversation, and tools that can carry it to an address the model chose. One of
 # the second kind after one of the first, in the same request, is how a prompt injection would leak a file: it asks.
-PRIVATE_READS = frozenset({"read_file", "read_document", "clipboard_get", "gmail_list", "gmail_open", "whatsapp_chats", "whatsapp_read",
+PRIVATE_READS = frozenset({"read_file", "read_document", "clipboard_get", "gmail_list", "gmail_open", "check_sent_email", "whatsapp_chats", "whatsapp_read",
                            "look_at_screen", "read_window", "screenshot", "find_controls", "recent_files", "recent_downloads",
                            "find_files", "list_folder", "stored_files", "my_location", "run_command", "list_processes",
                            "hardware_info", "search_everything", "app_items", "app_read", "deep_research"})
 SENDS_OUT = frozenset({"call_api", "read_webpage", "download_file", "open_url", "web_open", "web_type", "web_click",
-                       "web_search", "web_research", "deep_research", "type_text", "ask_agent", "hand_off_code"})  # + connector actions
+                       "web_search", "web_research", "deep_research", "type_text", "send_email", "ask_agent", "hand_off_code"})  # + connector actions
 # (web_research / web_search / deep_research carry a model-composed query to the web; web_type / web_click / type_text
 # put model-composed text into a page or app — after a private read, all of them are a possible leak, so they ask.)
 _UPLOADS = re.compile(r"\b(invoke-webrequest|invoke-restmethod|iwr|irm|curl(\.exe)?|wget|net\.webclient|uploadstring|uploadfile|"
                       r"uploaddata|httpclient|bitsadmin|start-bitstransfer|ftp|scp|sftp|send-mailmessage)\b", re.I)
 
 _SCREEN = frozenset({"look_at_screen", "screenshot", "read_window", "screen_click", "screen_drag", "click_text", "find_controls"})
-_MESSAGES = frozenset({"gmail_list", "gmail_open", "whatsapp_chats", "whatsapp_read"})
+_MESSAGES = frozenset({"gmail_list", "gmail_open", "check_sent_email", "whatsapp_chats", "whatsapp_read"})
 _CHANGE_FILES = frozenset({"write_file", "edit_file", "create_folder", "move_path", "copy_path", "organize_folder", "create_document"})
 
 
@@ -104,6 +104,12 @@ def capability(spec: ToolSpec, args: dict[str, Any]) -> str | None:
         return "change_files"
     if name == "delete_path":
         return "delete_files"
+    if name == "empty_recycle_bin":
+        return "erase_data"
+    if name == "send_email":
+        return "send_or_pay"
+    if name in ("web_navigate", "web_reload"):
+        return None
     if name in ("kill_process", "close_app"):
         return "end_processes"
     if name == "close_tab":

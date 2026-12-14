@@ -54,6 +54,7 @@ def _profile() -> Path:
 
 
 _TARGETS: dict[str, str] = {}  # job -> the tab JARVIS created for it
+_LAST_URLS: dict[str, str] = {}  # job -> last non-blank URL navigated cleanly
 
 
 def _get(path: str, timeout: float = 6.0, method: str = "GET") -> Any:
@@ -102,6 +103,7 @@ def _close_browser() -> None:
     while time.time() < deadline and _running():
         time.sleep(0.3)
     _TARGETS.clear()
+    _LAST_URLS.clear()
 
 
 def _ua_cache() -> Path:
@@ -472,8 +474,43 @@ def open_page(
             t.send("Page.navigate", {"url": url})
         except WebError:
             pass  # the tab swapped processes while navigating; _settled reconnects
+    _LAST_URLS[job] = url
     settled = _settled(60, job)
     return {**settled, "reused_existing_tab": False, "tab_id": _TARGETS.get(job)}
+
+
+def navigate_page(url: str, job: str = "shop") -> dict[str, Any]:
+    if not re.match(r"^https?://", url, re.I):
+        raise WebError(f"'{url}' is not a web address.")
+    return open_page(url, job=job, front=False, reuse_existing=False, new_tab=False)
+
+
+def reload_page(url: str = "", job: str = "shop") -> dict[str, Any]:
+    """Reload a real page; never loop calling reload() on about:blank."""
+    ensure_browser()
+    current_url = ""
+    try:
+        with _Tab(job) as t:
+            current_url = str(t.eval("location.href") or "").strip()
+    except WebError:
+        current_url = ""
+    low = current_url.lower()
+    if not low or low == "about:blank" or low.startswith("chrome-error://"):
+        target = (url or _LAST_URLS.get(job, "")).strip()
+        if target and re.match(r"^https?://", target, re.I):
+            return {**open_page(target, job=job, front=False, reuse_existing=False, new_tab=False), "navigated_from_blank": True}
+        return {
+            "ok": False,
+            "status": "blank_page",
+            "url": current_url or "about:blank",
+            "error": "Current tab is about:blank; navigate to a target URL instead of reloading.",
+        }
+    with _Tab(job) as t:
+        try:
+            t.send("Page.reload")
+        except WebError:
+            pass
+    return {**_settled(30, job), "reloaded": True}
 
 
 def read_page(find: str = "", offset: int = 0) -> dict[str, Any]:

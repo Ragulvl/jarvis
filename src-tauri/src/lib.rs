@@ -1,4 +1,4 @@
-﻿mod supervisor;
+mod supervisor;
 
 use std::sync::Arc;
 use supervisor::{ConnInfo, Status, Supervisor};
@@ -7,6 +7,32 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 const CLOSE_TO_TRAY: bool = false;
+
+const WEBVIEW2_REQUIRED_ARGS: &[&str] = &[
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--autoplay-policy=no-user-gesture-required",
+];
+
+/// Append anti-throttling Chromium flags for WebView2 without dropping or duplicating existing flags.
+pub fn merge_webview2_browser_args(existing: &str) -> String {
+    let mut tokens: Vec<String> = existing.split_whitespace().map(|s| s.to_string()).collect();
+    for flag in WEBVIEW2_REQUIRED_ARGS {
+        if !tokens.iter().any(|t| t == flag) {
+            tokens.push((*flag).to_string());
+        }
+    }
+    tokens.join(" ")
+}
+
+fn apply_webview2_browser_args() {
+    let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    let merged = merge_webview2_browser_args(&existing);
+    if !merged.is_empty() {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+    }
+}
 
 #[tauri::command]
 fn get_status(sup: tauri::State<Arc<Supervisor>>) -> Status {
@@ -71,6 +97,11 @@ fn show_lock_error_and_exit(msg: &str) -> ! {
 }
 
 pub fn run() {
+    // Configure Chromium/WebView2 process flags BEFORE initializing Tauri/WebView2 so Windows 11
+    // occlusion & background timer throttling never suspend AudioWorklet or RTCPeerConnection
+    // when Chrome/Explorer covers the JARVIS window.
+    apply_webview2_browser_args();
+
     // ORDER MATTERS: build the Tauri runtime first so that
     // tauri_plugin_single_instance can intercept a duplicate launch (the
     // common double-click case) and focus the existing window without ever
@@ -126,6 +157,47 @@ pub fn run() {
             // (and therefore the InstanceLock) lives in managed state for the
             // full application lifetime.
             sup.start(app.handle().clone());
+
+            #[cfg(windows)]
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.with_webview(|wv| unsafe {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::{
+                        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+                        COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                    };
+                    use webview2_com::{take_pwstr, PermissionRequestedEventHandler};
+                    use windows_core::PWSTR;
+
+                    if let Ok(core) = wv.controller().CoreWebView2() {
+                        let mut token: i64 = 0;
+                        let _ = core.add_PermissionRequested(
+                            &PermissionRequestedEventHandler::create(Box::new(|_, args| {
+                                let Some(args) = args else { return Ok(()) };
+                                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                                args.PermissionKind(&mut kind)?;
+                                if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+                                    let mut uri = PWSTR::null();
+                                    let allowed = if args.Uri(&mut uri).is_ok() {
+                                        let u = take_pwstr(uri);
+                                        u.starts_with("http://localhost:1420/")
+                                            || u.starts_with("http://tauri.localhost/")
+                                            || u.starts_with("https://tauri.localhost/")
+                                            || u.starts_with("tauri://localhost/")
+                                    } else {
+                                        false
+                                    };
+                                    if allowed {
+                                        args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                                    }
+                                }
+                                Ok(())
+                            })),
+                            &mut token,
+                        );
+                    }
+                });
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -147,4 +219,34 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{merge_webview2_browser_args, WEBVIEW2_REQUIRED_ARGS};
+
+    #[test]
+    fn appends_all_required_webview2_flags_to_empty_env() {
+        let out = merge_webview2_browser_args("");
+        let tokens: Vec<&str> = out.split_whitespace().collect();
+        for flag in WEBVIEW2_REQUIRED_ARGS {
+            assert!(tokens.contains(flag), "missing required flag: {flag}");
+        }
+        assert_eq!(tokens.len(), WEBVIEW2_REQUIRED_ARGS.len());
+    }
+
+    #[test]
+    fn preserves_existing_flags_without_duplication() {
+        let existing = "--custom-flag=1 --disable-renderer-backgrounding  --another-opt";
+        let out = merge_webview2_browser_args(existing);
+        let tokens: Vec<&str> = out.split_whitespace().collect();
+        assert!(tokens.contains(&"--custom-flag=1"));
+        assert!(tokens.contains(&"--another-opt"));
+        for flag in WEBVIEW2_REQUIRED_ARGS {
+            let count = tokens.iter().filter(|t| *t == flag).count();
+            assert_eq!(count, 1, "expected flag once: {flag} in {out}");
+        }
+        // Idempotent across repeated calls
+        assert_eq!(merge_webview2_browser_args(&out), out);
+    }
 }

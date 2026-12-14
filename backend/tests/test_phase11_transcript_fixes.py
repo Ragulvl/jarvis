@@ -246,8 +246,10 @@ class SingleGreetingAndBargePreRollTests(unittest.IsolatedAsyncioTestCase):
         }
         report = briefing.facts(status, [], [], None, None, datetime(2026, 12, 13, 9, 0))
         self.assertNotIn("Microsoft Edge", report)
-        self.assertIn("JARVIS UI / WebView2 (background)", report)
-        self.assertIn("msedge (background, no window open)", report)
+        # Background WebView2 / headless msedge helpers must never be surfaced as Edge or JARVIS UI memory bloat
+        self.assertNotIn("JARVIS UI", report)
+        self.assertNotIn("msedge", report.lower())
+        self.assertIn("chrome", report)
 
 
 if __name__ == "__main__":

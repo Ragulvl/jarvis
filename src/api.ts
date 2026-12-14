@@ -1,8 +1,8 @@
 import type { Connection } from "./shell";
 
-export class ApiError extends Error {}
+export class ApiError extends Error { }
 /** The stream dropped before its terminal frame: the reply may be incomplete; resync rather than wait. */
-export class ConnectionLostError extends ApiError {}
+export class ConnectionLostError extends ApiError { }
 
 async function call<T>(conn: Connection, path: string, init: RequestInit = {}): Promise<T> {
   let res: Response;
@@ -38,6 +38,13 @@ export interface Settings {
   language?: "en" | "hi";
   theme?: "scifi" | "dark" | "light";
   calendar_outlook?: boolean;
+  gmail_address?: string;
+  has_gmail_app_password?: boolean;
+  gmail_app_password_hint?: string;
+  smtp_host?: string;
+  smtp_port?: number;
+  imap_host?: string;
+  imap_port?: number;
   permissions: Record<string, Policy>;
   provider: string;
   base_url: string;
@@ -73,9 +80,19 @@ export interface ModelInfo {
   kind: "chat" | "embed";
 }
 
-export type SettingsUpdate = Partial<Pick<Settings, "user_name" | "address" | "proactive_alerts" | "startup_briefing" | "full_control" | "autonomy_level" | "permissions" | "presence_greetings" | "followups" | "onboarded" | "instructions" | "language" | "theme" | "calendar_outlook" | "provider" | "base_url" | "chat_model" | "embed_model" | "embed_provider" | "voice_barge_in" | "barge_in_mode" | "audio_input_device" | "audio_output_device">> & {
+export type SettingsUpdate = Partial<Pick<Settings, "user_name" | "address" | "proactive_alerts" | "startup_briefing" | "full_control" | "autonomy_level" | "permissions" | "presence_greetings" | "followups" | "onboarded" | "instructions" | "language" | "theme" | "calendar_outlook" | "gmail_address" | "smtp_host" | "smtp_port" | "imap_host" | "imap_port" | "provider" | "base_url" | "chat_model" | "embed_model" | "embed_provider" | "voice_barge_in" | "barge_in_mode" | "audio_input_device" | "audio_output_device">> & {
   api_key?: string;
+  gmail_app_password?: string;
 };
+
+export interface EmailTestResult {
+  ok: boolean;
+  smtp_ok: boolean;
+  imap_ok: boolean;
+  address?: string;
+  sent_folder?: string;
+  error?: string;
+}
 
 export type BargeInMode = "auto" | "sensitive" | "conservative" | "manual";
 
@@ -94,8 +111,8 @@ export interface KiroStatus {
   note?: string;
 }
 
-export const kiroStatus   = (c: Connection) => call<KiroStatus>(c, "/api/kiro/status");
-export const kiroConnect  = (c: Connection) => call<{ ok: boolean; lockdown_active: boolean }>(c, "/api/kiro/connect", { method: "POST" });
+export const kiroStatus = (c: Connection) => call<KiroStatus>(c, "/api/kiro/status");
+export const kiroConnect = (c: Connection) => call<{ ok: boolean; lockdown_active: boolean }>(c, "/api/kiro/connect", { method: "POST" });
 export const kiroDisconnect = (c: Connection) => call<{ ok: boolean; lockdown_active: boolean }>(c, "/api/kiro/disconnect", { method: "POST" });
 
 
@@ -134,10 +151,13 @@ export interface VoiceEvent {
   seq: number;
   at: number;
   event:
-    | "listening" | "transcribing" | "transcript" | "speaking" | "idle" | "error" | "interrupted" | "barge"
-    | "live_connecting" | "live_start" | "live_thinking" | "live_speaking" | "live_state" | "voice_confirm"
-    | "user_text" | "jarvis_text" | "live_tool" | "live_turn" | "live_idle" | "live_end" | "briefing" | "levels" | "emergency_stop" | "saying";
+  | "listening" | "transcribing" | "transcript" | "speaking" | "idle" | "error" | "interrupted" | "barge"
+  | "live_connecting" | "live_start" | "live_thinking" | "live_speaking" | "live_state" | "voice_confirm"
+  | "user_text" | "jarvis_text" | "live_tool" | "live_turn" | "live_idle" | "live_end" | "briefing" | "levels" | "emergency_stop" | "saying"
+  | "sink_error" | "audio_warning";
+  session_id?: string;
   origin?: string;
+  aec_route?: string;
   question?: string;
   fsm_state?: string;
   epoch?: number;
@@ -186,6 +206,8 @@ export const setVoiceMode = (c: Connection, mode: "live" | "local") =>
   call<{ mode: string }>(c, "/api/voice/mode", { method: "POST", body: JSON.stringify({ mode }) });
 export const getVoiceSeq = (c: Connection) => call<{ seq: number }>(c, "/api/voice/seq");
 export const listenNow = (c: Connection) => call<{ listening: boolean }>(c, "/api/voice/listen", { method: "POST", body: "{}" });
+export const getVoiceAudioTicket = (c: Connection) =>
+  call<{ ticket: string; expires_in_s: number }>(c, "/api/voice/audio-ticket", { method: "POST", body: "{}" });
 /** The spoken start-up briefing; the backend gives it once per launch. */
 export const startBriefing = (c: Connection) => call<{ started: boolean; mode?: string; text?: string }>(c, "/api/briefing", { method: "POST", body: "{}" });
 export const getVoice = (c: Connection) => call<VoiceStatus>(c, "/api/voice");
@@ -476,7 +498,7 @@ export async function streamChat(
   const decoder = new TextDecoder();
   let buf = "";
   let terminal = false; // a done or error frame arrived: the reply is complete (or explained), not just cut off
-  for (;;) {
+  for (; ;) {
     const { value, done } = await reader.read().catch((e: unknown) => {
       if ((e as Error).name === "AbortError") throw e;
       throw new ConnectionLostError("The connection was lost before the reply finished.");
@@ -662,5 +684,10 @@ export const startBrowser = (c: Connection) => call<BrowserTabs>(c, "/api/browse
 
 /** Opens or closes the in-app browser panel: JARVIS's show_browser / hide_browser tools, from chat or voice. */
 export const BROWSER_TOOLS: Record<string, "show" | "hide"> = { show_browser: "show", hide_browser: "hide" };
+export const testEmail = (
+  c: Connection,
+  body: { gmail_address?: string; gmail_app_password?: string; smtp_host?: string; smtp_port?: number; imap_host?: string; imap_port?: number } = {},
+) => call<EmailTestResult>(c, "/api/email/test", { method: "POST", body: JSON.stringify(body) });
+
 export const toggleBrowserPanel = (open: boolean) =>
   window.dispatchEvent(new CustomEvent("jarvis:browser", { detail: open }));

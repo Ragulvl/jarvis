@@ -69,6 +69,11 @@ DEFAULTS: dict[str, Any] = {
     "theme": "scifi",  # scifi | dark | light: the look around the core, on this PC (not synced)
     "calendars": [],  # calendars linked by their private address: {name}; the address itself is a secret (calendars.py)
     "calendar_outlook": False,  # also read and add events in classic Outlook on this PC
+    "gmail_address": "",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 465,
+    "imap_host": "imap.gmail.com",
+    "imap_port": 993,
     "heartbeat": {},  # {enabled, every_min, checks: [...], quiet_from, quiet_to} (heartbeat.py)
     "sync": {},  # {enabled, folder, include_secrets}: encrypted backup and sync between PCs (backup.py)
     "apps": {},  # built-in app connections: app -> its plain settings (apps.py); tokens live in secrets
@@ -82,7 +87,8 @@ DEFAULTS: dict[str, Any] = {
 PROFILE_FIELDS = ("user_name", "address", "proactive_alerts", "voice_enabled", "voice_mode", "voice_barge_in", "barge_in_mode",
                   "audio_input_device", "audio_output_device", "startup_briefing",
                   "full_control", "autonomy_level", "permissions", "presence_greetings", "followups", "onboarded", "instructions",
-                  "language", "embed_provider", "calendars", "calendar_outlook", "heartbeat", "sync", "apps", "a2a_server", "theme")
+                  "language", "embed_provider", "calendars", "calendar_outlook", "gmail_address", "smtp_host", "smtp_port",
+                  "imap_host", "imap_port", "heartbeat", "sync", "apps", "a2a_server", "theme")
 PROVIDER_FIELDS = ("chat_model", "embed_model", "base_url")
 
 # A key entered together with a new provider address (one save) stays bound to the new address;
@@ -277,6 +283,31 @@ class SettingsStore:
                 self._data["secrets"].pop(name, None)
             self._save()
 
+    def gmail_app_password(self) -> str:
+        with self._lock:
+            return self._data["secrets"].get("email:gmail_app_password", "")
+
+    def set_gmail_app_password(self, value: str) -> None:
+        cleaned = re.sub(r"\s+", "", str(value or "")) if False else "".join(str(value or "").split())
+        with self._lock:
+            name = "email:gmail_app_password"
+            if cleaned:
+                self._data["secrets"][name] = cleaned
+            else:
+                self._data["secrets"].pop(name, None)
+            self._save()
+
+    def gmail_credentials(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "address": str(self._data.get("gmail_address") or "").strip(),
+                "app_password": self._data["secrets"].get("email:gmail_app_password", ""),
+                "smtp_host": str(self._data.get("smtp_host") or "smtp.gmail.com").strip() or "smtp.gmail.com",
+                "smtp_port": int(self._data.get("smtp_port") or 465),
+                "imap_host": str(self._data.get("imap_host") or "imap.gmail.com").strip() or "imap.gmail.com",
+                "imap_port": int(self._data.get("imap_port") or 993),
+            }
+
     def service_keys(self) -> list[str]:
         """Names of the public APIs that have a saved key (not the keys)."""
         with self._lock:
@@ -324,6 +355,7 @@ class SettingsStore:
         with self._lock:
             keyed = sorted(k.split(":", 1)[1] for k in self._data["secrets"] if k.startswith("api_key:"))
             profile = {k: self._data.get(k, DEFAULTS.get(k)) for k in PROFILE_FIELDS}
+            gmail_pw = self._data["secrets"].get("email:gmail_app_password", "")
         profile["language"] = normalize_language(profile.get("language"))
         profile["embed_provider"] = normalize_embed_provider(profile.get("embed_provider"))
         raw_barge = profile.get("voice_barge_in", True)
@@ -341,6 +373,8 @@ class SettingsStore:
             "chat_model": cfg["chat_model"],
             "embed_model": cfg["embed_model"],
             "has_api_key": bool(key),
+            "has_gmail_app_password": bool(gmail_pw),
+            "gmail_app_password_hint": f"…{gmail_pw[-4:]}" if len(gmail_pw) >= 8 else "",
             # Gateways and local servers (self-hosted gateways, Ollama) work without a key.
             "ready": (bool(key) or not PRESETS[pid]["needs_key"]) and bool(cfg["chat_model"]),
             "api_key_hint": f"…{key[-4:]}" if len(key) >= 8 else "",

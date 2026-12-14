@@ -439,6 +439,29 @@ class AudioCaptureAndDebugWavTests(unittest.TestCase):
         self.assertEqual(res["hwnd"], 8200)
         self.assertTrue(res["focused"])
 
+    def test_open_url_focuses_desktop_browser_window_after_launch(self) -> None:
+        from jarvis_agent import actions, win
+
+        chrome_win = {
+            "hwnd": 8301, "pid": 5200, "process_name": "chrome.exe", "app": "chrome",
+            "title": "Inbox - Google Chrome", "class_name": "Chrome_WidgetWin_1",
+            "minimized": False, "active": False, "state": "normal", "is_fullscreen": False,
+            "jarvis": False, "launched_by_jarvis": False, "opened_at": None,
+        }
+        with (
+            mock.patch.object(win, "inspect_windows", return_value=[chrome_win]),
+            mock.patch.object(uictl, "find_or_focus_browser_tab", return_value=None),
+            mock.patch("os.startfile", create=True) as start_mock,
+            mock.patch.object(win, "focus_window", return_value=True) as focus_mock,
+        ):
+            res = actions.open_url({"url": "https://myaccount.google.com/apppasswords"})
+
+        start_mock.assert_called_once_with("https://myaccount.google.com/apppasswords")
+        focus_mock.assert_called_once_with(8301, timeout=0.4)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["focused"])
+        self.assertEqual(res["hwnd"], 8301)
+
 
 if __name__ == "__main__":
     unittest.main()

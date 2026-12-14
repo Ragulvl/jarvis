@@ -5,7 +5,8 @@ import type { Activity } from "./fx/activity";
 import { useTelemetry } from "./telemetry";
 import { setTheme } from "./theme";
 import { Connection, Overall, ShellStatus, getConnection, getStatus, insideShell, onStatus } from "./shell";
-import { BROWSER_TOOLS, Quota, VoiceEvent, bargeVoice, getQuota, getSettings, getVoiceEvents, getVoiceSeq, startBriefing, stopSpeaking, toggleBrowserPanel } from "./api";
+import { BROWSER_TOOLS, Quota, VoiceEvent, getQuota, getSettings, getVoiceEvents, getVoiceSeq, startBriefing, stopSpeaking, toggleBrowserPanel } from "./api";
+import { setWebAudioDevices, webVoiceAudio } from "./voiceAudio";
 import EmergencyStop from "./components/EmergencyStop";
 import TaskPanel from "./views/TaskPanel";
 import ModelPicker from "./views/ModelPicker";
@@ -93,7 +94,7 @@ function QuotaStrip({ conn, activity }: { conn: Connection | null; activity: Act
           lastJson.current = raw;
           setQ(v);
         })
-        .catch(() => {});
+        .catch(() => { });
     };
     const onVis = () => {
       if (!document.hidden) load(true);
@@ -175,7 +176,7 @@ class Subtitles {
   private last = 0;
   private timer: number | undefined;
 
-  constructor(private onText: (text: string) => void) {}
+  constructor(private onText: (text: string) => void) { }
 
   /** A sentence that starts playing now and lasts `seconds`. */
   say(text: string, seconds?: number) {
@@ -247,6 +248,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
     const ctrl = new AbortController();
     let after = -1;
     let inLive = false;
+    let liveSessionId: string | null = null;
     const put = (s: VoiceState) => {
       setState(s);
       onState(s);
@@ -260,7 +262,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
             after = seq;
             if (!briefingAsked) {
               briefingAsked = true; // JARVIS speaks first: the start-up briefing
-              startBriefing(conn).catch(() => {});
+              startBriefing(conn).catch(() => { });
             }
           } catch {
             if (ctrl.signal.aborted) break;
@@ -300,22 +302,39 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
             window.dispatchEvent(new CustomEvent("jarvis:voice-text", { detail: e.text }));
           } else if (e.event === "emergency_stop") {
             inLive = false;
+            liveSessionId = null;
+            webVoiceAudio.stop();
             setCaption("");
             subs.show("");
             setNote("Stopped everything");
             put("off");
           } else if (e.event === "idle") {
+            if (inLive && (!e.session_id || e.session_id !== liveSessionId)) continue;
             inLive = false;
+            liveSessionId = null;
+            webVoiceAudio.stop();
             setCaption("");
             subs.show("");
             if (e.reason && e.reason !== "spoken" && e.reason !== "interrupted") setNote(e.reason);
             put("off");
+          } else if (e.event === "sink_error" || e.event === "audio_warning") {
+            if (e.session_id && liveSessionId && e.session_id !== liveSessionId) continue;
+            if (e.message) setNote(e.message);
           } else if (e.event === "interrupted" || e.event === "barge") {
+            if (e.session_id && liveSessionId && e.session_id !== liveSessionId) continue;
+            webVoiceAudio.flush(e.epoch ?? 0);
             setCaption("");
             subs.show("");
             put(inLive ? (FSM_TO_VOICE[e.fsm_state ?? ""] ?? "live") : "off");
           } else if (e.event === "live_connecting") {
             inLive = true;
+            if (e.session_id) liveSessionId = e.session_id;
+            if (!webVoiceAudio.running) {
+              void webVoiceAudio.start(conn, {
+                onUnavailable: (r) => setNote(`Audio fallback (${r})`),
+                onSinkError: (r) => setNote(`Speaker recovery (${r})`),
+              }).catch(() => {});
+            }
             const reconnecting = e.origin === "reconnect" || e.fsm_state === "RECONNECTING";
             const msg = reconnecting ? "Reconnecting…" : "";
             setCaption(msg);
@@ -324,6 +343,13 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
             put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? (reconnecting ? "reconnecting" : "connecting"));
           } else if (e.event === "live_start") {
             inLive = true;
+            if (e.session_id) liveSessionId = e.session_id;
+            if (!webVoiceAudio.running) {
+              void webVoiceAudio.start(conn, {
+                onUnavailable: (r) => setNote(`Audio fallback (${r})`),
+                onSinkError: (r) => setNote(`Speaker recovery (${r})`),
+              }).catch(() => {});
+            }
             put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? "live");
           } else if (e.event === "live_thinking") {
             if (inLive) {
@@ -369,13 +395,19 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
             }
             put(inLive ? (FSM_TO_VOICE[e.fsm_state ?? ""] ?? "live") : "off");
           } else if (e.event === "live_end") {
+            if (e.session_id && liveSessionId && e.session_id !== liveSessionId) continue;
             inLive = false;
+            liveSessionId = null;
+            webVoiceAudio.stop();
             setCaption("");
             subs.show("");
             if (e.conversation_id) onTurn(e.conversation_id);
             put("off");
           } else if (e.event === "error") {
+            if (e.session_id && liveSessionId && e.session_id !== liveSessionId) continue;
             inLive = false;
+            liveSessionId = null;
+            webVoiceAudio.stop();
             setCaption("");
             subs.show("");
             setNote(e.message ?? "voice error");
@@ -384,7 +416,10 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
         }
       }
     })();
-    return () => ctrl.abort();
+    return () => {
+      ctrl.abort();
+      webVoiceAudio.stop();
+    };
   }, [conn, onState, onTurn, subs]);
 
   useEffect(() => {
@@ -402,38 +437,21 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
   const spoken = plain && subText ? nowSaying(subText) : "";
   const label =
     state === "connecting" ? "Connecting"
-    : state === "reconnecting" ? "Reconnecting…"
-    : state === "awaiting_confirm" ? (spoken || caption || "Awaiting confirmation…")
-    : state === "working" ? (spoken || caption || "Working…")
-    : state === "thinking" ? "Thinking…"
-    : spoken ? spoken
-    : state === "live" ? "Live · listening"
-    : state === "listening" ? "Listening" : state === "transcribing" ? "Understanding" : "";  // speaking: only the words as they're said
+      : state === "reconnecting" ? "Reconnecting…"
+        : state === "awaiting_confirm" ? (spoken || caption || "Awaiting confirmation…")
+          : state === "working" ? (spoken || caption || "Working…")
+            : state === "thinking" ? "Thinking…"
+              : spoken ? spoken
+                : state === "live" ? "Live · listening"
+                  : state === "listening" ? "Listening" : state === "transcribing" ? "Understanding" : "";  // speaking: only the words as they're said
   return (
     <div className={plain ? `voice-caption ${state}` : `voice-pill glass ${state}`} role="status"
-         onClick={() => {
-           if (!conn || state === "off") return;
-           if (state === "speaking") bargeVoice(conn).catch(() => {});
-           else stopSpeaking(conn).catch(() => {});
-         }}
-         title={state === "speaking" ? "Click or press Space to interrupt speaking" : live ? "Click or use End Call to hang up" : undefined}>
+      onClick={state === "speaking" && !live ? () => conn && stopSpeaking(conn).catch(() => { }) : undefined}
+      title={live ? "Just speak to interrupt · End Call to hang up" : state === "speaking" ? "Click to stop" : undefined}>
       {state !== "off" && (
         <span className="voice-bars" aria-hidden="true"><i /><i /><i /><i /><i /></span>
       )}
-      <span>{label || (heard ? `“${heard}”` : note)}</span>
-      {state === "speaking" && conn && (
-        <button
-          type="button"
-          className="voice-interrupt"
-          onClick={(e) => {
-            e.stopPropagation();
-            bargeVoice(conn).catch(() => {});
-          }}
-          title="Interrupt speaking (Space)"
-        >
-          Interrupt
-        </button>
-      )}
+      <span>{(label || (heard ? `“${heard}”` : note))}{label && note ? ` · ${note}` : ""}</span>
     </div>
   );
 }
@@ -499,6 +517,7 @@ export default function App() {
         setConfigured(s.ready);
         setAddress(s.address || "sir");
         setLang(s.language);
+        setWebAudioDevices({ inputDevice: s.audio_input_device, outputDevice: s.audio_output_device });
         if (s.theme) setTheme(s.theme);
       })
       .catch(() => setConfigured(false));
@@ -540,8 +559,8 @@ export default function App() {
   const baseActivity: Activity = overall === "failed" ? "offline" : overall !== "online" && activity === "idle" ? "thinking" : activity;
   const coreActivity: Activity =
     voice === "listening" || voice === "live" || voice === "awaiting_confirm" ? "listening"
-    : voice === "transcribing" || voice === "connecting" || voice === "reconnecting" || voice === "thinking" || voice === "working" ? "thinking"
-    : voice === "speaking" ? "speaking" : baseActivity;
+      : voice === "transcribing" || voice === "connecting" || voice === "reconnecting" || voice === "thinking" || voice === "working" ? "thinking"
+        : voice === "speaking" ? "speaking" : baseActivity;
   const s = tel.agent?.stats ?? {};
 
   return (

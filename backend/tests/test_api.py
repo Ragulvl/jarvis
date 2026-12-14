@@ -891,6 +891,26 @@ class AuthSurfaceTests(unittest.TestCase):
             _t.sleep(0.05)
         self.assertFalse(self.client.get("/health").json()["agent_connected"])
 
+    def test_voice_audio_websocket_requires_auth_or_single_use_ticket(self):
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect("/ws/voice-audio"):
+                pass
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect("/ws/voice-audio", headers={"Authorization": "Bearer wrong"}):
+                pass
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect("/ws/voice-audio", subprotocols=["jarvis-audio", "forged-ticket"]):
+                pass
+        res = self.client.post("/api/voice/audio-ticket", headers={"Authorization": f"Bearer {TOKEN}"})
+        self.assertEqual(res.status_code, 200)
+        ticket = res.json()["ticket"]
+        with self.client.websocket_connect("/ws/voice-audio", subprotocols=["jarvis-audio", ticket]) as ws:
+            ws.send_json({"type": "stop"})
+        # Reusing a consumed single-use ticket must be rejected.
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect("/ws/voice-audio", subprotocols=["jarvis-audio", ticket]):
+                pass
+
 
 class BindHostTests(unittest.TestCase):
     """The server may only bind a loopback address (Requirements 2.7)."""

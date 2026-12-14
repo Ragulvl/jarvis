@@ -1,5 +1,6 @@
 import { KeyboardEvent, ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ActionEvent, BROWSER_TOOLS, ConnectionLostError, Message, answerConfirmation, bargeVoice, forSpeech, getMessages, listenNow, speak, stopSpeaking, streamChat, toggleBrowserPanel } from "../api";
+import { webVoiceAudio } from "../voiceAudio";
 import { AlertCircleIcon, ArrowRightIcon, BanIcon, CheckIcon, KeyboardIcon, MicIcon, PhoneOffIcon, StopSquareIcon, WaveformIcon, XCircleIcon } from "../components/Icons";
 import { Activity, emitPulse, emitSend } from "../fx/activity";
 import { t } from "../i18n";
@@ -61,7 +62,7 @@ const HINT: Record<Voice, string> = {
   thinking: "Thinking…",
   working: "Working…",
   awaiting_confirm: "Say Yes or Cancel · End Call to hang up",
-  speaking: "Speaking · Space or talk to interrupt",
+  speaking: "Speaking · Just talk to interrupt",
   listening: "Listening…",
   transcribing: "Understanding…",
 };
@@ -301,10 +302,18 @@ export default function ChatView({
     }
   };
 
-  // Push-to-talk: the mic button or Ctrl+Space anywhere in the window starts listening at once.
-  const talk = () => {
+  // Push-to-talk: the mic button or Ctrl+Space starts full-duplex WebView2 AEC3 + Live Voice.
+  const talk = async () => {
     if (!conn) return;
-    listenNow(conn).catch((e) => setNotice({ tone: "bad", text: (e as Error).message }));
+    if (voice === "off") {
+      await webVoiceAudio.start(conn).catch(() => false);
+    } else {
+      webVoiceAudio.stop();
+    }
+    listenNow(conn).catch((e) => {
+      webVoiceAudio.stop();
+      setNotice({ tone: "bad", text: (e as Error).message });
+    });
   };
   const talkRef = useRef(talk);
   talkRef.current = talk;
@@ -405,7 +414,10 @@ export default function ChatView({
               <button
                 className="end-call"
                 disabled={!conn}
-                onClick={() => conn && stopSpeaking(conn).catch(() => {})}
+                onClick={() => {
+                  webVoiceAudio.stop();
+                  if (conn) stopSpeaking(conn).catch(() => {});
+                }}
                 aria-label="End live voice session"
                 title="End live voice session"
               >

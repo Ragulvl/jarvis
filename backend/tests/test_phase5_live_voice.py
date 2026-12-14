@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import sys
 import tempfile
 import time
@@ -1207,13 +1208,15 @@ class GatewayIsolationAndEndpointTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SessionStabilityParityAndStopTests(unittest.IsolatedAsyncioTestCase):
-    async def test_reconnect_caps_at_3_drops_stale_handle_and_stop_cancels_backoff_fast(self) -> None:
-        self.assertEqual(live.RECONNECTS, 3)
+    async def test_reconnect_caps_at_5_drops_stale_handle_and_stop_cancels_backoff_fast(self) -> None:
+        self.assertEqual(live.RECONNECTS, 5)
         sessions = [
             _ActionSession([types.LiveServerMessage(session_resumption_update=types.LiveServerSessionResumptionUpdate(new_handle="h-stale", resumable=True)), _audio_msg(4800), _content(turn_complete=True), RuntimeError("Google stopped sending mid-reply")]),
             _ActionSession([types.LiveServerMessage(session_resumption_update=types.LiveServerSessionResumptionUpdate(new_handle="h-drop2", resumable=True)), RuntimeError("drop2")]),
             _ActionSession([RuntimeError("drop3")]),
             _ActionSession([RuntimeError("drop4")]),
+            _ActionSession([RuntimeError("drop5")]),
+            _ActionSession([RuntimeError("drop6")]),
         ]
         connect = _ConnectPool(sessions)
         client = pytypes.SimpleNamespace(
@@ -1245,7 +1248,7 @@ class SessionStabilityParityAndStopTests(unittest.IsolatedAsyncioTestCase):
             await v.start("button", wait=True)
             await asyncio.wait_for(v._task, 5)
 
-        self.assertEqual(len(connect.configs), 4)  # initial + 3 bounded reconnect attempts
+        self.assertEqual(len(connect.configs), 6)  # initial + 5 bounded consecutive reconnect attempts
         # After drop1 on a completed turn with audio, stale resumption handle must NOT be sent
         sr = connect.configs[1].session_resumption
         self.assertIsNone(sr.handle if sr is not None else None)
@@ -1463,6 +1466,560 @@ class SessionStabilityParityAndStopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(used_model, "gemini-3.1-flash-live-preview")
         self.assertGreaterEqual(len(seen_configs), 3)
         self.assertEqual(getattr(seen_configs[-1].input_audio_transcription, "language_codes", None), None)
+
+    async def test_live_config_enables_start_of_activity_interrupts_and_falls_back_on_reject(self) -> None:
+        v = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=lambda *_a: asyncio.sleep(0),
+            call_agent=lambda *_a, **_k: asyncio.sleep(0, result={}),
+            emit=lambda _e: None,
+            system_prompt=lambda: "You are JARVIS.",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda _c, _u, _r, _l=None: "conv",
+            barge_in_mode=lambda: "auto",
+        )
+        cfg = v._config(types, voice=True, resume=False, steady=True, compression=True)
+        self.assertEqual(cfg.realtime_input_config.activity_handling, types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS)
+        self.assertIsNotNone(cfg.realtime_input_config.automatic_activity_detection)
+
+        v_manual = live.LiveVoice(
+            api_key=lambda: "k",
+            push_agent=lambda *_a: asyncio.sleep(0),
+            call_agent=lambda *_a, **_k: asyncio.sleep(0, result={}),
+            emit=lambda _e: None,
+            system_prompt=lambda: "",
+            tools=[],
+            run_tool=None,
+            save_turn=lambda _c, _u, _r, _l=None: "conv",
+            barge_in_mode=lambda: "manual",
+        )
+        cfg_m = v_manual._config(types, voice=True, resume=False, steady=True, compression=True)
+        self.assertEqual(cfg_m.realtime_input_config.activity_handling, types.ActivityHandling.NO_INTERRUPTION)
+
+        seen_configs = []
+
+        class _RejectStartInterruptConnect:
+            def __call__(self, model, config):
+                seen_configs.append(config)
+
+                class CM:
+                    async def __aenter__(self_inner):
+                        rt = getattr(config, "realtime_input_config", None)
+                        if rt and getattr(rt, "activity_handling", None) == types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS:
+                            raise RuntimeError("1007 START_OF_ACTIVITY_INTERRUPTS unsupported")
+                        return _ActionSession([_content(turn_complete=True)])
+
+                    async def __aexit__(self_inner, *a):
+                        return None
+
+                return CM()
+
+        client = pytypes.SimpleNamespace(
+            aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=_RejectStartInterruptConnect())),
+            models=pytypes.SimpleNamespace(list=lambda: []),
+        )
+        cm, _sess, used_model = await v._connect(client, types, ["gemini-3.1-flash-live-preview"])
+        await cm.__aexit__(None, None, None)
+        self.assertEqual(used_model, "gemini-3.1-flash-live-preview")
+        self.assertGreaterEqual(len(seen_configs), 2)
+        self.assertIsNone(seen_configs[-1].realtime_input_config)
+
+
+class Phase12WebAudioFullDuplexTests(unittest.TestCase):
+    def test_full_duplex_web_audio_ws_streams_continuous_pcm_and_flushes_on_server_interrupt(self) -> None:
+        from starlette.testclient import TestClient
+        from jarvis_common import voice_trace
+        from jarvis_backend.main import create_app
+
+        sent_to_gemini: list[bytes] = []
+        saved_turns: list[tuple[str, str]] = []
+
+        class _FullDuplexSession:
+            async def send_realtime_input(self, audio=None, text=None) -> None:
+                if audio and getattr(audio, "data", None):
+                    sent_to_gemini.append(audio.data)
+
+            async def send_tool_response(self, **_) -> None:
+                return None
+
+            async def receive(self):
+                # Turn 1: Start greeting audio so FSM enters SPEAKING while mic streams continuously.
+                yield _audio_msg(4800)
+                yield _content(output_transcription=types.Transcription(text="Good afternoon, sir. Checking systems"))
+                await asyncio.sleep(0.15)
+                # Server VAD hears "Hello, Jarvis. Am I audible?" mid-reply -> emits server_content.interrupted
+                yield _content(interrupted=True)
+                yield _content(input_transcription=types.Transcription(text="Hello, Jarvis. Am I audible?"))
+                yield _audio_msg(2400)
+                yield _content(output_transcription=types.Transcription(text="Yes, loud and clear, sir."))
+                yield _content(turn_complete=True)
+                await asyncio.sleep(3600)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict("os.environ", {"JARVIS_DATA_DIR": td}):
+            try:
+                app = create_app(port=8765, token="test-web-audio-tok")
+                svc = app.state.services
+                svc.settings.set_api_key("gemini", "AIzaDirectWebAudioTestKey")
+
+                sess = _FullDuplexSession()
+
+                class _CM:
+                    async def __aenter__(self):
+                        return sess
+
+                    async def __aexit__(self, *a):
+                        return None
+
+                client = pytypes.SimpleNamespace(
+                    aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=lambda model, config: _CM())),
+                    models=pytypes.SimpleNamespace(list=lambda: []),
+                )
+                svc.live.save_turn = lambda _c, u, r, _l=None: (saved_turns.append((u, r)) or "conv-web-duplex")
+
+                with mock.patch("google.genai.Client", return_value=client):
+                    with TestClient(app) as http:
+                        auth = {"Authorization": "Bearer test-web-audio-tok"}
+                        res = http.post("/api/voice/audio-ticket", headers=auth)
+                        self.assertEqual(res.status_code, 200)
+                        ticket = res.json()["ticket"]
+
+                        with http.websocket_connect("/ws/voice-audio", subprotocols=["jarvis-audio", ticket]) as ws:
+                            ws.send_json({
+                                "type": "ready",
+                                "aec_route": "webrtc_loopback",
+                                "sample_rate": 48000,
+                                "echo_cancellation": True,
+                            })
+                            sync_msg = ws.receive_json()
+                            self.assertEqual(sync_msg.get("type"), "sync")
+
+                            # Launch Live session over HTTP on TestClient's event loop
+                            start_res = http.post("/api/voice/listen", headers=auth)
+                            self.assertEqual(start_res.status_code, 200)
+
+                            # Stream non-zero 16 kHz PCM continuously while Turn 1 speaks + interrupts
+                            pcm_chunk = b"\x2a\x03" * 320  # 640 B (non-zero 20 ms human speech frame)
+                            received_msgs: list[Any] = []
+                            ws.send_json({"type": "metrics", "aec_route": "webrtc_loopback", "speaking": True, "mic_rms": 180.5})
+
+                            deadline = time.monotonic() + 5.0
+                            saw_flush = False
+                            saw_epoch1_audio = False
+                            while time.monotonic() < deadline and not (saw_flush and saw_epoch1_audio):
+                                ws.send_bytes(pcm_chunk)
+                                raw = ws.receive()
+                                if "text" in raw and raw["text"]:
+                                    msg = json.loads(raw["text"])
+                                    received_msgs.append(msg)
+                                    if msg.get("type") == "flush" and (msg.get("epoch") or 0) >= 1:
+                                        saw_flush = True
+                                elif "bytes" in raw and raw["bytes"]:
+                                    b = raw["bytes"]
+                                    received_msgs.append(("bytes", len(b)))
+                                    if len(b) > 8:
+                                        ep = int.from_bytes(b[:4], "little")
+                                        if ep >= 1:
+                                            saw_epoch1_audio = True
+
+                            self.assertTrue(saw_flush, f"Expected immediate flush frame, got {received_msgs}")
+                            self.assertTrue(saw_epoch1_audio, f"Expected epoch >= 1 binary PCM frame, got {received_msgs}")
+
+                            # Let Turn 2 complete save_turn cleanly, then assert barged cleared BEFORE stopping
+                            for _ in range(30):
+                                if any("Yes, loud and clear, sir." in r for _u, r in saved_turns):
+                                    break
+                                time.sleep(0.05)
+
+                            self.assertFalse(svc.live.fsm.barged)
+                            stop_res = http.post("/api/voice/stop", headers=auth)
+                            self.assertEqual(stop_res.status_code, 200)
+            finally:
+                voice_trace.close_trace_handlers()
+
+        # Upstream audio was never masked with zeros while SPEAKING / opening
+        self.assertTrue(any(any(chunk) for chunk in sent_to_gemini), "Continuous AEC3 PCM must reach Gemini without mute gate")
+        self.assertTrue(
+            any("Hello, Jarvis. Am I audible?" in u and "Yes, loud and clear, sir." in r for u, r in saved_turns),
+            f"Expected post-interrupt reply saved cleanly, got {saved_turns}",
+        )
+
+    def test_no_unprompted_system_status_on_filler_and_explicit_ram_query_succeeds(self) -> None:
+        from jarvis_common import voice_trace
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                app, svc = _make_backend_app(td)
+                called: list[str] = []
+
+                async def fake_call(action: str, _args=None, timeout: float = 20.0):
+                    called.append(action)
+                    if action == "system_status":
+                        return {"ok": True, "memory": {"used_percent": 83.4}, "cpu_percent": 22.0, "flags": []}
+                    if action == "voice_status":
+                        return {"piper": False, "missing": ["piper"]}
+                    return {}
+
+                svc.bridge.call = fake_call  # type: ignore[assignment]
+                svc.bridge.attach(mock.Mock(), {"version": "test"})  # mark bridge connected
+                svc.settings.update_profile({"proactive_alerts": True, "voice_enabled": True, "startup_briefing": True})
+                try:
+                    # 1. Startup briefing suppresses follow-up RAM monitor warnings and instructs Gemini not to repeat metrics
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                        res = await client.post("/api/briefing")
+                        self.assertEqual(res.status_code, 200)
+                    instr = svc.live.build_system_instruction()
+                    self.assertIn("Never call system_status or volunteer CPU, RAM/memory", instr)
+
+                    # Monitor threshold checks across 89% -> 83% while Live active inject nothing and raise no alerts
+                    for i in range(8):
+                        self.assertEqual(svc.monitor.evaluate({"ram_percent": 89.0}, now=100 + i * 30), [])
+                    self.assertEqual(svc.monitor.evaluate({"ram_percent": 83.0}, now=400), [])
+
+                    # 2. Filler utterances like "Okay." or "Ah, okay, okay, okay, okay." must block unprompted system_status
+                    called.clear()
+                    for phrase in ("Okay.", "Ah, okay, okay, okay, okay.", "Nothing.", ""):
+                        svc.live.fsm.note_user_transcript(phrase)
+                        svc.live.heard = phrase
+                        blk = await svc.live.run_tool("system_status", {})
+                        self.assertTrue(blk.get("blocked"), f"Expected block for {phrase!r}, got {blk}")
+                        self.assertEqual(blk.get("reason"), "ungrounded_system_status")
+                    self.assertEqual(called, [])
+
+                    # 3. Explicit user question "What is my RAM usage?" still succeeds cleanly
+                    svc.live.fsm.note_user_transcript("What is my RAM usage?")
+                    svc.live.heard = "What is my RAM usage?"
+                    ok_res = await svc.live.run_tool("system_status", {})
+                    self.assertTrue(ok_res.get("ok"), f"Expected explicit RAM query to run, got {ok_res}")
+                    self.assertEqual(called, ["system_status"])
+                finally:
+                    svc.bridge.detach(svc.bridge.ws)  # type: ignore[arg-type]
+                    svc.db.close()
+                    voice_trace.close_trace_handlers()
+
+        asyncio.run(_run())
+
+    def test_restart_after_end_call_resets_epoch_and_preserves_playback(self) -> None:
+        from starlette.testclient import TestClient
+        from jarvis_common import voice_trace
+        from jarvis_backend.main import create_app
+
+        session_num = 0
+        saved_turns: list[tuple[str, str]] = []
+
+        class _SessionOne:
+            async def send_realtime_input(self, audio=None, text=None) -> None:
+                return None
+
+            async def send_tool_response(self, **_) -> None:
+                return None
+
+            async def receive(self):
+                yield _audio_msg(4800)
+                yield _content(output_transcription=types.Transcription(text="Session one greeting."))
+                await asyncio.sleep(3600)
+
+        class _SessionTwo:
+            async def send_realtime_input(self, audio=None, text=None) -> None:
+                return None
+
+            async def send_tool_response(self, **_) -> None:
+                return None
+
+            async def receive(self):
+                yield _content(input_transcription=types.Transcription(text="What is my RAM usage?"))
+                yield _audio_msg(4800)
+                yield _content(output_transcription=types.Transcription(text="Your RAM usage is 85%, sir."))
+                yield _content(turn_complete=True)
+                await asyncio.sleep(3600)
+
+        def _connect(model: str, config: object):
+            nonlocal session_num
+            session_num += 1
+            sess = _SessionOne() if session_num == 1 else _SessionTwo()
+
+            class _CM:
+                async def __aenter__(self):
+                    return sess
+
+                async def __aexit__(self, *a):
+                    return None
+
+            return _CM()
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict("os.environ", {"JARVIS_DATA_DIR": td}):
+            try:
+                app = create_app(port=8765, token="test-web-restart-tok")
+                svc = app.state.services
+                svc.settings.set_api_key("gemini", "AIzaDirectWebRestartKey")
+                svc.live.save_turn = lambda _c, u, r, _l=None: (saved_turns.append((u, r)) or "conv-web-restart")
+
+                client = pytypes.SimpleNamespace(
+                    aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=_connect)),
+                    models=pytypes.SimpleNamespace(list=lambda: []),
+                )
+
+                with mock.patch("google.genai.Client", return_value=client):
+                    with TestClient(app) as http:
+                        auth = {"Authorization": "Bearer test-web-restart-tok"}
+
+                        # Session 1: start -> barge (bumps epoch >= 1) -> End Call (stop)
+                        t1 = http.post("/api/voice/audio-ticket", headers=auth).json()["ticket"]
+                        with http.websocket_connect("/ws/voice-audio", subprotocols=["jarvis-audio", t1]) as ws1:
+                            ws1.send_json({"type": "ready", "aec_route": "webrtc_loopback", "sample_rate": 48000})
+                            _ = ws1.receive_json()
+                            self.assertEqual(http.post("/api/voice/listen", headers=auth).status_code, 200)
+                            deadline = time.monotonic() + 3.0
+                            while time.monotonic() < deadline and svc.live.turns == 0:
+                                raw = ws1.receive()
+                                if "bytes" in raw and raw["bytes"]:
+                                    break
+                            self.assertEqual(http.post("/api/voice/barge", headers=auth).status_code, 200)
+                            self.assertEqual(http.post("/api/voice/stop", headers=auth).status_code, 200)
+                            for _ in range(40):
+                                if not svc.live.active:
+                                    break
+                                time.sleep(0.025)
+                        self.assertGreaterEqual(svc.live.fsm.epoch, 1)
+
+                        # Session 2: attach WebView2 audio BEFORE /api/voice/listen starts Session 2
+                        # (matches live logs where WS attach precedes live.start() by milliseconds).
+                        t2 = http.post("/api/voice/audio-ticket", headers=auth).json()["ticket"]
+                        with http.websocket_connect("/ws/voice-audio", subprotocols=["jarvis-audio", t2]) as ws2:
+                            ws2.send_json({"type": "ready", "aec_route": "webrtc_loopback", "sample_rate": 48000})
+                            attach_sync = ws2.receive_json()
+                            self.assertEqual(attach_sync.get("type"), "sync")
+                            self.assertEqual(attach_sync.get("epoch"), 0)
+                            self.assertTrue(attach_sync.get("reset"), f"Pre-start attach must reset worklet minEpoch: {attach_sync}")
+
+                            self.assertEqual(http.post("/api/voice/listen", headers=auth).status_code, 200)
+                            saw_ready_reset_sync = False
+                            saw_epoch0_audio = False
+                            saw_unexpected_stop = False
+                            deadline = time.monotonic() + 5.0
+                            while time.monotonic() < deadline and not (saw_ready_reset_sync and saw_epoch0_audio):
+                                ws2.send_bytes(b"\x10\x02" * 320)
+                                raw = ws2.receive()
+                                if "text" in raw and raw["text"]:
+                                    msg = json.loads(raw["text"])
+                                    if msg.get("type") == "sync" and msg.get("reason") == "session_ready":
+                                        saw_ready_reset_sync = (msg.get("epoch") == 0 and bool(msg.get("reset")))
+                                    elif msg.get("type") == "stop":
+                                        saw_unexpected_stop = True
+                                elif "bytes" in raw and raw["bytes"]:
+                                    b = raw["bytes"]
+                                    if len(b) > 8 and int.from_bytes(b[:4], "little") == 0:
+                                        saw_epoch0_audio = True
+
+                            self.assertFalse(saw_unexpected_stop, "Previous session cleanup must never stop Session 2 WS")
+                            self.assertTrue(saw_ready_reset_sync, "Session 2 ready sync must reset minEpoch to 0")
+                            self.assertTrue(saw_epoch0_audio, "Session 2 outbound PCM must arrive at epoch=0")
+                            ws2.send_json({
+                                "type": "metrics",
+                                "aec_route": "webrtc_loopback",
+                                "speaking": False,
+                                "mic_rms": 90.0,
+                                "ctx_state": "running",
+                                "sink_paused": False,
+                                "ice_state": "connected",
+                                "rx_audio_bytes": 4800,
+                                "dropped_audio_packets": 0,
+                            })
+                            ws2.send_json({"type": "sink_error", "reason": "ice_disconnected", "aec_route": "audio_element_fallback"})
+                            self.assertEqual(http.post("/api/voice/stop", headers=auth).status_code, 200)
+
+                trace_path = Path(td) / "logs" / "backend-voice-trace.jsonl"
+                lines = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertTrue(any(e.get("stage") == "web_audio_sink_error" for e in lines))
+                self.assertTrue(
+                    any(e.get("stage") == "web_audio_metrics" and e.get("data", {}).get("rx_audio_bytes") == 4800 for e in lines),
+                )
+            finally:
+                voice_trace.close_trace_handlers()
+
+    def test_speaker_sink_missing_logs_trace_and_emits_audio_warning(self) -> None:
+        from jarvis_common import voice_trace
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td, mock.patch.dict("os.environ", {"JARVIS_DATA_DIR": td}):
+                try:
+                    emitted: list[dict] = []
+                    pushed_agent: list[dict] = []
+
+                    class _Sess:
+                        async def send_realtime_input(self, **_kw) -> None:
+                            return None
+
+                        async def send_tool_response(self, **_kw) -> None:
+                            return None
+
+                        async def receive(self):
+                            yield _audio_msg(4800)
+                            yield _audio_msg(4800)
+                            yield _content(output_transcription=types.Transcription(text="Your RAM usage is 85%."))
+                            yield _content(turn_complete=True)
+                            await asyncio.sleep(3600)
+
+                    class _CM:
+                        async def __aenter__(self):
+                            return _Sess()
+
+                        async def __aexit__(self, *a):
+                            return None
+
+                    client = pytypes.SimpleNamespace(
+                        aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=lambda model, config: _CM())),
+                        models=pytypes.SimpleNamespace(list=lambda: []),
+                    )
+
+                    async def _push(msg: dict) -> None:
+                        pushed_agent.append(msg)
+
+                    async def _call(_action: str, _args=None, timeout: float = 10.0):
+                        return {"ok": True}
+
+                    lv = live.LiveVoice(
+                        api_key=lambda: "AIzaSinkMissingTest",
+                        push_agent=_push,
+                        call_agent=_call,
+                        emit=emitted.append,
+                        system_prompt=lambda: "Prompt",
+                        tools=[],
+                        run_tool=lambda *_a, **_kw: asyncio.sleep(0, result={}),
+                        save_turn=lambda _c, _u, _r, _l=None: "conv-missing",
+                        has_agent_sink=lambda: False,
+                    )
+                    with mock.patch("google.genai.Client", return_value=client):
+                        await lv.start("mic", wait=True)
+                        for _ in range(40):
+                            if lv.turns >= 1:
+                                break
+                            await asyncio.sleep(0.025)
+                        await lv.stop()
+                        if lv._task:
+                            await lv._task
+
+                    self.assertEqual([m for m in pushed_agent if m.get("type") == "speaker"], [])
+                    warnings = [e for e in emitted if e.get("event") == "audio_warning"]
+                    self.assertEqual(len(warnings), 1, f"Expected single audio_warning for missing sink turn, got {warnings}")
+                    trace_path = Path(td) / "logs" / "backend-voice-trace.jsonl"
+                    events = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                    missing_traces = [e for e in events if e.get("stage") == "speaker_sink_missing"]
+                    self.assertEqual(len(missing_traces), 1, f"Expected single speaker_sink_missing trace, got {missing_traces}")
+                finally:
+                    voice_trace.close_trace_handlers()
+
+        asyncio.run(_run())
+
+    def test_startup_briefing_burst_and_mid_attach_sync_order(self) -> None:
+        from jarvis_common import voice_trace
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td, mock.patch.dict("os.environ", {"JARVIS_DATA_DIR": td}):
+                try:
+                    sent_ws_frames: list[tuple[str, object]] = []
+                    pushed_agent: list[dict] = []
+                    live_mic_calls: list[dict] = []
+                    ready_to_stream = asyncio.Event()
+
+                    class _FakeWS:
+                        async def send_json(self, data: dict) -> None:
+                            sent_ws_frames.append(("json", dict(data)))
+
+                        async def send_bytes(self, data: bytes) -> None:
+                            sent_ws_frames.append(("bytes", len(data) - 8))
+
+                    class _BurstSession:
+                        async def send_realtime_input(self, **_kw) -> None:
+                            return None
+
+                        async def send_tool_response(self, **_kw) -> None:
+                            return None
+
+                        async def receive(self):
+                            # Wait until fake WS attaches mid-handshake, then burst 16s (768,000 B) fast.
+                            await ready_to_stream.wait()
+                            # Tiny 2-byte first chunk just like live Gemini trace + 16 x 48,000 B burst
+                            yield _audio_msg(2)
+                            for _ in range(16):
+                                yield _audio_msg(48000)
+                            yield _content(output_transcription=types.Transcription(text="Good morning, sir. All 16 seconds delivered."))
+                            yield _content(turn_complete=True)
+                            await asyncio.sleep(3600)
+
+                    class _CM:
+                        async def __aenter__(self):
+                            return _BurstSession()
+
+                        async def __aexit__(self, *a):
+                            return None
+
+                    client = pytypes.SimpleNamespace(
+                        aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=lambda model, config: _CM())),
+                        models=pytypes.SimpleNamespace(list=lambda: []),
+                    )
+
+                    async def _push(msg: dict) -> None:
+                        pushed_agent.append(msg)
+
+                    async def _call(action: str, args=None, timeout: float = 10.0):
+                        if action == "live_mic":
+                            live_mic_calls.append(dict(args or {}))
+                            if args and args.get("on") is False:
+                                # Simulate 200ms agent round-trip while Turn 1 burst begins
+                                ready_to_stream.set()
+                                await asyncio.sleep(0.2)
+                        return {"ok": True}
+
+                    lv = live.LiveVoice(
+                        api_key=lambda: "AIzaBriefingBurstTest",
+                        push_agent=_push,
+                        call_agent=_call,
+                        emit=lambda _e: None,
+                        system_prompt=lambda: "Prompt",
+                        tools=[],
+                        run_tool=lambda *_a, **_kw: asyncio.sleep(0, result={}),
+                        save_turn=lambda _c, _u, _r, _l=None: "conv-burst",
+                        has_agent_sink=lambda: True,
+                    )
+                    with mock.patch("google.genai.Client", return_value=client):
+                        await lv.start("briefing", opening="Deliver briefing.", label="Start-up briefing", wait=True)
+                        fake_ws = _FakeWS()
+                        await lv.attach_web_audio(fake_ws, {"aec_route": "webrtc_loopback", "sample_rate": 48000})
+                        for _ in range(80):
+                            if lv.turns >= 1:
+                                break
+                            await asyncio.sleep(0.025)
+                        await lv.stop()
+                        if lv._task:
+                            await lv._task
+
+                    # 1. First message sent on attached WS MUST be attach sync BEFORE any PCM bytes,
+                    #    and MUST have reset=False because run_active is already true!
+                    self.assertGreater(len(sent_ws_frames), 2)
+                    first_kind, first_payload = sent_ws_frames[0]
+                    self.assertEqual(first_kind, "json")
+                    assert isinstance(first_payload, dict)
+                    self.assertEqual(first_payload.get("type"), "sync")
+                    self.assertFalse(first_payload.get("reset"), f"Active-session attach must NOT wipe Turn 1 buffer: {first_payload}")
+
+                    # No sync with reset=True ever arrived after outbound PCM started
+                    seen_audio = False
+                    total_pcm_bytes = 0
+                    for kind, payload in sent_ws_frames:
+                        if kind == "bytes":
+                            seen_audio = True
+                            total_pcm_bytes += int(payload)  # type: ignore[arg-type]
+                        elif kind == "json" and isinstance(payload, dict) and payload.get("type") == "sync" and seen_audio:
+                            self.assertFalse(payload.get("reset"), f"Post-audio sync must never reset queue: {payload}")
+
+                    # All 2 + 16 * 48,000 = 768,002 bytes delivered over WS without losing a chunk to agent fallback
+                    self.assertEqual(total_pcm_bytes, 768002)
+                finally:
+                    voice_trace.close_trace_handlers()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

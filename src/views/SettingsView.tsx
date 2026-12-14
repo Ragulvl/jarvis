@@ -5,7 +5,7 @@ import BackupCard from "./BackupCard";
 import DeveloperCard from "./DeveloperCard";
 import { LANGS, setLang, t as tr } from "../i18n";
 import { THEMES, setTheme, useTheme } from "../theme";
-import { ApiError, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, enrollVoice, forgetVoice, getModels, getProviders, getSettings, getVoice, getVoiceDevices, kiroConnect, kiroDisconnect, kiroStatus, putSettings, setVoice, setVoiceMode, startGateway } from "../api";
+import { ApiError, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, enrollVoice, forgetVoice, getModels, getProviders, getSettings, getVoice, getVoiceDevices, kiroConnect, kiroDisconnect, kiroStatus, putSettings, setVoice, setVoiceMode, startGateway, testEmail } from "../api";
 import { MicIcon, RefreshIcon, StarIcon, WaveformIcon } from "../components/Icons";
 import type { Connection } from "../shell";
 
@@ -21,7 +21,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "system", label: "System" },
 ];
 const TAB_KEY = "jarvis.settingsTab";
-type Section = "provider" | "model" | "profile" | "voice";
+type Section = "provider" | "model" | "profile" | "voice" | "email";
 
 export default function SettingsView({ conn, onChanged }: { conn: Connection | null; onChanged: () => void }) {
   const [s, setS] = useState<Settings | null>(null);
@@ -31,10 +31,13 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const [baseUrl, setBaseUrl] = useState("");
   const [name, setName] = useState("");
   const [address, setAddress] = useState("");
+  const [gmailAddress, setGmailAddress] = useState("");
+  const [gmailPassword, setGmailPassword] = useState("");
+  const [emailBusy, setEmailBusy] = useState(false);
   const [models, setModels] = useState<{ chat: ModelInfo[]; embed: ModelInfo[] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
-  const [notes, setNotes] = useState<Record<Section, Note>>({ provider: null, model: null, profile: null, voice: null });
+  const [notes, setNotes] = useState<Record<Section, Note>>({ provider: null, model: null, profile: null, voice: null, email: null });
   const [voice, setVoiceStatus] = useState<VoiceStatus | null>(null);
   const [devices, setDevices] = useState<VoiceDevices | null>(null);
   const [voiceBusy, setVoiceBusy] = useState(false);
@@ -70,6 +73,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
       setName(fresh.user_name);
       setAddress(fresh.address);
       setBaseUrl(fresh.base_url);
+      setGmailAddress(fresh.gmail_address ?? "");
       if (fresh.ready) {
         setLoadingModels(true);
         try {
@@ -310,6 +314,96 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
               </button>
             </div>
             <Note k="profile" />
+          </section>
+          <section className="card">
+            <div className="card-head">
+              <h2>Email (Gmail)</h2>
+              <span className={`badge ${s.gmail_address && s.has_gmail_app_password ? "ok" : ""}`}>
+                {s.gmail_address && s.has_gmail_app_password ? "Configured" : "Optional"}
+              </span>
+            </div>
+            <p className="dim small">
+              Send directly over Gmail SMTP and verify Sent mail via IMAP using a 16-character Google App Password (encrypted with Windows DPAPI). Without it, JARVIS opens a single pre-filled Gmail draft in your browser instead of sending.
+            </p>
+            <div className="grid2">
+              <label>
+                <span>Gmail address</span>
+                <input
+                  type="email"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="you@gmail.com"
+                  value={gmailAddress}
+                  onChange={(e) => setGmailAddress(e.target.value)}
+                />
+              </label>
+              <label>
+                <span>Google App Password</span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={s.has_gmail_app_password ? `Saved (${s.gmail_app_password_hint || "••••"}). Paste to replace.` : "16-character App Password"}
+                  value={gmailPassword}
+                  onChange={(e) => setGmailPassword(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="field-row">
+              <button
+                disabled={busy || emailBusy || (!gmailAddress.trim() && !s.gmail_address)}
+                onClick={async () => {
+                  const update: SettingsUpdate = { gmail_address: gmailAddress.trim() };
+                  if (gmailPassword.trim()) update.gmail_app_password = gmailPassword.trim();
+                  await save("email", update, "Saved Gmail settings.");
+                  setGmailPassword("");
+                }}
+              >
+                SAVE
+              </button>
+              <button
+                className="ghost"
+                disabled={busy || emailBusy || (!gmailAddress.trim() && !s.gmail_address)}
+                onClick={async () => {
+                  if (!conn) return;
+                  setEmailBusy(true);
+                  note("email", null);
+                  try {
+                    const res = await testEmail(conn, {
+                      gmail_address: gmailAddress.trim() || undefined,
+                      gmail_app_password: gmailPassword.trim() || undefined,
+                    });
+                    if (res.ok) {
+                      note("email", {
+                        tone: "ok",
+                        text: `Connected to ${res.address} (SMTP & IMAP${res.sent_folder ? ` · ${res.sent_folder}` : ""}).`,
+                      });
+                    } else {
+                      note("email", { tone: "bad", text: res.error || "Gmail connection test failed." });
+                    }
+                  } catch (e) {
+                    note("email", { tone: "bad", text: e instanceof ApiError ? e.message : String(e) });
+                  } finally {
+                    setEmailBusy(false);
+                  }
+                }}
+              >
+                {emailBusy ? "Testing…" : "Test connection"}
+              </button>
+              {s.has_gmail_app_password && (
+                <button
+                  className="ghost"
+                  disabled={busy || emailBusy}
+                  onClick={async () => {
+                    await save("email", { gmail_app_password: "" }, "Cleared saved Gmail App Password.");
+                    setGmailPassword("");
+                  }}
+                >
+                  Clear password
+                </button>
+              )}
+            </div>
+            <Note k="email" />
           </section>
           </>
         )}

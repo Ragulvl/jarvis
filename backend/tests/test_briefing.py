@@ -30,7 +30,7 @@ class Facts(unittest.TestCase):
     def test_agent_offline(self):
         text = briefing.facts(None, [], [], None, None, NOW)
         self.assertIn("agent is not connected", text)
-        self.assertIn("No pending reminders", text)
+        self.assertNotIn("No pending reminders", text)
 
     def test_quota_out(self):
         quota = {"models": [{"model": "gemini-3.8-flash", "used": 40, "state": "out"}, {"model": "lite", "used": 2, "state": "ready"}]}
@@ -61,10 +61,12 @@ class Spoken(unittest.TestCase):
             "top_cpu": [
                 {"name": "msedge.exe", "cpu_percent": 11.4},
                 {"name": "msedgewebview2.exe", "cpu_percent": 7.8},
+                {"name": "JARVIS UI (WebView2)", "cpu_percent": 6.1},
                 {"name": "chrome.exe", "cpu_percent": 4.5},
             ],
             "top_memory": [
                 {"name": "msedgewebview2.exe", "memory_mb": 850},
+                {"name": "JARVIS UI (WebView2)", "memory_mb": 720},
                 {"name": "msedge.exe", "memory_mb": 420},
                 {"name": "chrome.exe", "memory_mb": 310},
             ],
@@ -74,6 +76,7 @@ class Spoken(unittest.TestCase):
         body = prompt.split("\n\n", 1)[1]
         self.assertNotIn("msedge", body.lower())
         self.assertNotIn("webview2", body.lower())
+        self.assertNotIn("jarvis ui", body.lower())
         self.assertIn("chrome.exe 4.5%", body)
 
         spoken_text = briefing.spoken(bg_status, [], "sir", NOW)

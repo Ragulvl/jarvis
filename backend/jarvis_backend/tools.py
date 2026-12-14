@@ -57,7 +57,9 @@ TOOLS: list[ToolSpec] = [
              "or hwnd/only_jarvis_opened/latest.",
              obj({"browser": S, "title": S, "tab": S, "url": S, "hwnd": I, "only_jarvis_opened": B, "latest": B}, []),
              risk="confirm", agent_action="close_tab", label="Close tab {title}"),
-    ToolSpec("open_url", "Open a web address in the default browser, or in a specific browser (chrome, edge, firefox, brave, opera). "
+    ToolSpec("open_url", "Open a web address in the user's real, signed-in visible desktop browser (or chrome, edge, firefox, brave, opera) "
+             "and focus the browser window so it appears on screen. Always use open_url (NEVER web_open/web_navigate/web_read) for "
+             "signed-in personal accounts such as Google Account, myaccount.google.com/apppasswords, Gmail settings, or banking. "
              "By default (reuse_existing=true), checks existing desktop browser windows/tabs and focuses a matching open tab instead of "
              "opening a duplicate; pass new_tab=true to force opening a fresh tab.",
              obj({"url": S, "browser": S, "reuse_existing": B, "new_tab": B}, ["url"]), agent_action="open_url", label="Opening {url}"),
@@ -89,12 +91,18 @@ TOOLS: list[ToolSpec] = [
              obj(), agent_action="web_show", timeout=30, label="Showing the browser"),
     ToolSpec("hide_browser", "Hide JARVIS's browser panel again; work in it continues in the background.",
              obj(), agent_action="web_hide", label="Hiding the browser"),
-    ToolSpec("web_open", "Open a page in JARVIS's background browser (hidden; the user does not see it unless they ask), e.g. a store's search URL: https://www.amazon.in/s?k=..., "
-             "https://www.flipkart.com/search?q=..., https://www.swiggy.com/search?query=..., https://www.zomato.com, https://www.dominos.co.in. "
+    ToolSpec("web_open", "Open a page in JARVIS's separate, unsigned background Playwright browser (hidden; the user does not see it unless they ask), "
+             "e.g. a store's search URL: https://www.amazon.in/s?k=..., https://www.flipkart.com/search?q=..., "
+             "https://www.swiggy.com/search?query=..., https://www.zomato.com, https://www.dominos.co.in. "
              "Reuses an already-open matching background tab by default (reuse_existing=true) unless new_tab=true. "
-             "Use this (not open_url) when the user wants something bought or ordered.",
+             "Use for shopping/automation — NEVER for Google Account, myaccount.google.com, or personal signed-in pages (use open_url instead).",
              obj({"url": S, "reuse_existing": B, "new_tab": B}, ["url"]), agent_action="web_open", timeout=45, label="Opening {url}"),
-    ToolSpec("web_read", "Read the background browser's current page: title, some text, and numbered controls (links, buttons, inputs). "
+    ToolSpec("web_navigate", "Navigate JARVIS's separate background browser tab to a specific URL (never reloads about:blank; do not use for Google Account / signed-in user pages, use open_url instead).",
+             obj({"url": S}, ["url"]), agent_action="web_navigate", timeout=45, label="Navigating to {url}"),
+    ToolSpec("web_reload", "Reload JARVIS's current background browser tab when it is already on a real page (if on about:blank and url is given, navigates there instead of reloading about:blank).",
+             obj({"url": S}), agent_action="web_reload", timeout=45, label="Reloading page"),
+    ToolSpec("web_read", "Read JARVIS's separate, unsigned background browser's current page: title, some text, and numbered controls (links, buttons, inputs). "
+             "Note: a sign-in prompt here only reflects JARVIS's background browser, not the user's real Chrome session. "
              "Pass find to list only controls whose label contains it (e.g. 'add to cart'); offset pages through more controls.",
              obj({"find": S, "offset": I}), agent_action="web_read", timeout=30, label="Reading the page"),
     ToolSpec("web_click", "Click control n from the last web_read (numbers change after every read). Paying or placing the order is "
@@ -198,6 +206,11 @@ TOOLS: list[ToolSpec] = [
              obj({"query": S, "limit": I}), agent_action="gmail_list", timeout=60, label="Checking Gmail"),
     ToolSpec("gmail_open", "Open and read email n from the last gmail_list: the newest messages of the thread, with attachment names.",
              obj({"n": I}, ["n"]), agent_action="gmail_open", timeout=40, label="Reading an email"),
+    ToolSpec("send_email", "Send an email. When Gmail SMTP is configured in Settings -> Email, sends directly over SMTP and returns sent=true only after verified server acceptance (never opens Outlook or background browser). Otherwise, if Gmail was asked, opens ONE pre-filled Gmail compose draft in the user's real browser and returns sent=false with status='draft_opened_in_browser' and needs_user_click_send=true. Never claim an email was sent unless sent=true.",
+             obj({"to": S, "subject": S, "body": S, "provider": S}, ["to", "subject", "body"]),
+             risk="confirm", timeout=30, label="Send email to {to}"),
+    ToolSpec("check_sent_email", "List recently sent emails directly from the user's real Gmail Sent folder over IMAP (when configured in Settings -> Email), returning recipient, subject, date, and message_id cleanly without browser scraping.",
+             obj({"limit": I}), timeout=25, label="Checking Sent emails"),
     ToolSpec("whatsapp_chats", "List the user's recent WhatsApp chats (name, last message, time, unread count) from WhatsApp Web; "
              "unread_only=true for just the unread ones.",
              obj({"unread_only": B, "limit": I}), agent_action="whatsapp_chats", timeout=120, label="Checking WhatsApp"),
@@ -209,6 +222,8 @@ TOOLS: list[ToolSpec] = [
              risk="confirm", agent_action="move_path", label="Move {source} to {destination}"),
     ToolSpec("delete_path", "Move a file or folder to the Recycle Bin (recoverable).", obj({"path": S}, ["path"]),
              risk="confirm", agent_action="delete_path", label="Delete {path} (to Recycle Bin)"),
+    ToolSpec("empty_recycle_bin", "Permanently empty the Windows Recycle Bin and verify remaining item count == 0 via SHQueryRecycleBinW.",
+             obj(), risk="danger", agent_action="empty_recycle_bin", timeout=30, label="Empty Recycle Bin"),
     ToolSpec("organize_folder", "Sort loose files in a folder into category subfolders (Images, Documents, Videos, Audio, Archives, Installers, Code, Other). Call with dry_run=true first to preview, then dry_run=false to do it.",
              obj({"path": S, "dry_run": B}, ["path", "dry_run"]), risk="confirm", agent_action="organize_folder", label="Organize {path}"),
     # Full control, like a developer at their own terminal: commands, files, processes.
@@ -369,7 +384,7 @@ STEPWISE_TOOLS = frozenset({"set_plan", "press_keys", "type_text", "volume", "me
                             "click_text", "window_control", "close_tab", "screen_drag", "wait_for_window", "type_into"})
 # Read-only looks whose answer can change after other actions.
 OBSERVE_TOOLS = frozenset({"look_at_screen", "system_status", "clipboard_get", "list_folder", "find_files", "list_reminders", "web_read",
-                           "gmail_list", "gmail_open", "whatsapp_chats", "whatsapp_read", "find_apis", "call_api",
+                           "gmail_list", "gmail_open", "check_sent_email", "whatsapp_chats", "whatsapp_read", "find_apis", "call_api",
                            "read_file", "list_processes", "run_command", "find_controls", "read_window", "list_windows",
                            "hardware_info", "recent_files", "recent_downloads", "calendar_events", "calendar_free_time",
                            "read_document", "stored_files", "read_webpage"})

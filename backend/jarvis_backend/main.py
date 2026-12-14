@@ -105,6 +105,7 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
                         monitor=Monitor(bridge, settings), tasks=Tasks(db), skills=Skills(db),
                         connectors=Connectors(settings), token=token,
                         automations=Automations(db), calendar=Calendar(db, settings, bridge))
+    services.monitor.busy = lambda: bool(services.live and services.live.active)
     services.plugins = Plugins(db, services.skills, settings)
     services.heartbeat = Heartbeat(settings, db, away=lambda: bool(services.initiative and services.initiative.state == "away"),
                                    busy=lambda: bool(services.live and services.live.active) or services.tasks.current is not None)
@@ -399,6 +400,167 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
             log.info("agent disconnected")
         finally:
             bridge.detach(ws)
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @app.websocket("/ws/voice-audio")
+    async def voice_audio_socket(ws: WebSocket) -> None:
+        supplied = (ws.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+        bearer_ok = bool(supplied and hmac.compare_digest(supplied, token))
+        proto_header = ws.headers.get("sec-websocket-protocol") or ""
+        protos = [p.strip() for p in proto_header.split(",") if p.strip()]
+        ticket_ok = (
+            len(protos) >= 2
+            and protos[0] == "jarvis-audio"
+            and services.consume_audio_ticket(protos[1])
+        )
+        if not (bearer_ok or ticket_ok):
+            await ws.close(code=4401)
+            return
+        if ticket_ok:
+            await ws.accept(subprotocol="jarvis-audio")
+        else:
+            await ws.accept()
+        detach_reason = "ws_closed"
+        ping_stop = asyncio.Event()
+
+        async def _ws_heartbeat() -> None:
+            while not ping_stop.is_set():
+                try:
+                    await asyncio.wait_for(ping_stop.wait(), timeout=5.0)
+                    break
+                except asyncio.TimeoutError:
+                    try:
+                        await ws.send_json({"type": "ping", "ts": time.monotonic()})
+                    except Exception:  # noqa: BLE001
+                        break
+
+        hb_task = asyncio.create_task(_ws_heartbeat())
+        try:
+            while True:
+                raw = await ws.receive()
+                if raw.get("type") == "websocket.disconnect":
+                    code = raw.get("code")
+                    detach_reason = f"ws_disconnect_{code}" if code is not None else "ws_disconnect"
+                    break
+                pcm = raw.get("bytes")
+                if pcm:
+                    if services.live and services.live.active:
+                        services.live.feed_pcm(pcm)
+                    continue
+                txt = raw.get("text")
+                if not txt:
+                    continue
+                try:
+                    msg = json.loads(txt)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                kind = msg.get("type")
+                if kind == "ready":
+                    if services.live:
+                        await services.live.attach_web_audio(ws, msg)
+                elif kind == "ping":
+                    try:
+                        await ws.send_json({"type": "pong", "ts": msg.get("ts")})
+                    except Exception:  # noqa: BLE001
+                        break
+                elif kind == "pong":
+                    continue
+                elif kind == "metrics":
+                    live_svc = services.live
+                    if live_svc:
+                        live_svc.note_web_metrics(msg)
+                    voice_trace.trace_event(
+                        "backend",
+                        "web_audio_metrics",
+                        session_id=live_svc.fsm.session_id if live_svc else "",
+                        turn_id=live_svc.fsm.turn_id if live_svc else 0,
+                        epoch=live_svc.fsm.epoch if live_svc else 0,
+                        fsm_state=live_svc.fsm.state.value if live_svc else "IDLE",
+                        data={
+                            "aec_route": str(msg.get("aec_route") or ""),
+                            "speaking": bool(msg.get("speaking")),
+                            "mic_rms": msg.get("mic_rms"),
+                            "peak_rms": msg.get("peak_rms"),
+                            "playback_mic_rms": msg.get("playback_mic_rms"),
+                            "silence_mic_rms": msg.get("silence_mic_rms"),
+                            "frames": msg.get("frames"),
+                            "ctx_state": msg.get("ctx_state"),
+                            "sink_paused": msg.get("sink_paused"),
+                            "ice_state": msg.get("ice_state"),
+                            "rx_audio_bytes": msg.get("rx_audio_bytes"),
+                            "samples_played": msg.get("samples_played"),
+                            "dropped_audio_packets": msg.get("dropped_audio_packets"),
+                            "sink_error": msg.get("sink_error"),
+                        },
+                    )
+                elif kind == "aec_route":
+                    live_svc = services.live
+                    aec_route = str(msg.get("aec_route") or "")[:60]
+                    reason = str(msg.get("reason") or "")[:200]
+                    if live_svc and aec_route:
+                        live_svc.note_web_metrics({"aec_route": aec_route})
+                    voice_trace.trace_event(
+                        "backend",
+                        "web_audio_aec_route",
+                        session_id=live_svc.fsm.session_id if live_svc else "",
+                        turn_id=live_svc.fsm.turn_id if live_svc else 0,
+                        epoch=live_svc.fsm.epoch if live_svc else 0,
+                        fsm_state=live_svc.fsm.state.value if live_svc else "IDLE",
+                        data={"aec_route": aec_route, "reason": reason},
+                    )
+                elif kind == "sink_error":
+                    live_svc = services.live
+                    reason = str(msg.get("reason") or "sink_error")[:200]
+                    aec_route = str(msg.get("aec_route") or "")[:60]
+                    if live_svc and aec_route:
+                        live_svc.note_web_metrics({"aec_route": aec_route, "sink_error": reason})
+                    voice_trace.trace_event(
+                        "backend",
+                        "web_audio_sink_error",
+                        session_id=live_svc.fsm.session_id if live_svc else "",
+                        turn_id=live_svc.fsm.turn_id if live_svc else 0,
+                        epoch=live_svc.fsm.epoch if live_svc else 0,
+                        fsm_state=live_svc.fsm.state.value if live_svc else "IDLE",
+                        data={"reason": reason, "aec_route": aec_route},
+                    )
+                    if live_svc:
+                        live_svc._drop_summary(
+                            layer="local_web_audio",
+                            reason=f"sink_error:{reason}",
+                            turns_completed=live_svc.turns,
+                            consecutive_failures=0,
+                        )
+                        live_svc.emit({
+                            "event": "sink_error",
+                            "session_id": live_svc.fsm.session_id,
+                            "turn_id": live_svc.fsm.turn_id,
+                            "epoch": live_svc.fsm.epoch,
+                            "aec_route": aec_route,
+                            "message": f"Audio playback recovery ({reason})",
+                        })
+                elif kind == "barge":
+                    if services.live and services.live.active:
+                        asyncio.create_task(services.live.barge(source=str(msg.get("source") or "ui_interrupt")))
+                elif kind == "stop":
+                    detach_reason = "client_stop"
+                    break
+        except WebSocketDisconnect as exc:
+            code = getattr(exc, "code", None)
+            detach_reason = f"ws_disconnect_{code}" if code is not None else "ws_disconnect"
+        finally:
+            ping_stop.set()
+            hb_task.cancel()
+            try:
+                await hb_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            if services.live:
+                services.live.detach_web_audio(ws, reason=detach_reason)
             try:
                 await ws.close()
             except Exception:  # noqa: BLE001

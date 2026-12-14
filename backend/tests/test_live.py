@@ -193,7 +193,7 @@ class Continuity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved, [("conv-earlier", "And tomorrow?", "Rain, sir.")])
         self.assertEqual(v.conversation_id, "conv-earlier")
         cfg = connect.configs[0]
-        self.assertEqual(cfg.realtime_input_config.activity_handling, types.ActivityHandling.NO_INTERRUPTION)
+        self.assertEqual(cfg.realtime_input_config.activity_handling, types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS)
 
     async def test_the_briefing_starts_its_own(self) -> None:
         _, saved, _, _ = await self.run_session([content(output_transcription=types.Transcription(text="Good evening.")),
@@ -388,6 +388,112 @@ class EndpointAndFallback(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(start_traces[0]["data"]["api_version"], "v1alpha")
                 raw_dump = str(traces)
                 self.assertNotIn(secret, raw_dump)
+            finally:
+                voice_trace.close_trace_handlers()
+
+    async def test_web_audio_debug_wav_and_attach_metadata(self) -> None:
+        import os
+        import tempfile
+        import wave
+
+        captured_audio: list[bytes] = []
+
+        class _CapSession:
+            async def send_realtime_input(self, audio=None, text=None) -> None:
+                if audio and getattr(audio, "data", None):
+                    captured_audio.append(audio.data)
+
+            async def send_tool_response(self, **_) -> None:
+                pass
+
+            async def receive(self):
+                await asyncio.sleep(0.25)
+                if False:
+                    yield None
+
+        def make_client(**_kw):
+            def connect(model, config):
+                class CM:
+                    async def __aenter__(self_inner):
+                        return _CapSession()
+
+                    async def __aexit__(self_inner, *a):
+                        return None
+
+                return CM()
+
+            return pytypes.SimpleNamespace(
+                aio=pytypes.SimpleNamespace(live=pytypes.SimpleNamespace(connect=connect)),
+                models=pytypes.SimpleNamespace(list=lambda: []),
+            )
+
+        async def noop(*_a, **_k):
+            return {}
+
+        class _FakeWs:
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+
+            async def send_json(self, msg: dict) -> None:
+                self.sent.append(msg)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"JARVIS_DATA_DIR": td, "JARVIS_VOICE_DEBUG_WAV": "1"}
+        ):
+            from jarvis_common import paths as common_paths, voice_trace
+
+            voice_trace.close_trace_handlers()
+            try:
+                v = live.LiveVoice(
+                    api_key=lambda: "AIzaDummyKey",
+                    push_agent=noop,
+                    call_agent=noop,
+                    emit=lambda _e: None,
+                    system_prompt=lambda: "",
+                    tools=[],
+                    run_tool=None,
+                    save_turn=lambda *_a: "conv",
+                )
+                with mock.patch("google.genai.Client", side_effect=make_client), mock.patch.object(live, "IDLE_S", 0.4):
+                    await v.start("button", wait=True)
+                    ws = _FakeWs()
+                    await v.attach_web_audio(
+                        ws,
+                        {
+                            "aec_route": "webrtc_loopback",
+                            "sample_rate": 48000,
+                            "track_sample_rate": 48000,
+                            "track_channel_count": 1,
+                            "device_label": "Default - Microphone Array (Intel SST)",
+                            "echo_cancellation": True,
+                            "noise_suppression": False,
+                            "auto_gain_control": False,
+                        },
+                    )
+                    frame = b"\x01\x02" * 320  # 640 bytes = 20 ms at 16 kHz int16
+                    for _ in range(4):
+                        v.feed_pcm(frame)
+                    await asyncio.sleep(0.15)
+                    await v.stop()
+                    await asyncio.wait_for(v._task, 10)
+
+                wav_path = common_paths.logs_dir() / "debug_gemini_rx_16k.wav"
+                self.assertTrue(wav_path.exists())
+                with wave.open(str(wav_path), "rb") as wf:
+                    self.assertEqual(wf.getnchannels(), 1)
+                    self.assertEqual(wf.getsampwidth(), 2)
+                    self.assertEqual(wf.getframerate(), 16000)
+                    data = wf.readframes(wf.getnframes())
+                self.assertEqual(data, b"".join(captured_audio))
+                self.assertEqual(len(data), 4 * 640)
+
+                traces = voice_trace.read_voice_trace(100)
+                att = [t for t in traces if t["stage"] == "web_audio_attached"]
+                self.assertTrue(att)
+                self.assertEqual(att[0]["data"]["track_sample_rate"], 48000)
+                self.assertEqual(att[0]["data"]["channel_count"], 1)
+                self.assertFalse(att[0]["data"]["noise_suppression"])
+                self.assertFalse(att[0]["data"]["auto_gain_control"])
             finally:
                 voice_trace.close_trace_handlers()
 

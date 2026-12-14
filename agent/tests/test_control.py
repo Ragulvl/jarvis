@@ -110,6 +110,16 @@ class Readings(unittest.TestCase):
         self.assertIsNotNone(s["disk_active_percent"])
         self.assertNotIn("System Idle Process", [p["name"] for p in s["top_cpu"]])
 
+    def test_system_status_does_not_flag_normal_89_percent_ram(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        fake_vm = SimpleNamespace(percent=89.0, used=14 * 1024**3, total=16 * 1024**3)
+        with mock.patch("psutil.virtual_memory", return_value=fake_vm):
+            s = actions.system_status({})
+        self.assertEqual(s["memory"]["used_percent"], 89.0)
+        self.assertFalse(any("Memory" in f for f in s["flags"]), f"89% RAM should not trigger warning flag: {s['flags']}")
+
 
 class GoogleMaps(unittest.TestCase):
     def test_a_result_card_becomes_name_rating_reviews_and_details(self) -> None:

@@ -123,9 +123,9 @@ def system_status(_: dict[str, Any]) -> dict[str, Any]:
         "minutes_left": None if bat.secsleft in (psutil.POWER_TIME_UNLIMITED, psutil.POWER_TIME_UNKNOWN) else round(bat.secsleft / 60),
     }
     flags = []
-    if cpu > 85:
+    if cpu > 90:
         flags.append(f"CPU is high at {cpu:.0f}%.")
-    if vm.percent > 85:
+    if vm.percent >= 96:
         flags.append(f"Memory is high at {vm.percent:.0f}%.")
     flags += [f"Drive {d['drive']} is {d['used_percent']:.0f}% full." for d in disks if d["used_percent"] > 90]
     if battery and battery["percent"] < 20 and not battery["charging"]:
@@ -411,6 +411,8 @@ def close_resolved_windows(
 
     if len(candidates) > 1:
         return {
+            "ok": False,
+            "verified": False,
             "status": "ambiguous",
             "closed": False,
             "name": query_label,
@@ -435,8 +437,11 @@ def close_resolved_windows(
 
     if win.is_window_alive(hwnd):
         return {
+            "ok": False,
+            "verified": False,
             "status": "still_open",
             "closed": False,
+            "still_open": True,
             "name": query_label or target.get("app", ""),
             "window": target.get("title", ""),
             "app": target.get("app", ""),
@@ -444,6 +449,7 @@ def close_resolved_windows(
             "pid": target.get("pid", 0),
             "process_name": target.get("process_name", ""),
             "launched_by_jarvis": bool(target.get("launched_by_jarvis")),
+            "error": f"Window '{target.get('title') or query_label}' stayed open after WM_CLOSE.",
             "note": "The window remained open after WM_CLOSE (it may be asking to save or showing a dialog); process was not force-killed.",
         }
 
@@ -451,8 +457,11 @@ def close_resolved_windows(
     win.TRACKER.prune()
     remaining = [_window_summary(s) for s in siblings if win.is_window_alive(int(s["hwnd"]))]
     return {
+        "ok": True,
+        "verified": True,
         "status": "closed",
         "closed": True,
+        "still_open": False,
         "name": query_label or target.get("app", ""),
         "window": target.get("title", ""),
         "app": target.get("app", ""),
@@ -697,6 +706,22 @@ def _open_url(url: str, browser: str = "") -> str:
     return "default browser"
 
 
+def _matching_browser_windows(windows: list[dict[str, Any]], browser: str = "") -> list[dict[str, Any]]:
+    stems = {"chrome", "msedge", "edge", "firefox", "brave", "opera"}
+    if browser:
+        b = _BROWSERS.get(browser.lower(), browser.lower()).removesuffix(".exe")
+        stems = {"msedge", "edge"} if b in ("msedge", "edge") else {b}
+    out: list[dict[str, Any]] = []
+    for w in windows:
+        if w.get("jarvis"):
+            continue
+        app_stem = str(w.get("app") or "").lower().removesuffix(".exe")
+        proc_stem = str(w.get("process_name") or "").lower().removesuffix(".exe")
+        if app_stem in stems or proc_stem in stems:
+            out.append(w)
+    return out
+
+
 def _open_url_with_reuse(url: str, browser: str = "", *, reuse_existing: bool = True, new_tab: bool = False) -> dict[str, Any]:
     if reuse_existing and not new_tab:
         from . import uictl
@@ -704,6 +729,7 @@ def _open_url_with_reuse(url: str, browser: str = "", *, reuse_existing: bool = 
         hit = uictl.find_or_focus_browser_tab(url, browser=browser)
         if hit is not None:
             return {
+                "ok": True,
                 "opened": url,
                 "in": hit.get("app") or browser or "browser",
                 "reused_existing_tab": True,
@@ -712,8 +738,40 @@ def _open_url_with_reuse(url: str, browser: str = "", *, reuse_existing: bool = 
                 "matched_by": hit.get("matched_by", "tab"),
                 "focused": bool(hit.get("focused")),
             }
+    before_wins = _matching_browser_windows(win.inspect_windows(include_jarvis=False), browser)
+    before_hwnds = {int(w["hwnd"]) for w in before_wins}
     used = _open_url(url, browser)
-    return {"opened": url, "in": used, "reused_existing_tab": False, "new_tab": new_tab}
+    after_wins = _matching_browser_windows(win.inspect_windows(include_jarvis=False), browser)
+    if not before_wins and not after_wins:
+        for _ in range(3):
+            time.sleep(0.05)
+            after_wins = _matching_browser_windows(win.inspect_windows(include_jarvis=False), browser)
+            if after_wins:
+                break
+    new_wins = [w for w in after_wins if int(w["hwnd"]) not in before_hwnds]
+    target = (
+        new_wins[0]
+        if new_wins
+        else next(
+            (w for w in after_wins if w.get("active")),
+            next((w for w in after_wins if not w.get("minimized")), after_wins[0] if after_wins else None),
+        )
+    )
+    out: dict[str, Any] = {
+        "ok": True,
+        "opened": url,
+        "in": used,
+        "reused_existing_tab": False,
+        "new_tab": new_tab,
+    }
+    if target is not None:
+        focused = win.focus_window(int(target["hwnd"]), timeout=0.4)
+        out["hwnd"] = int(target["hwnd"])
+        out["title"] = target.get("title", "")
+        out["focused"] = bool(focused)
+    else:
+        out["focused"] = False
+    return out
 
 
 @action
@@ -789,6 +847,22 @@ def web_click(args: dict[str, Any]) -> dict[str, Any]:
 @action
 def web_type(args: dict[str, Any]) -> dict[str, Any]:
     return webdrive.type_into(_num(args, "n"), _str(args, "text"), bool(args.get("submit")))
+
+
+@action
+def web_navigate(args: dict[str, Any]) -> dict[str, Any]:
+    url = _str(args, "url")
+    if not re.match(r"^https?://", url, re.I):
+        url = "https://" + url
+    return webdrive.navigate_page(url)
+
+
+@action
+def web_reload(args: dict[str, Any]) -> dict[str, Any]:
+    url = _str(args, "url", False)
+    if url and not re.match(r"^https?://", url, re.I):
+        url = "https://" + url
+    return webdrive.reload_page(url=url)
 
 
 # ======================= Gmail and WhatsApp (read-only) =======================
@@ -1526,6 +1600,12 @@ def delete_path(args: dict[str, Any]) -> dict[str, Any]:
     if p.exists():
         raise ActionError(f"{p} is still there; Windows did not delete it.")
     return {"moved_to_recycle_bin": str(p)}
+
+
+@action
+def empty_recycle_bin(_: dict[str, Any]) -> dict[str, Any]:
+    """Empty the Windows Recycle Bin with SHQueryRecycleBinW ground-truth verification."""
+    return win.empty_recycle_bin()
 
 
 _CATEGORIES = {

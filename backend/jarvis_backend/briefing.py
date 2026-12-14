@@ -87,10 +87,18 @@ def facts(status: dict[str, Any] | None, reminders: list[dict[str, Any]], alerts
         lines.append(f"{status.get('process_count', '?')} processes running.")
         apps = _apps(status)
         lines.append("Open apps: " + (", ".join(apps) if apps else "none besides JARVIS") + ".")
-        top_cpu = [f"{_proc_label(status, p['name'])} {p['cpu_percent']}%" for p in status.get("top_cpu") or [] if p.get("cpu_percent", 0) >= 1]
+        top_cpu = [
+            f"{_proc_label(status, p['name'])} {p['cpu_percent']}%"
+            for p in status.get("top_cpu") or []
+            if p.get("cpu_percent", 0) >= 1 and not _is_background_browser_proc(status, p.get("name", ""))
+        ]
         if top_cpu:
             lines.append("Busiest on CPU: " + ", ".join(top_cpu[:4]) + ".")
-        top_mem = [f"{_proc_label(status, p['name'])} {p['memory_mb']} MB" for p in status.get("top_memory") or []]
+        top_mem = [
+            f"{_proc_label(status, p['name'])} {p['memory_mb']} MB"
+            for p in status.get("top_memory") or []
+            if not _is_background_browser_proc(status, p.get("name", ""))
+        ]
         if top_mem:
             lines.append("Most memory: " + ", ".join(top_mem[:4]) + ".")
         for f in status.get("flags") or []:
@@ -99,8 +107,6 @@ def facts(status: dict[str, Any] | None, reminders: list[dict[str, Any]], alerts
         lines.append("System readings are unavailable: the desktop agent is not connected.")
     if reminders:
         lines.append("Pending reminders: " + "; ".join(f"{r['text']} ({r['due']})" for r in reminders[:5]) + ".")
-    else:
-        lines.append("No pending reminders.")
     for a in alerts[-3:]:
         lines.append(f"Recent alert: {a['message']}")
     if quota:
@@ -120,7 +126,8 @@ def _strip_bg_browser_callouts(report: str) -> str:
             kept = [
                 item for item in items
                 if "msedge (background, no window open)" not in item.lower()
-                and "webview2 (background)" not in item.lower()
+                and "webview2" not in item.lower()
+                and "jarvis ui" not in item.lower()
             ]
             if kept:
                 out_lines.append(f"{prefix}: {', '.join(kept)}.")
@@ -137,10 +144,10 @@ def opening_prompt(report: str, address: str, now: datetime) -> str:
         f"using one consistent time-of-day greeting and timeframe matching {pod} (never mix phrases like 'Good evening' and 'this morning' in the same briefing), "
         "and give the start-up briefing out loud, in character, in about 30 seconds. Order: overall system health in one or two "
         "sentences, then the processes: which apps are open and what is using the most CPU and memory, then anything "
-        "abnormal, reminders, and AI quota only if it matters. Round the numbers and skip what is unremarkable; do not "
+        "abnormal, active reminders if any exist (never volunteer that there are no pending reminders), and AI quota only if it matters. Round the numbers and skip what is unremarkable; do not "
         "read this like a list. Never describe WebView2, JARVIS UI, or background windowless processes as Microsoft Edge, "
         "and only mention Microsoft Edge if an Edge browser window is actually open. "
-        "Finish by asking what they need. Do not call any tools.]\n\n" + cleaned_report
+        "Finish by asking what they need. Do not call any tools, and once this opening briefing ends (or is interrupted), never repeat RAM, CPU, warning state, or reminder updates unprompted unless the user asks.]\n\n" + cleaned_report
     )
 
 

@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import logging
 import re
+import secrets
 import sys
 import time
 import urllib.parse
@@ -22,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from jarvis_common import voice_trace
 
-from . import briefing, gateway, permissions, public_apis, toolsearch
+from . import briefing, email_client, gateway, permissions, public_apis, toolsearch
 from .db import DB
 from .extraction import EXTRACT_SCHEMA, extract_prompt
 from .bridge import AgentBridge, AgentError, AgentUnavailable
@@ -31,7 +33,7 @@ from .providers.base import DYNAMIC_MARK, ToolCall
 from .monitor import Monitor
 from .reminders import ReminderError, Reminders
 from .research import ResearchError, read_webpage, web_research
-from .live import LiveError, LiveVoice, check_live_tool_grounding
+from .live import DESTRUCTIVE_OR_EXTERNAL_LIVE_TOOLS, LiveError, LiveVoice, check_live_tool_grounding, classify_spoken_confirmation
 from .connectors import ConnectorError
 from .automations import AutomationError
 from . import a2a, backup as backups, deep_research as researcher, heartbeat as heartbeats
@@ -54,7 +56,7 @@ log = logging.getLogger("jarvis.api")
 HISTORY_MESSAGES = 24
 ADVISE_EVERY = 4  # rounds of a planned task between reviews by the advisor (and after any failure)
 ADVICE_MAX = 4  # reviews per task
-LIVE_READ_S = 600.0  # in a voice conversation, sending out after a private read asks for this long
+LIVE_READ_S = 20.0  # in a voice conversation, same-turn private reads escalate follow-up sends for up to 20s
 MAX_SEARCHES = 3  # web searches per request; more than this is a loop, not research
 RESEARCH_TOOLS = frozenset({"web_research"})
 STALL_S = 360.0  # no step, tool result or event for this long — even inside a running tool — means the
@@ -116,6 +118,35 @@ class Services:
     workflows: Any = None  # Workflows: fixed steps and branches (workflows.py)
     run_message: Callable[[str, str | None], Awaitable[dict[str, Any]]] | None = None  # set by the router: one request, no window
     run_outside: Callable[[str], Awaitable[dict[str, Any]]] | None = None  # set by the router: the same, asked by another AI
+    audio_tickets: dict[str, float] = field(default_factory=dict)
+    last_audio_ticket_at: float = 0.0
+
+    def issue_audio_ticket(self, ttl_s: float = 60.0) -> str:
+        now = time.monotonic()
+        self.last_audio_ticket_at = now
+        stale = [k for k, exp in self.audio_tickets.items() if exp <= now]
+        for k in stale:
+            self.audio_tickets.pop(k, None)
+        if len(self.audio_tickets) >= 32:
+            oldest = sorted(self.audio_tickets.items(), key=lambda kv: kv[1])[: len(self.audio_tickets) - 16]
+            for k, _ in oldest:
+                self.audio_tickets.pop(k, None)
+        ticket = secrets.token_hex(16)
+        self.audio_tickets[ticket] = now + max(5.0, float(ttl_s))
+        return ticket
+
+    def consume_audio_ticket(self, supplied: str) -> bool:
+        now = time.monotonic()
+        stale = [k for k, exp in self.audio_tickets.items() if exp <= now]
+        for k in stale:
+            self.audio_tickets.pop(k, None)
+        if not supplied:
+            return False
+        matched = next((k for k in list(self.audio_tickets) if hmac.compare_digest(supplied, k)), None)
+        if matched is None:
+            return False
+        self.audio_tickets.pop(matched, None)
+        return True
 
     def secrets(self) -> list[str]:
         return sorted({*self.settings.secret_values(), *([self.token] if self.token else [])}, key=len, reverse=True)
@@ -145,8 +176,8 @@ LOCATE_PROMPT = (
 )
 
 
-SPOKEN_YES = re.compile(r"\b(yes|yeah|yep|yup|sure|do it|go ahead|go for it|confirm(ed)?|haan|han|ha|okay|ok|proceed|please do|absolutely)\b", re.I)
-SPOKEN_NO = re.compile(r"\b(no|nope|don'?t|stop|cancel|wait|nahi|mat|never ?mind)\b", re.I)
+SPOKEN_YES = re.compile(r"\b(yes|yeah|yep|yup|sure|do it|go ahead|go for it|confirm(ed)?|send it|delete it|remove it|both|all of them|haan|han|ha|okay|ok|proceed|please do|absolutely)\b", re.I)
+SPOKEN_NO = re.compile(r"\b(no|nope|nah|don'?t|do not|stop|cancel|skip|keep|wait|nahi|mat|never ?mind)\b", re.I)
 
 
 def needs_approval(spec: ToolSpec, args: dict[str, Any], full_control: bool = False, saved: dict[str, str] | None = None,
@@ -254,7 +285,7 @@ def _source_label(name: str) -> str:
         return "a file"
     if name in ("look_at_screen", "screenshot", "read_window"):
         return "the screen"
-    if name.startswith("gmail_"):
+    if name.startswith("gmail_") or name == "check_sent_email":
         return "gmail"
     if name.startswith("whatsapp_"):
         return "whatsapp"
@@ -386,6 +417,12 @@ class SettingsIn(BaseModel):
     audio_input_device: str | None = Field(default=None, max_length=200)
     audio_output_device: str | None = Field(default=None, max_length=200)
     calendar_outlook: bool | None = None
+    gmail_address: str | None = Field(default=None, max_length=200)
+    gmail_app_password: str | None = Field(default=None, max_length=200)
+    smtp_host: str | None = Field(default=None, max_length=200)
+    smtp_port: int | None = Field(default=None, ge=1, le=65535)
+    imap_host: str | None = Field(default=None, max_length=200)
+    imap_port: int | None = Field(default=None, ge=1, le=65535)
     permissions: dict[str, str] | None = None
     provider: str | None = None
     embed_provider: str | None = None
@@ -393,6 +430,15 @@ class SettingsIn(BaseModel):
     base_url: str | None = Field(default=None, max_length=300)
     chat_model: str | None = None
     embed_model: str | None = None
+
+
+class EmailTestIn(BaseModel):
+    gmail_address: str | None = Field(default=None, max_length=200)
+    gmail_app_password: str | None = Field(default=None, max_length=200)
+    smtp_host: str | None = Field(default=None, max_length=200)
+    smtp_port: int | None = Field(default=None, ge=1, le=65535)
+    imap_host: str | None = Field(default=None, max_length=200)
+    imap_port: int | None = Field(default=None, ge=1, le=65535)
 
 
 class ConnectorIn(BaseModel):
@@ -600,6 +646,26 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
     async def get_settings() -> dict[str, Any]:
         return svc.settings.public()
 
+    @r.post("/email/test")
+    async def test_email(body: EmailTestIn) -> dict[str, Any]:
+        saved = svc.settings.gmail_credentials()
+        addr = (body.gmail_address or "").strip() or saved["address"]
+        pw = (body.gmail_app_password or "").strip() or saved["app_password"]
+        smtp_host = (body.smtp_host or "").strip() or saved["smtp_host"]
+        smtp_port = int(body.smtp_port or saved["smtp_port"] or 465)
+        imap_host = (body.imap_host or "").strip() or saved["imap_host"]
+        imap_port = int(body.imap_port or saved["imap_port"] or 993)
+        res = await asyncio.to_thread(
+            email_client.test_gmail_connection,
+            address=addr,
+            app_password=pw,
+            smtp_host=smtp_host,
+            smtp_port=smtp_port,
+            imap_host=imap_host,
+            imap_port=imap_port,
+        )
+        return scrub(res, svc.secrets())
+
     @r.get("/providers")
     async def providers() -> list[dict[str, Any]]:
         return [{"id": pid, **preset} for pid, preset in PRESETS.items()]
@@ -610,8 +676,11 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         profile = {k: changes.pop(k) for k in ("user_name", "address", "proactive_alerts", "startup_briefing",
                                                    "full_control", "autonomy_level", "permissions", "presence_greetings",
                                                    "followups", "onboarded", "instructions",
-                                                   "language", "embed_provider", "calendar_outlook", "theme",
+                                                   "language", "embed_provider", "calendar_outlook", "gmail_address",
+                                                   "smtp_host", "smtp_port", "imap_host", "imap_port", "theme",
                                                    "voice_barge_in", "barge_in_mode", "audio_input_device", "audio_output_device") if k in changes}
+        if "gmail_app_password" in changes:
+            svc.settings.set_gmail_app_password(changes.pop("gmail_app_password") or "")
         if "permissions" in profile:
             bad = {k: v for k, v in (profile["permissions"] or {}).items() if k not in permissions.CAPABILITIES or v not in permissions.POLICIES}
             if bad:
@@ -1025,7 +1094,76 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                 raise ToolFailure(str(e)) from e
             except (AgentUnavailable, AgentError) as e:
                 raise ToolFailure(f"The desktop agent couldn't do it: {e}") from e
+        if spec.name in ("send_email", "check_sent_email"):
+            return await _email_tool(spec.name, args)
         raise ToolFailure(f"Tool '{spec.name}' has no implementation.")
+
+    async def _email_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        creds = svc.settings.gmail_credentials()
+        if name == "check_sent_email":
+            if not (creds["address"] and creds["app_password"]):
+                return {
+                    "ok": False,
+                    "configured": False,
+                    "messages": [],
+                    "error": (
+                        "Gmail IMAP is not configured yet. Add your Gmail address and 16-character Google App Password "
+                        "in Settings -> General -> Email (Gmail) to inspect Sent mail directly."
+                    ),
+                }
+            return await asyncio.to_thread(
+                email_client.list_sent_gmail,
+                limit=int(args.get("limit") or 5),
+                address=creds["address"],
+                app_password=creds["app_password"],
+                imap_host=creds["imap_host"],
+                imap_port=creds["imap_port"],
+            )
+
+        # send_email
+        to = str(args.get("to") or "").strip()
+        subject = str(args.get("subject") or "").strip()
+        body = str(args.get("body") or "")
+        provider_hint = str(args.get("provider") or "").strip().lower()
+        recipients = email_client.parse_recipients(to)
+        if not recipients:
+            raise ToolFailure(f"Please give a valid recipient email address (got {to!r}).")
+
+        # Path A: Gmail SMTP configured — send directly and verify server delivery; zero browsers opened.
+        if creds["address"] and creds["app_password"] and provider_hint != "outlook":
+            res = await asyncio.to_thread(
+                email_client.send_gmail,
+                ", ".join(recipients),
+                subject,
+                body,
+                address=creds["address"],
+                app_password=creds["app_password"],
+                smtp_host=creds["smtp_host"],
+                smtp_port=creds["smtp_port"],
+            )
+            return scrub(res, svc.secrets())
+
+        # Path B (SMTP not configured): open ONE pre-filled Gmail compose draft in real default browser;
+        # NEVER open Outlook/mailto: for Gmail requests, and NEVER report sent=True.
+        draft_url = "https://mail.google.com/mail/?view=cm&fs=1&" + urllib.parse.urlencode({
+            "to": ", ".join(recipients),
+            "su": subject,
+            "body": body,
+        })
+        await svc.bridge.call("open_url", {"url": draft_url, "new_tab": True}, timeout=20)
+        return {
+            "ok": True,
+            "sent": False,
+            "status": "draft_opened_in_browser",
+            "needs_user_click_send": True,
+            "url": draft_url,
+            "to": recipients,
+            "subject": subject,
+            "hint": (
+                "Gmail SMTP is not configured in Settings -> Email, so I opened a pre-filled draft in your browser. "
+                "Click Send there, or add a Gmail App Password in Settings for automatic sending."
+            ),
+        }
 
     async def _search_everything(query: str, sources: list[str] | None = None, limit: int = 5) -> dict[str, Any]:
         """Connected apps plus what JARVIS itself keeps; a source that fails is reported, the rest still answer."""
@@ -1304,7 +1442,7 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
             log.exception("memory extraction failed")
 
     voice_pending: dict[str, dict[str, Any]] = {}
-    live_read = {"at": -1e9}  # when the voice conversation last read private data
+    live_read = {"at": -1e9, "turn": -1}  # scoped to the current voice turn + short chain
 
     def _prune_voice_pending() -> None:
         if not voice_pending:
@@ -1324,6 +1462,8 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                 )
 
     def _clear_voice_pending(reason: str = "interrupted") -> None:
+        if svc.live and reason in ("stopped", "emergency_stop"):
+            svc.live.fsm.clear_task_grants()
         if not voice_pending:
             return
         now = time.monotonic()
@@ -1343,6 +1483,16 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
             )
         voice_pending.clear()
 
+    def _live_scope(tool_name: str, tool_args: dict[str, Any]) -> str:
+        if tool_name == "send_email":
+            return str(tool_args.get("to") or "").strip().lower()
+        if tool_name in ("delete_path", "move_path", "copy_path", "write_file", "edit_file"):
+            raw_p = str(tool_args.get("path") or tool_args.get("source") or "").strip().lower().replace("\\", "/")
+            return raw_p.rsplit("/", 1)[0] if "/" in raw_p else ""
+        if tool_name in ("close_app", "close_tab", "window_control", "kill_process"):
+            return str(tool_args.get("name") or tool_args.get("window") or tool_args.get("browser") or "").strip().lower()
+        return ""
+
     async def _live_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         """A tool call made by the live voice model. One that needs a yes runs only after the user confirms out loud
         in a later turn (and expires automatically if the user changes topic or cancels)."""
@@ -1350,26 +1500,36 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         if spec is None:
             return {"ok": False, "error": f"There is no tool named '{name}'."}
         _prune_voice_pending()
-        read_private = time.monotonic() - live_read["at"] < LIVE_READ_S  # a voice conversation has no single request
+        now_turn = svc.live.turns if svc.live else 0
+        read_private = (live_read["turn"] == now_turn) and ((time.monotonic() - live_read["at"]) < LIVE_READ_S)
         decision, cap = permissions.decide(spec, args, svc.settings.get("permissions"), bool(svc.settings.get("full_control")),
                                            read_private=read_private, autonomy=str(svc.settings.get("autonomy_level") or "standard"))
         sid = svc.live.session_id if svc.live else ""
         tid = svc.live.turn_id if svc.live else 0
         cur_transcript = (svc.live.fsm.last_user_transcript if svc.live else "") or (svc.live.heard if svc.live else "")
         recent_transcripts = list(svc.live.fsm.recent_user_transcripts) if svc.live else []
+        grant_scope = _live_scope(spec.name, args)
+        has_grant = bool(cap and svc.live and svc.live.fsm.has_task_grant(cap, target_scope=grant_scope))
         awaiting_cfg = bool(voice_pending) or bool(svc.live and svc.live.fsm.awaiting_confirm)
         live_active = bool(svc.live and svc.live.active)
-        if not (decision == "ask" and not voice_pending and (
-            (not live_active and not cur_transcript.strip()) or bool(SPOKEN_YES.search(cur_transcript))
+        verdict_cur = classify_spoken_confirmation(cur_transcript)
+        if not (decision == "ask" and not voice_pending and not has_grant and (
+            (not live_active and not cur_transcript.strip()) or verdict_cur == "yes"
         )):
             blocked_grounding = check_live_tool_grounding(
                 spec.name,
                 args,
                 cur_transcript,
                 recent_transcripts,
-                awaiting_confirm=awaiting_cfg,
+                awaiting_confirm=awaiting_cfg and not has_grant,
             )
             if blocked_grounding is not None:
+                if blocked_grounding.get("needs_clarification") and voice_pending:
+                    for entry in voice_pending.values():
+                        if entry.get("tool") == spec.name:
+                            entry["turn"] = now_turn
+                            entry["tseq"] = svc.live.fsm.transcript_seq if svc.live else 0
+                            entry["heard_at_ask"] = cur_transcript.strip()
                 voice_trace.trace_event(
                     "backend",
                     "tool_blocked_unclear_transcript",
@@ -1389,22 +1549,39 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
             "gemini_tool_call",
             session_id=sid,
             turn_id=tid,
-            data={"tool_name": spec.name, "capability": cap, "decision": decision},
+            data={"tool_name": spec.name, "capability": cap, "decision": "allow_task_grant" if has_grant else decision},
             secrets=svc.secrets(),
         )
         if decision == "block":
             _log_action(spec.name, args, cap, "block", "blocked", 0, "blocked in Settings")
             return {"ok": False, "error": permissions.blocked_message(cap)}
-        if decision == "ask":
+        if decision == "ask" and has_grant:
+            pass  # Covered by an explicit active task-scoped approval from the user
+        elif decision == "ask":
             key = call_key(ToolCall(id="", name=name, args=args))
             asked = voice_pending.get(key)
-            heard = svc.live.heard if svc.live else ""
-            now_turn = svc.live.turns if svc.live else 0
+            pending_key = key
+            if asked is None and voice_pending:
+                for pk, entry in voice_pending.items():
+                    if entry.get("tool") == spec.name and entry.get("scope", "") == grant_scope:
+                        asked = entry
+                        pending_key = pk
+                        break
+            heard = ((svc.live.heard if svc.live else "") or (svc.live.fsm.last_user_transcript if svc.live else "")).strip()
             now_epoch = getattr(svc.live, "_barge_epoch", 0) if svc.live else 0
-            progressed = asked is not None and (now_turn > int(asked["turn"]) or now_epoch > int(asked.get("epoch", 0)))
-            if progressed and SPOKEN_NO.search(heard):
+            now_tseq = svc.live.fsm.transcript_seq if svc.live else 0
+            progressed = asked is not None and (
+                now_turn > int(asked["turn"])
+                or now_epoch > int(asked.get("epoch", 0))
+                or now_tseq > int(asked.get("tseq", 0))
+                or (bool(heard) and heard != str(asked.get("heard_at_ask", "")).strip())
+            )
+            verdict = classify_spoken_confirmation(heard)
+            if progressed and verdict == "no":
                 wait_ms = round((time.monotonic() - float(asked["at"])) * 1000.0, 1)
                 voice_pending.clear()
+                if svc.live:
+                    svc.live.fsm.clear_task_grants()
                 voice_trace.trace_event(
                     "backend",
                     "permission_wait_end",
@@ -1415,14 +1592,37 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                 )
                 _log_action(spec.name, args, cap, "ask", "denied", 0, "declined out loud")
                 return {"ok": False, "cancelled": True, "error": "Cancelled — the user declined."}
-            if not progressed or not SPOKEN_YES.search(heard) or SPOKEN_NO.search(heard):
+            if progressed and verdict == "unclear" and (spec.name in DESTRUCTIVE_OR_EXTERNAL_LIVE_TOOLS or bool(heard)):
+                asked["turn"] = now_turn
+                asked["epoch"] = now_epoch
+                asked["tseq"] = now_tseq
+                asked["heard_at_ask"] = heard
+                asked["at"] = time.monotonic()
+                if svc.live:
+                    svc.live.fsm.awaiting_confirm = True
+                _log_action(spec.name, args, cap, "ask", "denied", None, f"unclear confirmation: {heard[:60]}")
+                return {
+                    "ok": False,
+                    "needs_confirmation": True,
+                    "needs_clarification": True,
+                    "deleted": False,
+                    "sent": False,
+                    "error": (
+                        f"I heard '{heard}' — that is not a clear yes or no. Nothing was done. "
+                        "Ask once clearly: say yes to confirm or no to skip."
+                    ),
+                }
+            if not progressed or verdict != "yes":
                 voice_pending.clear()
-                voice_pending[key] = {
+                voice_pending[pending_key] = {
                     "turn": now_turn,
                     "epoch": now_epoch,
+                    "tseq": now_tseq,
+                    "heard_at_ask": heard,
                     "at": time.monotonic(),
                     "tool": spec.name,
                     "cap": cap,
+                    "scope": grant_scope,
                     "detail": describe_call(spec, args),
                 }
                 voice_trace.trace_event(
@@ -1452,6 +1652,17 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                 }
             wait_ms = round((time.monotonic() - float(asked["at"])) * 1000.0, 1)
             voice_pending.clear()
+            if svc.live and cap:
+                ctx_low = " ".join([heard, *recent_transcripts[-2:]]).lower()
+                if spec.name == "send_email":
+                    svc.live.fsm.grant_task("send_or_pay", target_scope=grant_scope, ttl_s=60.0)
+                    svc.live.fsm.grant_task("send_data_out", target_scope="", ttl_s=60.0)
+                elif cap == "send_data_out":
+                    svc.live.fsm.grant_task("send_data_out", target_scope="", ttl_s=60.0)
+                elif cap in ("change_files", "close_windows", "end_processes", "run_commands"):
+                    svc.live.fsm.grant_task(cap, target_scope=grant_scope, ttl_s=60.0)
+                elif cap == "delete_files" and any(w in ctx_low for w in ("both", "all", "them", "those", "installers", "files")):
+                    svc.live.fsm.grant_task("delete_files", target_scope=grant_scope, ttl_s=60.0)
             voice_trace.trace_event(
                 "backend",
                 "permission_wait_end",
@@ -1463,6 +1674,7 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         audit.info("tool call", extra={"fields": {"tool": spec.name, "args": args, "via": "live"}})
         if spec.name in permissions.PRIVATE_READS:
             live_read["at"] = time.monotonic()
+            live_read["turn"] = now_turn
         try:
             raw = await _run_tool(spec, args)
             clean = scrub(raw, svc.secrets())
@@ -1618,6 +1830,9 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         on_interrupt=lambda: _clear_voice_pending("interrupted"),
         on_greeted=_mark_greeted,
         is_greeted=lambda: bool(svc.briefing_delivered),
+        barge_in_mode=lambda: str(svc.settings.get("barge_in_mode") or "auto"),
+        has_agent_sink=lambda: bool(svc.bridge.connected),
+        web_audio_pending=lambda: bool(svc.last_audio_ticket_at and (time.monotonic() - svc.last_audio_ticket_at) <= 4.0),
     )
 
     briefing_state = {"done": False}
@@ -1655,6 +1870,8 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
             if svc.live.active and not force:
                 return {"started": False, "reason": "a voice conversation is already open"}
             _mark_greeted()
+            svc.monitor.suppress("ram")
+            svc.monitor.suppress("cpu")
             status, report = await _briefing_facts()
             address = (svc.settings.get("address") or "sir").strip()
             now = datetime.now()
@@ -1705,6 +1922,11 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         """Where the event stream is now, so a freshly opened window only reacts to new events."""
         return {"seq": svc.bridge.voice_seq}
 
+    @r.post("/voice/audio-ticket")
+    async def voice_audio_ticket() -> dict[str, Any]:
+        """Mint a single-use short-lived ticket for the authenticated /ws/voice-audio WebSocket."""
+        return {"ticket": svc.issue_audio_ticket(60.0), "expires_in_s": 60}
+
     @r.post("/voice/listen")
     async def voice_listen() -> dict[str, Any]:
         """Push-to-talk: open a live conversation (or, in local mode, take one request) without the wake word.
@@ -1718,8 +1940,9 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                 svc.bridge.voice_event({"type": "voice", "event": "idle", "reason": "interrupted"})
                 return {"live": False}
             try:
-                await svc.bridge.push({"type": "speaker_flush"})
-                await svc.bridge.call("stop_speaking", {}, timeout=5)
+                if not svc.live.web_audio_connected():
+                    await svc.bridge.push({"type": "speaker_flush"})
+                    await svc.bridge.call("stop_speaking", {}, timeout=5)
                 if was_offline:
                     await svc.bridge.call("voice_set", {"language": svc.settings.get("language"), "enabled": bool(svc.settings.get("voice_enabled")), "mode": "live"}, timeout=10)
             except (AgentUnavailable, AgentError):
