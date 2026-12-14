@@ -1,5 +1,6 @@
 {
   "bundle": {
+    "createUpdaterArtifacts": true,
     "resources": {
       "binaries/jarvis-backend": "jarvis-backend",
       "binaries/jarvis-agent": "jarvis-agent"

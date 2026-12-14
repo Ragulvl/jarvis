@@ -25,6 +25,17 @@
       "csp": "default-src 'self'; script-src 'self'; worker-src 'self' blob:; media-src 'self' blob: mediastream:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://127.0.0.1:* ws://127.0.0.1:*; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJFNEQ5MzlEQUVCQTNFQUQKUldTdFBycXVuWk5OTHU0RG9WNkZHYnFyeWc0YzdpL0RxcFpqUit5UGRyTlc4S1BBVUVvRkloSEgK",
+      "endpoints": [
+        "https://github.com/Ragulvl/jarvis/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["nsis"],

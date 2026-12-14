@@ -6,6 +6,7 @@ import DeveloperCard from "./DeveloperCard";
 import { LANGS, setLang, t as tr } from "../i18n";
 import { THEMES, setTheme, useTheme } from "../theme";
 import { ApiError, BackendHealthInfo, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, enrollVoice, forgetVoice, getHealth, getModels, getProviders, getSettings, getVoice, getVoiceDevices, kiroConnect, kiroDisconnect, kiroStatus, putSettings, setVoice, setVoiceMode, startGateway, testEmail } from "../api";
+import { UpdateCheckResult, checkForAppUpdate, downloadAndInstallUpdate, getLastUpdateCheck, subscribeUpdateCheck } from "../updater";
 import { MicIcon, RefreshIcon, StarIcon, WaveformIcon } from "../components/Icons";
 import type { Connection } from "../shell";
 
@@ -43,6 +44,11 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [kiroInfo, setKiroInfo] = useState<KiroStatus | null>(null);
   const [health, setHealth] = useState<BackendHealthInfo | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateCheckResult | null>(() => getLastUpdateCheck());
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState<"download" | "install" | null>(null);
+  const [updatePct, setUpdatePct] = useState(0);
+  const [updateErr, setUpdateErr] = useState<string | null>(null);
   const note = (k: Section, n: Note) => setNotes((prev) => ({ ...prev, [k]: n }));
   const [tab, setTab] = useState<Tab>(() => {
     try {
@@ -102,6 +108,13 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    return subscribeUpdateCheck((res) => {
+      setUpdateState(res);
+      setUpdateErr(res.status === "error" ? res.message : null);
+    });
+  }, []);
 
   const loadDevices = useCallback(() => {
     if (!conn) return;
@@ -411,6 +424,87 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
               )}
             </div>
             <Note k="email" />
+          </section>
+          <section className="card">
+            <div className="card-head">
+              <h2>App Updates</h2>
+              <span className={`badge ${updateState?.status === "available" || updateState?.status === "up_to_date" ? "ok" : ""}`}>
+                v{health?.version ?? "0.1.0"} · {health?.build_sha ?? __JARVIS_BUILD_SHA__}
+              </span>
+            </div>
+            <p className="dim small">
+              Signed releases are checked from GitHub Releases and verified with Ed25519 before upgrading.
+            </p>
+            <div className="field-row">
+              <button
+                disabled={checkingUpdate || updateBusy !== null}
+                onClick={async () => {
+                  setCheckingUpdate(true);
+                  setUpdateErr(null);
+                  try {
+                    const res = await checkForAppUpdate();
+                    setUpdateState(res);
+                    if (res.status === "error") setUpdateErr(res.message);
+                  } finally {
+                    setCheckingUpdate(false);
+                  }
+                }}
+              >
+                {checkingUpdate ? "Checking…" : "Check for updates"}
+              </button>
+              {updateState?.status === "available" && (
+                <button
+                  disabled={checkingUpdate || updateBusy !== null}
+                  onClick={async () => {
+                    setUpdateErr(null);
+                    setUpdatePct(0);
+                    setUpdateBusy("download");
+                    try {
+                      await downloadAndInstallUpdate(updateState.update, (pct) => {
+                        setUpdatePct(pct);
+                        if (pct >= 100) setUpdateBusy("install");
+                      });
+                    } catch (e) {
+                      setUpdateErr(e instanceof Error ? e.message : String(e || "Update install failed."));
+                      setUpdateBusy(null);
+                    }
+                  }}
+                >
+                  {updateBusy === "download"
+                    ? `Downloading… ${updatePct}%`
+                    : updateBusy === "install"
+                      ? "Installing…"
+                      : `Download & Install v${updateState.version}`}
+                </button>
+              )}
+            </div>
+            {updateBusy === "download" && (
+              <div style={{ marginTop: 10 }}>
+                <progress max={100} value={updatePct} style={{ width: "100%", height: 8 }} />
+              </div>
+            )}
+            {updateState?.status === "up_to_date" && (
+              <p className="ok small" style={{ marginTop: 10 }}>You are running the latest version (v{health?.version ?? "0.1.0"}).</p>
+            )}
+            {updateState?.status === "dev_mode" && (
+              <p className="dim small" style={{ marginTop: 10 }}>{updateState.message}</p>
+            )}
+            {updateState?.status === "available" && (
+              <div style={{ marginTop: 10 }}>
+                <p className="ok small">
+                  Update available: <strong>v{updateState.version}</strong>
+                  {updateState.date ? ` (${updateState.date.slice(0, 10)})` : ""}
+                </p>
+                {updateState.body && (
+                  <p className="dim small" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
+                    {updateState.body.length > 400 ? `${updateState.body.slice(0, 400)}…` : updateState.body}
+                  </p>
+                )}
+              </div>
+            )}
+            {updateErr && (
+              <p className="bad small" style={{ marginTop: 10 }}>{updateErr}</p>
+            )}
           </section>
           </>
         )}

@@ -27,6 +27,7 @@ export const insideShell = (): boolean => "__TAURI_INTERNALS__" in window;
 export const getStatus = () => invoke<ShellStatus>("get_status");
 export const getConnection = () => invoke<Connection | null>("get_connection");
 export const restartServices = () => invoke<void>("restart_services");
+export const prepareForUpdate = () => invoke<void>("prepare_for_update");
 
 export const onStatus = (cb: (s: ShellStatus) => void) => listen<ShellStatus>("status", (e) => cb(e.payload));
 

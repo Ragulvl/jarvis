@@ -19,6 +19,7 @@ import SettingsView from "./views/SettingsView";
 import SystemPanel from "./views/SystemPanel";
 import BrowserPanel from "./views/BrowserPanel";
 import { setLang, t, useLang } from "./i18n";
+import { checkForAppUpdate, isUpdaterSupported, subscribeUpdateCheck } from "./updater";
 
 type Drawer = "history" | "memory" | "customize" | "settings" | "system" | null;
 
@@ -333,7 +334,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
               void webVoiceAudio.start(conn, {
                 onUnavailable: (r) => setNote(`Audio fallback (${r})`),
                 onSinkError: (r) => setNote(`Speaker recovery (${r})`),
-              }).catch(() => {});
+              }).catch(() => { });
             }
             const reconnecting = e.origin === "reconnect" || e.fsm_state === "RECONNECTING";
             const msg = reconnecting ? "Reconnecting…" : "";
@@ -348,7 +349,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
               void webVoiceAudio.start(conn, {
                 onUnavailable: (r) => setNote(`Audio fallback (${r})`),
                 onSinkError: (r) => setNote(`Speaker recovery (${r})`),
-              }).catch(() => {});
+              }).catch(() => { });
             }
             put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? "live");
           } else if (e.event === "live_thinking") {
@@ -488,6 +489,8 @@ export default function App() {
   }, []);
   const [voice, setVoiceState] = useState<VoiceState>("off");
   const [reload, setReload] = useState(0);
+  const [availableUpdate, setAvailableUpdate] = useState<string | null>(null);
+  const bgUpdateCheckedRef = useRef(false);
   const onTurn = useCallback((id: string) => {
     setConversation(id);
     setReload((n) => n + 1);
@@ -526,6 +529,24 @@ export default function App() {
   useEffect(() => {
     refreshSettings();
   }, [refreshSettings]);
+
+  useEffect(() => {
+    return subscribeUpdateCheck((res) => {
+      if (res.status === "available") setAvailableUpdate(res.version);
+      else if (res.status === "up_to_date") setAvailableUpdate(null);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!shell || !isUpdaterSupported() || bgUpdateCheckedRef.current) return;
+    if (status?.overall !== "online" || voice !== "off") return;
+    const timer = window.setTimeout(() => {
+      if (bgUpdateCheckedRef.current) return;
+      bgUpdateCheckedRef.current = true;
+      void checkForAppUpdate().catch(() => {});
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [shell, status?.overall, voice]);
 
   useEffect(() => {
     const onBrowser = (e: Event) => setBrowserOpen(Boolean((e as CustomEvent<boolean>).detail));
@@ -577,6 +598,16 @@ export default function App() {
           <span className="state">{LABEL[overall]}</span>
         </button>
         <div className="topbar-right">
+          {availableUpdate && (
+            <button
+              className="status-chip small-btn"
+              onClick={() => setDrawer("settings")}
+              title={`JARVIS v${availableUpdate} is available — click to install in Settings`}
+            >
+              <span className="dot" />
+              <span>Update v{availableUpdate}</span>
+            </button>
+          )}
           <EmergencyStop conn={conn} />
           <div className="gauges" onClick={() => setDrawer("system")} role="button" tabIndex={0} aria-label="Open system details">
             <Gauge label="CPU" value={s.cpu_percent} tip={s.cpu_percent === undefined ? "CPU —" : `CPU utilization: ${s.cpu_percent.toFixed(1)}%`} />

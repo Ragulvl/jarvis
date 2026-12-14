@@ -204,6 +204,13 @@ impl Supervisor {
         self.restart_requested.store(true, Ordering::SeqCst);
     }
 
+    pub fn prepare_for_update(&self) {
+        self.log("startup", "preparing for update: stopping supervised sidecars");
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.kill_agent();
+        self.kill_backend();
+    }
+
     // ---------- logging ----------
 
     fn log(&self, file: &str, msg: &str) {
@@ -1201,5 +1208,18 @@ mod tests {
         assert_eq!(launched.python_path, None);
 
         let _ = fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn prepare_for_update_sets_shutdown_flag_and_clears_children() {
+        let dir = test_dir("prepare-update");
+        let sup = Supervisor::new_with_dir(dir.clone()).expect("supervisor");
+        assert!(!sup.shutdown_flag.load(Ordering::SeqCst));
+        sup.prepare_for_update();
+        assert!(sup.shutdown_flag.load(Ordering::SeqCst));
+        assert!(sup.agent_child.lock().unwrap().is_none());
+        assert!(sup.backend_child.lock().unwrap().is_none());
+        drop(sup);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

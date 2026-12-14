@@ -49,6 +49,11 @@ fn restart_services(sup: tauri::State<Arc<Supervisor>>) {
     sup.request_restart();
 }
 
+#[tauri::command]
+fn prepare_for_update(sup: tauri::State<Arc<Supervisor>>) {
+    sup.prepare_for_update();
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -111,11 +116,13 @@ pub fn run() {
     // primary, different data dir, etc.) hits the lock in setup() and shows
     // the MessageBox before the tray or backend exist.
     tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // A second launch of the same exe: just focus the existing window.
             show_main(app);
         }))
-        .invoke_handler(tauri::generate_handler![get_status, get_connection, restart_services])
+        .invoke_handler(tauri::generate_handler![get_status, get_connection, restart_services, prepare_for_update])
         .setup(|app| {
             // Acquire the data-dir instance lock BEFORE the supervisor thread,
             // before runtime.json deletion, and before any backend spawn.
@@ -248,5 +255,22 @@ mod tests {
         }
         // Idempotent across repeated calls
         assert_eq!(merge_webview2_browser_args(&out), out);
+    }
+
+    #[test]
+    fn updater_configs_declare_pubkey_endpoint_and_release_artifacts() {
+        let base: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        let updater = &base["plugins"]["updater"];
+        let pubkey = updater["pubkey"].as_str().unwrap_or("");
+        assert!(pubkey.starts_with("dW50cnVzdGVkIGNvbW1lbnQ6"), "missing valid minisign pubkey");
+        let endpoints = updater["endpoints"].as_array().expect("updater endpoints array");
+        assert!(
+            endpoints.iter().any(|e| e.as_str() == Some("https://github.com/Ragulvl/jarvis/releases/latest/download/latest.json")),
+            "missing Ragulvl/jarvis latest.json endpoint"
+        );
+        assert_eq!(updater["windows"]["installMode"].as_str(), Some("passive"));
+
+        let rel: serde_json::Value = serde_json::from_str(include_str!("../tauri.release.conf.json")).expect("tauri.release.conf.json");
+        assert_eq!(rel["bundle"]["createUpdaterArtifacts"].as_bool(), Some(true));
     }
 }

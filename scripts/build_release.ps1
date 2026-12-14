@@ -5,12 +5,20 @@ Reproducible Windows release build pipeline for JARVIS (PyInstaller sidecars + V
 Validate prerequisites, specs, data assets, and Tauri release configuration without building binaries.
 .PARAMETER DryRun
 Alias for -CheckOnly.
+.PARAMETER SidecarsOnly
+Build and verify only the PyInstaller sidecars and build_meta.json stamp (used by GitHub Actions release.yml before tauri-action).
+.PARAMETER Config
+Optional explicit Tauri config JSON path to pass to `tauri build --config`.
+.PARAMETER StopRunning
+Stop running jarvis/jarvis-backend/jarvis-agent processes before cleaning build directories.
 #>
 [CmdletBinding()]
 param(
     [switch]$CheckOnly,
     [switch]$DryRun,
-    [switch]$StopRunning
+    [switch]$StopRunning,
+    [switch]$SidecarsOnly,
+    [string]$Config = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -121,6 +129,10 @@ $env:JARVIS_BUILD_TIME = $BuildTime
 $MetaJson = @{ build_sha = $BuildSha; build_time = $BuildTime } | ConvertTo-Json -Compress
 $BackendMetaPath = Join-Path $Root 'backend\jarvis_backend\build_meta.json'
 [System.IO.File]::WriteAllText($BackendMetaPath, $MetaJson, [System.Text.UTF8Encoding]::new($false))
+if ($env:GITHUB_ENV) {
+    Add-Content -Path $env:GITHUB_ENV -Value "JARVIS_BUILD_SHA=$BuildSha"
+    Add-Content -Path $env:GITHUB_ENV -Value "JARVIS_BUILD_TIME=$BuildTime"
+}
 Pass "Stamped build metadata: sha=$BuildSha time=$BuildTime"
 
 $BinRoot = Join-Path $Root 'src-tauri\binaries'
@@ -158,6 +170,12 @@ foreach ($exe in @('jarvis-backend\jarvis-backend.exe', 'jarvis-agent\jarvis-age
     Pass "Verified packaged artifact: $exe"
 }
 
+if ($SidecarsOnly) {
+    Pass "Sidecar-only release preparation completed ($BuildSha @ $BuildTime)."
+    exit 0
+}
+
+$TempUnsignedConfig = $null
 Push-Location $Root
 try {
     Write-Host "`n=== Building frontend bundle ===" -ForegroundColor Cyan
@@ -168,10 +186,33 @@ try {
     }
     Pass "Verified frontend asset: dist/voice-worklet.js"
 
+    $BuildConf = $Config
+    if (-not $BuildConf) {
+        if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            $BuildConf = Join-Path $Root 'src-tauri\tauri.release.conf.json'
+            Pass "Signing key detected: building signed updater artifacts with $BuildConf"
+        } else {
+            # Local builds without TAURI_SIGNING_PRIVATE_KEY stay cleanly unsigned instead of failing on missing key.
+            $RelObj = Get-Content (Join-Path $Root 'src-tauri\tauri.release.conf.json') -Raw | ConvertFrom-Json
+            $RelObj.bundle.createUpdaterArtifacts = $false
+            $TempUnsignedConfig = Join-Path ([System.IO.Path]::GetTempPath()) "jarvis-tauri-unsigned-$PID.json"
+            [System.IO.File]::WriteAllText(
+                $TempUnsignedConfig,
+                ($RelObj | ConvertTo-Json -Depth 10 -Compress),
+                [System.Text.UTF8Encoding]::new($false)
+            )
+            $BuildConf = $TempUnsignedConfig
+            Warn "TAURI_SIGNING_PRIVATE_KEY not set: building unsigned local NSIS installer (no .sig/updater artifacts)."
+        }
+    }
+
     Write-Host "`n=== Building Tauri Windows installer ===" -ForegroundColor Cyan
-    npx tauri build --config (Join-Path $Root 'src-tauri\tauri.release.conf.json')
+    npx tauri build --config $BuildConf
     if ($LASTEXITCODE -ne 0) { throw "Tauri release build failed" }
 } finally {
+    if ($TempUnsignedConfig -and (Test-Path $TempUnsignedConfig)) {
+        Remove-Item -Force $TempUnsignedConfig -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }
 
