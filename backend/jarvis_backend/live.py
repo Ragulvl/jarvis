@@ -60,30 +60,62 @@ _BYE_PHRASES = (
     r"thank you,?\s*that'?s it|end call|end this call|end the call|hang up|go to sleep|"
     r"stand\s*by|be silent|stay silent|nothing for now|that'?s it for now"
 )
+_BYE_PREFIX = (
+    r"(?:ok(?:ay)?|alright|all right|no|nope|nah|yes|yeah|yep|well|so|please|jarvis|"
+    r"thanks|thank you|there(?:'s| is)|you can|can you|could you|would you|will you|"
+    r"i\s+(?:just\s+)?want(?:ed)?\s+(?:you\s+)?to)"
+)
+_BYE_SUFFIX = (
+    r"(?:please|now|for now|for a (?:bit|moment|while)|today|jarvis|sir|alright|all right|"
+    r"thanks|thank you|have a (?:good|nice|pleasant) (?:night|evening|day)|"
+    r"until (?:i |you )?(?:need|call|ask|summon|speak)[^.!?,;]*)"
+)
 _BYE = re.compile(
-    rf"(?:^|[.!?,;]\s*)(?:(?:ok(?:ay)?|alright|no|nope|nah|yes|yeah|yep|well|so|please|jarvis|thanks|thank you|there(?:'s| is))[,\s]+)*"
+    rf"(?:^|[.!?,;]\s*)(?:{_BYE_PREFIX}[,\s]+)*"
     rf"(?:{_BYE_PHRASES})"
-    rf"(?:[,\s]+(?:please|now|for now|today|jarvis|sir|thanks|thank you))*\s*[.!?]*\s*$",
+    rf"(?:(?:[,\s]+|[.!?]\s*){_BYE_SUFFIX})*\s*[.!?]*\s*$",
     re.I,
+)
+_REPLY_ACK = (
+    r"(?:very well|understood|of course|certainly|alright|all right|okay|sure|roger|"
+    r"no problem(?: at all)?|i(?:'ll| will| shall| am|'m)(?:\s+(?:be|remain|stay|go))?)"
+)
+_REPLY_CORE = (
+    r"(?:silently\s+)?standing\s*by|going silent|staying silent|remaining silent|"
+    r"(?:be|remain|stay|go)\s+(?:silent|quiet)(?:\s+(?:now|for now|until[^.!?]*))?|"
+    r"silent(?:\s+(?:now|for now|until[^.!?]*))?|"
+    r"ending (?:the|this) call|signing off|going to sleep"
+)
+_REPLY_TRAIL = (
+    r"(?:sir|now|for now|naturally|again|until\s+[^.!?]+|"
+    r"(?:just|simply)\s+say\s+the\s+word|"
+    r"(?:let me know|call me|say the word|summon me|speak up|reach out)\s+(?:if|when|whenever)\s+[^.!?]+|"
+    r"whenever\s+you\s+need\s+me|"
+    r"have\s+a\s+(?:good|pleasant|great|lovely)\s+(?:night|evening|day|rest of[^.!?]*))"
 )
 _REPLY_BYE = re.compile(
-    r"(?:^|[.!?]\s*)(?:(?:very well|understood|of course|certainly|alright|okay|i shall be|i'll be|i will be|i am)[,\s]+)*(?:sir[,\s]+)?(?:"
-    r"standing\s*by|going silent|staying silent|(?:be|remain|go)\s+silent(?:\s+(?:now|until[^.!?]*))?|"
-    r"silent until\s+(?:you need me|further notice|called)|ending (?:the|this) call|signing off|going to sleep"
-    r")(?:[,\s]+(?:sir|now|for now|until you need me))*\s*[.!?]*\s*$",
+    rf"^(?:(?:{_REPLY_ACK}|sir)[.,!?\s]+)*"
+    rf"(?:{_REPLY_CORE})"
+    rf"(?:(?:[,;\s]+|[.!?]\s*){_REPLY_TRAIL})*\s*[.!?]*\s*$",
     re.I,
 )
+_STAND_DOWN_QUESTION_RE = re.compile(r"^\s*(?:what|why|how|when|where|who|tell me|explain|describe)\b", re.I)
 _INTERRUPT = re.compile(r"^\s*(?:(?:please|jarvis)[,\s]+)*(stop(?:\s+it)?|wait|hold on|cancel|never\s*mind|shut up|be quiet|be silent|silence|quiet)(?:\s+(?:talking|speaking|now|please|that|jarvis))*\s*[.!?]*\s*$", re.I)
 _INTERRUPT_TAIL = re.compile(r"(?:^|[.!?,]\s*)(?:(?:please|jarvis)[,\s]+)*(stop(?:\s+it)?|wait|hold on|cancel|never\s*mind|shut up|be quiet|be silent|silence|quiet)(?:\s+(?:talking|speaking|now|please|that|jarvis))*\s*[.!?]*\s*$", re.I)
 
 
 def _should_stand_down(user: str, reply: str = "") -> bool:
-    if _BYE.search(user or ""):
+    user_txt = (user or "").strip()
+    if _BYE.search(user_txt):
         return True
-    user_words = re.findall(r"[a-z0-9']+", (user or "").lower())
+    user_words = re.findall(r"[a-z0-9']+", user_txt.lower())
     reply_txt = (reply or "").strip()
     reply_words = re.findall(r"[a-z0-9']+", reply_txt.lower())
-    if 1 <= len(user_words) <= 6 and 1 <= len(reply_words) <= 14:
+    if (
+        1 <= len(user_words) <= 8
+        and 1 <= len(reply_words) <= 22
+        and not _STAND_DOWN_QUESTION_RE.match(user_txt)
+    ):
         return bool(_REPLY_BYE.search(reply_txt))
     return False
 
@@ -325,6 +357,17 @@ _FILLER_WORDS = frozenset({"uh", "um", "hmm", "hm", "ah", "er", "oh", "eh", "huh
 _CONFIRM_WORDS = frozenset({"yes", "yeah", "yep", "yup", "sure", "confirm", "proceed", "ahead", "no", "nope", "cancel", "stop", "abort"})
 _DEICTIC_WORDS = frozenset({"this", "that", "it", "tab", "window", "page", "browser", "app", "one", "newly", "opened", "previous", "last", "back", "revert", "undo", "fullscreen", "screen", "screenshot"})
 _CLOSE_VERBS = frozenset({"close", "shut", "exit", "quit", "kill", "remove", "end", "tab", "window", "browser", "app"})
+_ACTION_INTENT_WORDS = frozenset({
+    "open", "launch", "start", "run", "execute", "close", "shut", "exit", "quit",
+    "kill", "terminate", "end", "delete", "remove", "erase", "trash", "bin",
+    "recycle", "clean", "empty", "move", "copy", "write", "edit", "save", "create",
+    "send", "email", "mail", "gmail", "whatsapp", "message", "calendar", "schedule",
+    "remind", "book", "type", "press", "paste", "search", "google", "find", "look",
+    "lookup", "browse", "navigate", "reload", "refresh", "sleep", "lock", "shutdown",
+    "restart", "reboot", "hibernate", "power", "minimize", "maximize", "restore",
+    "focus", "switch", "window", "tab", "fullscreen", "revert", "undo", "settings",
+    "screenshot", "snap", "mute", "unmute", "play", "pause", "volume", "brightness",
+})
 _GENERIC_URL_TOKENS = frozenset({"www", "com", "org", "net", "io", "in", "co", "uk", "us", "ai", "app", "dev", "gov", "edu", "http", "https"})
 _TARGET_ALIASES: dict[str, tuple[str, ...]] = {
     "taskmgr": ("task", "manager"),
@@ -494,6 +537,21 @@ def check_live_tool_grounding(
         all_words = set(re.findall(r"[a-z0-9']+", context_text))
         if not (all_words & _LOCATION_INTENT_WORDS):
             return _block("ungrounded_location_access", f"Speech '{cur}' did not ask for location, weather, or directions.")
+
+    if len(meaningful) <= 2:
+        if tname in ("my_location", "maps_search", "maps_directions"):
+            allowed_intent = _LOCATION_INTENT_WORDS | _ACTION_INTENT_WORDS
+        elif tname == "web_search":
+            allowed_intent = _ACTION_INTENT_WORDS | _LOCATION_INTENT_WORDS | _SYSTEM_STATUS_INTENT_WORDS
+        elif tname in ("open_url", "web_open", "web_navigate"):
+            allowed_intent = _ACTION_INTENT_WORDS | _LOCATION_INTENT_WORDS
+        else:
+            allowed_intent = _ACTION_INTENT_WORDS
+        if not (set(meaningful) & allowed_intent):
+            return _block(
+                "ambiguous_short_fragment",
+                f"Heard only '{cur}', which lacks clear action intent to trigger '{tname}'.",
+            )
 
     return None
 
@@ -2041,7 +2099,7 @@ class LiveVoice:
                                     if state["jarvis"].strip():
                                         state["jarvis"] += " ..."
                                 finish_turn(notify_idle=True)
-                        if state["go_away"] and state["done"] and not state["in_tool"]:
+                        if state["go_away"] and state["done"] and not state["in_tool"] and time.monotonic() >= state["playing_until"]:
                             raise _Reconnect("server go_away")
                     if self._stop.is_set():
                         return
@@ -2051,7 +2109,10 @@ class LiveVoice:
 
             async def stall() -> None:
                 while not self._stop.is_set():
-                    await asyncio.sleep(1.0)
+                    wait_s = 1.0
+                    if state["go_away"] and state["done"] and not state["in_tool"] and state["playing_until"] > time.monotonic():
+                        wait_s = min(1.0, max(0.02, state["playing_until"] - time.monotonic() + 0.02))
+                    await asyncio.sleep(wait_s)
                     now_s = time.monotonic()
                     has_partial = bool(state["jarvis"] or state["reply_bytes"] > 0)
                     last_activity = max(state["heard_at"], state["playing_until"])
@@ -2093,8 +2154,8 @@ class LiveVoice:
                     speaking = now < state["playing_until"]
                     if state["bye"] and not speaking:
                         return "goodbye"
-                    if state["reconnecting"] or state["in_tool"] or state["awaiting_reply_at"] or (not state["done"] and (state["jarvis"] or state["reply_bytes"] > 0)):
-                        continue  # mid-reply or running a tool: stall() handles stalled replies
+                    if state["reconnecting"] or state["in_tool"] or state["awaiting_reply_at"] or (state["go_away"] and state["done"] and not state["in_tool"]) or (not state["done"] and (state["jarvis"] or state["reply_bytes"] > 0)):
+                        continue  # mid-reply, draining go_away refresh, or running a tool: stall() handles it
                     idle_limit = self._effective_idle_s()
                     if not speaking and now - max(state["last"], state["playing_until"]) > idle_limit:
                         return "quiet"
