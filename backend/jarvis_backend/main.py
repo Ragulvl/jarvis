@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse
 from jarvis_common import logs, voice_trace
 from jarvis_common.paths import data_dir, logs_dir, runtime_file
 
-from . import __version__, gateway
+from . import __version__, gateway, live
 from .build_info import get_build_info
 from .api import Services, build_router
 from .providers import PRESETS
@@ -327,9 +327,9 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
         result = await bridge.call("ping", timeout=5)
         return {"ok": True, "round_trip_ms": round((time.perf_counter() - t0) * 1000, 1), "agent": result}
 
-    async def _start_live(origin: str, said: str | None = None) -> None:
+    async def _start_live(origin: str, said: str | None = None, opening: str | None = None) -> None:
         try:
-            await services.live.start(origin, said=said)
+            await services.live.start(origin, opening=opening, said=said)
         except Exception as e:  # noqa: BLE001
             bridge.voice_event({"type": "voice", "event": "error", "message": str(e)})
 
@@ -349,10 +349,26 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
         """A restarted agent forgets voice settings and wake state; sync them cleanly."""
         await asyncio.sleep(1.0)
         await _sync_audio_cfg()
-        if not settings.get("voice_enabled"):
+        if services.live and services.live.active:
+            try:
+                await bridge.call("voice_live_state", {"active": True}, timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+        mode = services.voice_mode()
+        wanted = bool(settings.get("wake_word_enabled")) if mode == "live" else bool(settings.get("voice_enabled"))
+        if not wanted:
             return
         try:
-            state = await bridge.call("voice_set", {"language": settings.get("language"), "enabled": True, "mode": services.voice_mode()}, timeout=30)
+            state = await bridge.call(
+                "voice_set",
+                {
+                    "language": settings.get("language"),
+                    "enabled": True,
+                    "mode": mode,
+                    "threshold": settings.get("wake_word_threshold"),
+                },
+                timeout=30,
+            )
             log.info("voice restored", extra={"fields": {"enabled": state.get("enabled"), "missing": state.get("missing")}})
         except Exception as e:  # noqa: BLE001
             log.warning("could not restore voice: %s", e)
@@ -400,7 +416,9 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
                 elif kind == "voice":
                     bridge.voice_event(msg)
                     if msg.get("event") == "wake" and services.live and services.voice_mode() == "live":
-                        asyncio.create_task(_start_live("wake", (msg.get("text") or "").strip() or None))
+                        said_text = (msg.get("text") or "").strip() or None
+                        wake_opening = None if said_text else live.wake_opening_prompt(str(settings.get("address") or "sir"))
+                        asyncio.create_task(_start_live("wake", said=said_text, opening=wake_opening))
                     elif msg.get("event") == "barge" and services.live:
                         src = str(msg.get("source") or "agent_barge_in")
                         asyncio.create_task(services.live.barge(source=src))

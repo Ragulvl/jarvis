@@ -1,12 +1,97 @@
 mod supervisor;
 
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use serde::{Deserialize, Serialize};
 use supervisor::{ConnInfo, Status, Supervisor};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
-const CLOSE_TO_TRAY: bool = false;
+const SHELL_PREFS_FILE: &str = "shell-prefs.json";
+const SHELL_PREFS_TMP: &str = "shell-prefs.json.tmp";
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShellPrefs {
+    pub close_to_tray: bool,
+    pub minimize_to_tray: bool,
+    pub start_minimized: bool,
+}
+
+pub struct ShellState {
+    close_to_tray: AtomicBool,
+    minimize_to_tray: AtomicBool,
+    start_minimized: AtomicBool,
+    quitting: AtomicBool,
+    prefs_dir: PathBuf,
+}
+
+impl ShellState {
+    fn new(prefs_dir: PathBuf, prefs: ShellPrefs) -> Self {
+        Self {
+            close_to_tray: AtomicBool::new(prefs.close_to_tray),
+            minimize_to_tray: AtomicBool::new(prefs.minimize_to_tray),
+            start_minimized: AtomicBool::new(prefs.start_minimized),
+            quitting: AtomicBool::new(false),
+            prefs_dir,
+        }
+    }
+
+    fn update(&self, prefs: ShellPrefs) {
+        self.close_to_tray.store(prefs.close_to_tray, Ordering::SeqCst);
+        self.minimize_to_tray.store(prefs.minimize_to_tray, Ordering::SeqCst);
+        self.start_minimized.store(prefs.start_minimized, Ordering::SeqCst);
+    }
+
+    fn close_to_tray(&self) -> bool {
+        self.close_to_tray.load(Ordering::SeqCst)
+    }
+
+    fn minimize_to_tray(&self) -> bool {
+        self.minimize_to_tray.load(Ordering::SeqCst)
+    }
+
+    fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    fn mark_quitting(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn load_shell_prefs(data_dir: &Path) -> ShellPrefs {
+    let path = data_dir.join(SHELL_PREFS_FILE);
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str::<ShellPrefs>(&raw).unwrap_or_default(),
+        Err(_) => ShellPrefs::default(),
+    }
+}
+
+pub fn save_shell_prefs(data_dir: &Path, prefs: ShellPrefs) -> Result<(), String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("create data dir failed: {e}"))?;
+    let json = serde_json::to_string_pretty(&prefs).map_err(|e| format!("serialize shell prefs failed: {e}"))?;
+    let tmp = data_dir.join(SHELL_PREFS_TMP);
+    let dest = data_dir.join(SHELL_PREFS_FILE);
+    fs::write(&tmp, json).map_err(|e| format!("write shell prefs temp failed: {e}"))?;
+    fs::rename(&tmp, &dest).map_err(|e| format!("replace shell prefs failed: {e}"))
+}
+
+pub fn has_minimized_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|a| a.as_ref() == "--minimized")
+}
+
+pub fn should_hide_on_close(close_to_tray: bool, quitting: bool) -> bool {
+    close_to_tray && !quitting
+}
 
 const WEBVIEW2_REQUIRED_ARGS: &[&str] = &[
     "--disable-background-timer-throttling",
@@ -54,11 +139,40 @@ fn prepare_for_update(sup: tauri::State<Arc<Supervisor>>) {
     sup.prepare_for_update();
 }
 
+#[tauri::command(rename_all = "snake_case")]
+fn set_shell_prefs(
+    state: tauri::State<Arc<ShellState>>,
+    close_to_tray: bool,
+    minimize_to_tray: bool,
+    start_minimized: bool,
+) -> Result<(), String> {
+    let prefs = ShellPrefs {
+        close_to_tray,
+        minimize_to_tray,
+        start_minimized,
+    };
+    state.update(prefs);
+    save_shell_prefs(&state.prefs_dir, prefs)
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+    }
+}
+
+fn toggle_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let visible = w.is_visible().unwrap_or(false);
+        let minimized = w.is_minimized().unwrap_or(false);
+        let focused = w.is_focused().unwrap_or(false);
+        if !visible || minimized || !focused {
+            show_main(app);
+        } else {
+            let _ = w.hide();
+        }
     }
 }
 
@@ -118,11 +232,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // A second launch of the same exe: just focus the existing window.
-            show_main(app);
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // A second launch of the same exe: focus the existing window unless launched --minimized.
+            if !has_minimized_arg(args) {
+                show_main(app);
+            }
         }))
-        .invoke_handler(tauri::generate_handler![get_status, get_connection, restart_services, prepare_for_update])
+        .invoke_handler(tauri::generate_handler![get_status, get_connection, restart_services, prepare_for_update, set_shell_prefs])
         .setup(|app| {
             // Acquire the data-dir instance lock BEFORE the supervisor thread,
             // before runtime.json deletion, and before any backend spawn.
@@ -133,16 +250,29 @@ pub fn run() {
             // Store in managed state so RunEvent::Exit can retrieve it.
             app.manage(sup.clone());
 
+            let prefs = load_shell_prefs(sup.data_dir());
+            let shell_state = Arc::new(ShellState::new(sup.data_dir().to_path_buf(), prefs));
+            app.manage(shell_state.clone());
+
             let show = MenuItem::with_id(app, "show", "Show JARVIS", true, None::<&str>)?;
+            let voice = MenuItem::with_id(app, "voice", "Start Voice Call", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit JARVIS", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &voice, &quit])?;
+            let quit_state = shell_state.clone();
             let mut tray = TrayIconBuilder::new()
                 .tooltip("JARVIS")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => show_main(app),
-                    "quit" => app.exit(0),
+                    "voice" => {
+                        show_main(app);
+                        let _ = app.emit("tray-voice-listen", ());
+                    }
+                    "quit" => {
+                        quit_state.mark_quitting();
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -159,6 +289,28 @@ pub fn run() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+
+            // Respect start_minimized / --minimized before ever flashing the main window.
+            if !prefs.start_minimized && !has_minimized_arg(std::env::args()) {
+                show_main(app.handle());
+            }
+
+            // Register Ctrl+Alt+J off setup()'s main-thread blocking call so run_on_main_thread()
+            // dispatches once the event loop is pumping; failures warn and never crash boot.
+            let sc_app = app.handle().clone();
+            let sc_sup = sup.clone();
+            std::thread::spawn(move || {
+                let toggle = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyJ);
+                if let Err(e) = sc_app.global_shortcut().on_shortcut(toggle, |app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        toggle_main(app);
+                    }
+                }) {
+                    let msg = format!("Could not register global shortcut Ctrl+Alt+J: {e}");
+                    eprintln!("JARVIS: {msg}");
+                    sc_sup.log_startup(&msg);
+                }
+            });
 
             // Supervisor::start() spawns the background thread.  The supervisor
             // (and therefore the InstanceLock) lives in managed state for the
@@ -208,11 +360,25 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if CLOSE_TO_TRAY {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+            let Some(st) = window.try_state::<Arc<ShellState>>() else {
+                return;
+            };
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    if should_hide_on_close(st.close_to_tray(), st.is_quitting()) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                 }
+                WindowEvent::Resized(_) => {
+                    if st.minimize_to_tray()
+                        && window.is_minimized().unwrap_or(false)
+                        && window.is_visible().unwrap_or(false)
+                    {
+                        let _ = window.hide();
+                    }
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())
@@ -230,7 +396,73 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_webview2_browser_args, WEBVIEW2_REQUIRED_ARGS};
+    use super::{
+        has_minimized_arg, load_shell_prefs, merge_webview2_browser_args, save_shell_prefs,
+        should_hide_on_close, ShellPrefs, WEBVIEW2_REQUIRED_ARGS,
+    };
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("jarvis_{tag}_{}_{}", std::process::id(), nanos))
+    }
+
+    #[test]
+    fn shell_prefs_defaults_when_missing_or_corrupt() {
+        let dir = unique_tmp_dir("prefs_default");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(load_shell_prefs(&dir), ShellPrefs::default());
+
+        std::fs::write(dir.join("shell-prefs.json"), "{not-valid-json").unwrap();
+        assert_eq!(load_shell_prefs(&dir), ShellPrefs::default());
+
+        // Partial JSON keeps missing fields at false default.
+        std::fs::write(dir.join("shell-prefs.json"), r#"{"close_to_tray": true}"#).unwrap();
+        assert_eq!(
+            load_shell_prefs(&dir),
+            ShellPrefs {
+                close_to_tray: true,
+                minimize_to_tray: false,
+                start_minimized: false,
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_prefs_save_and_load_roundtrip_and_overwrite() {
+        let dir = unique_tmp_dir("prefs_roundtrip");
+        let first = ShellPrefs {
+            close_to_tray: true,
+            minimize_to_tray: false,
+            start_minimized: true,
+        };
+        save_shell_prefs(&dir, first).unwrap();
+        assert_eq!(load_shell_prefs(&dir), first);
+        assert!(!dir.join("shell-prefs.json.tmp").exists());
+
+        let second = ShellPrefs {
+            close_to_tray: false,
+            minimize_to_tray: true,
+            start_minimized: false,
+        };
+        save_shell_prefs(&dir, second).unwrap();
+        assert_eq!(load_shell_prefs(&dir), second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_prefs_helpers_handle_minimized_arg_and_quit_override() {
+        assert!(has_minimized_arg(["jarvis.exe", "--minimized"]));
+        assert!(!has_minimized_arg(["jarvis.exe", "--other"]));
+        assert!(should_hide_on_close(true, false));
+        assert!(!should_hide_on_close(true, true));
+        assert!(!should_hide_on_close(false, false));
+    }
 
     #[test]
     fn appends_all_required_webview2_flags_to_empty_env() {

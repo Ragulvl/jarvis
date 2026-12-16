@@ -83,8 +83,18 @@ export default function BrowserPanel({ conn, onClose }: { conn: Connection | nul
 
   useEffect(() => {
     refresh();
-    const t = window.setInterval(refresh, 4000); // JARVIS opens tabs (shop, gmail, whatsapp, maps) as it works
-    return () => window.clearInterval(t);
+    const t = window.setInterval(() => {
+      if (document.hidden) return;
+      void refresh();
+    }, 4000); // JARVIS opens tabs (shop, gmail, whatsapp, maps) as it works
+    const onVis = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [refresh]);
 
   // Attach to the chosen tab and stream it.

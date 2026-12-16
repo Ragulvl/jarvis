@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -26,6 +27,9 @@ BARGE_IN_MODES = ("auto", "sensitive", "conservative", "manual")
 LIVE_IDLE_TIMEOUT_MIN = 30
 LIVE_IDLE_TIMEOUT_MAX = 1800
 LIVE_IDLE_TIMEOUT_DEFAULT = 120
+WAKE_THRESHOLD_MIN = 0.20
+WAKE_THRESHOLD_MAX = 0.90
+WAKE_THRESHOLD_DEFAULT = 0.35
 
 
 def normalize_live_idle_timeout_s(value: Any) -> int:
@@ -37,6 +41,19 @@ def normalize_live_idle_timeout_s(value: Any) -> int:
     except (TypeError, ValueError):
         return LIVE_IDLE_TIMEOUT_DEFAULT
     return max(LIVE_IDLE_TIMEOUT_MIN, min(LIVE_IDLE_TIMEOUT_MAX, secs))
+
+
+def normalize_wake_word_threshold(value: Any) -> float:
+    """Clamp OpenWakeWord detection threshold to 0.20..0.90 (default 0.35)."""
+    if isinstance(value, bool) or value is None:
+        return WAKE_THRESHOLD_DEFAULT
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError):
+        return WAKE_THRESHOLD_DEFAULT
+    if not math.isfinite(threshold):
+        return WAKE_THRESHOLD_DEFAULT
+    return round(max(WAKE_THRESHOLD_MIN, min(WAKE_THRESHOLD_MAX, threshold)), 2)
 
 
 def normalize_language(value: Any) -> str:
@@ -77,12 +94,17 @@ DEFAULTS: dict[str, Any] = {
     "voice_barge_in": True,
     "barge_in_mode": "auto",  # auto | sensitive | conservative | manual
     "live_idle_timeout_s": LIVE_IDLE_TIMEOUT_DEFAULT,  # auto-sleep seconds when Live session is silent (30..1800)
+    "wake_word_enabled": False,  # offline OpenWakeWord 'Hey JARVIS' listener while in live mode
+    "wake_word_threshold": WAKE_THRESHOLD_DEFAULT,  # 0.20..0.90 OpenWakeWord trigger threshold
     "audio_input_device": "",
     "audio_output_device": "",
     "instructions": "",  # Customize > Instructions: how the user wants JARVIS to behave, in their own words  # live: Gemini Live speech-to-speech; local: wake word + Whisper + Piper, offline
     "language": "en",  # en | hi: the interface, JARVIS's replies and the offline voice
     "theme": "scifi",  # scifi | dark | light: the look around the core, on this PC (not synced)
     "reduced_effects": False,  # freeze Arc Reactor and background CSS animations for low CPU/battery use
+    "close_to_tray": False,  # hide main window to system tray instead of exiting when clicking X
+    "minimize_to_tray": False,  # hide main window to system tray when minimized
+    "start_minimized": False,  # launch hidden in system tray on boot
     "calendars": [],  # calendars linked by their private address: {name}; the address itself is a secret (calendars.py)
     "calendar_outlook": False,  # also read and add events in classic Outlook on this PC
     "gmail_address": "",
@@ -101,10 +123,11 @@ DEFAULTS: dict[str, Any] = {
     "key_binding": {},  # provider -> {url: the base URL its key was entered for, at: when}
 }
 PROFILE_FIELDS = ("user_name", "address", "proactive_alerts", "voice_enabled", "voice_mode", "voice_barge_in", "barge_in_mode",
-                  "live_idle_timeout_s", "audio_input_device", "audio_output_device", "startup_briefing",
+                  "live_idle_timeout_s", "wake_word_enabled", "wake_word_threshold", "audio_input_device", "audio_output_device", "startup_briefing",
                   "full_control", "autonomy_level", "permissions", "presence_greetings", "followups", "onboarded", "instructions",
                   "language", "embed_provider", "calendars", "calendar_outlook", "gmail_address", "smtp_host", "smtp_port",
-                  "imap_host", "imap_port", "heartbeat", "sync", "apps", "a2a_server", "theme", "reduced_effects")
+                  "imap_host", "imap_port", "heartbeat", "sync", "apps", "a2a_server", "theme", "reduced_effects",
+                  "close_to_tray", "minimize_to_tray", "start_minimized")
 PROVIDER_FIELDS = ("chat_model", "embed_model", "base_url")
 
 # A key entered together with a new provider address (one save) stays bound to the new address;
@@ -192,6 +215,10 @@ class SettingsStore:
                 return normalize_embed_provider(val)
             if key == "live_idle_timeout_s":
                 return normalize_live_idle_timeout_s(val)
+            if key == "wake_word_threshold":
+                return normalize_wake_word_threshold(val)
+            if key in ("close_to_tray", "minimize_to_tray", "start_minimized", "wake_word_enabled"):
+                return bool(val)
             if key == "barge_in_mode":
                 barge_bool = bool(self._data.get("voice_barge_in", True))
                 if val is None or str(val).strip().lower() not in BARGE_IN_MODES:
@@ -223,6 +250,10 @@ class SettingsStore:
                         self._data[k] = normalize_embed_provider(v)
                     elif k == "live_idle_timeout_s":
                         self._data[k] = normalize_live_idle_timeout_s(v)
+                    elif k == "wake_word_threshold":
+                        self._data[k] = normalize_wake_word_threshold(v)
+                    elif k in ("close_to_tray", "minimize_to_tray", "start_minimized", "wake_word_enabled"):
+                        self._data[k] = bool(v)
                     else:
                         self._data[k] = v
             self._save()
@@ -379,6 +410,9 @@ class SettingsStore:
         profile["language"] = normalize_language(profile.get("language"))
         profile["embed_provider"] = normalize_embed_provider(profile.get("embed_provider"))
         profile["live_idle_timeout_s"] = normalize_live_idle_timeout_s(profile.get("live_idle_timeout_s"))
+        profile["wake_word_threshold"] = normalize_wake_word_threshold(profile.get("wake_word_threshold"))
+        for tray_key in ("close_to_tray", "minimize_to_tray", "start_minimized", "wake_word_enabled"):
+            profile[tray_key] = bool(profile.get(tray_key, False))
         raw_barge = profile.get("voice_barge_in", True)
         if profile.get("barge_in_mode") in BARGE_IN_MODES:
             mode = str(profile["barge_in_mode"])

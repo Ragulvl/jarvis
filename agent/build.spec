@@ -6,7 +6,7 @@ installer stays lean while Gemini Live (PortAudio/sounddevice) works out of the 
 """
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).resolve()
 COMMON = ROOT.parent / "common"
@@ -15,11 +15,13 @@ hiddenimports = (
     collect_submodules("jarvis_agent")
     + collect_submodules("jarvis_common")
     + collect_submodules("numpy")
+    + collect_submodules("onnxruntime")
     + [
         "sounddevice",
         "_sounddevice",
         "_sounddevice_data",
         "numpy",
+        "onnxruntime",
         "psutil",
         "websockets",
         "pyperclip",
@@ -36,11 +38,14 @@ hiddenimports = (
 datas = (
     collect_data_files("sounddevice", include_py_files=False)
     + collect_data_files("_sounddevice_data", include_py_files=False)
+    + collect_data_files("onnxruntime", include_py_files=False)
+    + copy_metadata("onnxruntime")
 )
 binaries = (
     collect_dynamic_libs("sounddevice")
     + collect_dynamic_libs("_sounddevice_data")
     + collect_dynamic_libs("numpy")
+    + collect_dynamic_libs("onnxruntime")
 )
 
 a = Analysis(
@@ -57,7 +62,6 @@ a = Analysis(
         "matplotlib",
         "scipy",
         "torch",
-        "onnxruntime",
         "sherpa_onnx",
         "openwakeword",
         "pytest",

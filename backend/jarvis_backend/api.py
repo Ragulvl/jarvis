@@ -413,9 +413,14 @@ class SettingsIn(BaseModel):
     language: Literal["en", "hi"] | None = None
     theme: Literal["scifi", "dark", "light"] | None = None
     reduced_effects: bool | None = None
+    close_to_tray: bool | None = None
+    minimize_to_tray: bool | None = None
+    start_minimized: bool | None = None
     voice_barge_in: bool | None = None
     barge_in_mode: Literal["auto", "sensitive", "conservative", "manual"] | None = None
     live_idle_timeout_s: int | None = None
+    wake_word_enabled: bool | None = None
+    wake_word_threshold: float | None = None
     audio_input_device: str | None = Field(default=None, max_length=200)
     audio_output_device: str | None = Field(default=None, max_length=200)
     calendar_outlook: bool | None = None
@@ -681,7 +686,9 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                                                    "followups", "onboarded", "instructions",
                                                    "language", "embed_provider", "calendar_outlook", "gmail_address",
                                                    "smtp_host", "smtp_port", "imap_host", "imap_port", "theme", "reduced_effects",
-                                                   "voice_barge_in", "barge_in_mode", "live_idle_timeout_s", "audio_input_device", "audio_output_device") if k in changes}
+                                                   "close_to_tray", "minimize_to_tray", "start_minimized",
+                                                   "voice_barge_in", "barge_in_mode", "live_idle_timeout_s",
+                                                   "wake_word_enabled", "wake_word_threshold", "audio_input_device", "audio_output_device") if k in changes}
         if "gmail_app_password" in changes:
             svc.settings.set_gmail_app_password(changes.pop("gmail_app_password") or "")
         if "permissions" in profile:
@@ -704,11 +711,23 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                 await svc.bridge.call("audio_config", cfg_payload, timeout=10)
             except (AgentUnavailable, AgentError) as e:
                 log.warning("audio config sync failed: %s", e)
-        if "language" in profile and svc.settings.get("voice_enabled") and svc.bridge.connected:
-            try:  # the offline voice listens and speaks in the new language from now on
-                await svc.bridge.call("voice_set", {"language": profile["language"], "enabled": True, "mode": svc.voice_mode()}, timeout=30)
-            except (AgentUnavailable, AgentError) as e:
-                log.warning("voice language not changed: %s", e)
+        mode = svc.voice_mode()
+        wake_wanted = bool(svc.settings.get("wake_word_enabled")) if mode == "live" else bool(svc.settings.get("voice_enabled"))
+        if any(k in profile for k in ("language", "wake_word_enabled", "wake_word_threshold")) and svc.bridge.connected:
+            if mode == "live" or ("language" in profile and svc.settings.get("voice_enabled")):
+                try:  # keep agent wake listener / offline recognizer aligned with saved voice preferences
+                    await svc.bridge.call(
+                        "voice_set",
+                        {
+                            "language": str(svc.settings.get("language") or "en"),
+                            "enabled": wake_wanted,
+                            "mode": mode,
+                            "threshold": svc.settings.get("wake_word_threshold"),
+                        },
+                        timeout=30,
+                    )
+                except (AgentUnavailable, AgentError) as e:
+                    log.warning("voice wake sync not applied: %s", e)
 
         pid = changes.pop("provider", None) or svc.settings.provider
         if pid not in PRESETS:
@@ -1970,7 +1989,16 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                     await svc.bridge.push({"type": "speaker_flush"})
                     await svc.bridge.call("stop_speaking", {}, timeout=5)
                 if was_offline:
-                    await svc.bridge.call("voice_set", {"language": svc.settings.get("language"), "enabled": bool(svc.settings.get("voice_enabled")), "mode": "live"}, timeout=10)
+                    await svc.bridge.call(
+                        "voice_set",
+                        {
+                            "language": svc.settings.get("language"),
+                            "enabled": bool(svc.settings.get("wake_word_enabled")),
+                            "mode": "live",
+                            "threshold": svc.settings.get("wake_word_threshold"),
+                        },
+                        timeout=10,
+                    )
             except (AgentUnavailable, AgentError):
                 pass
             try:
@@ -1987,9 +2015,19 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
     async def voice_mode(body: VoiceModeIn) -> dict[str, Any]:
         svc.settings.update_profile({"voice_mode": body.mode})
         svc.offline_voice_until = 0.0  # the user chose: try it now
-        if svc.settings.get("voice_enabled"):
+        wanted = bool(svc.settings.get("wake_word_enabled")) if body.mode == "live" else bool(svc.settings.get("voice_enabled"))
+        if svc.bridge.connected:
             try:
-                await svc.bridge.call("voice_set", {"language": svc.settings.get("language"), "enabled": True, "mode": body.mode}, timeout=30)
+                await svc.bridge.call(
+                    "voice_set",
+                    {
+                        "language": svc.settings.get("language"),
+                        "enabled": wanted,
+                        "mode": body.mode,
+                        "threshold": svc.settings.get("wake_word_threshold"),
+                    },
+                    timeout=30,
+                )
             except (AgentUnavailable, AgentError):
                 pass
         return {"mode": body.mode}
@@ -2013,18 +2051,130 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
     @r.get("/voice")
     async def voice_status() -> dict[str, Any]:
         try:
-            return await svc.bridge.call("voice_status", timeout=20)
+            state = await svc.bridge.call("voice_status", timeout=20)
         except (AgentUnavailable, AgentError) as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
+        if not isinstance(state, dict):
+            state = {}
+        return {
+            **state,
+            "wake_word_enabled": bool(svc.settings.get("wake_word_enabled")),
+            "wake_word_threshold": svc.settings.get("wake_word_threshold"),
+            "live_active": bool(state.get("live_active") or (svc.live and svc.live.active)),
+        }
 
     @r.post("/voice")
     async def voice_toggle(body: VoiceIn) -> dict[str, Any]:
+        mode = svc.voice_mode()
         try:
-            state = await svc.bridge.call("voice_set", {"language": svc.settings.get("language"), "enabled": body.enabled, "mode": svc.voice_mode()}, timeout=30)
+            state = await svc.bridge.call(
+                "voice_set",
+                {
+                    "language": svc.settings.get("language"),
+                    "enabled": body.enabled,
+                    "mode": mode,
+                    "threshold": svc.settings.get("wake_word_threshold"),
+                },
+                timeout=30,
+            )
         except (AgentUnavailable, AgentError) as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
-        svc.settings.update_profile({"voice_enabled": bool(state.get("enabled"))})
-        return state
+        if not isinstance(state, dict):
+            state = {}
+        if mode == "live":
+            svc.settings.update_profile({"wake_word_enabled": bool(state.get("enabled"))})
+        else:
+            svc.settings.update_profile({"voice_enabled": bool(state.get("enabled"))})
+        return {
+            **state,
+            "wake_word_enabled": bool(svc.settings.get("wake_word_enabled")),
+            "wake_word_threshold": svc.settings.get("wake_word_threshold"),
+            "live_active": bool(state.get("live_active") or (svc.live and svc.live.active)),
+        }
+
+    @r.get("/voice/wake/status")
+    async def voice_wake_status() -> dict[str, Any]:
+        try:
+            st = await svc.bridge.call("wake_status", timeout=15)
+        except (AgentUnavailable, AgentError) as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+        if not isinstance(st, dict):
+            st = {}
+        return {
+            **st,
+            "wake_word_enabled": bool(svc.settings.get("wake_word_enabled")),
+            "wake_word_threshold": svc.settings.get("wake_word_threshold"),
+            "live_active": bool(st.get("live_active") or (svc.live and svc.live.active)),
+        }
+
+    @r.post("/voice/wake/download")
+    async def voice_wake_download() -> dict[str, Any]:
+        try:
+            st = await svc.bridge.call("voice_download_wake_models", timeout=180)
+        except (AgentUnavailable, AgentError) as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+        if not isinstance(st, dict):
+            st = {}
+        if st.get("ready") and svc.voice_mode() == "live" and svc.settings.get("wake_word_enabled"):
+            try:
+                await svc.bridge.call(
+                    "voice_set",
+                    {
+                        "language": str(svc.settings.get("language") or "en"),
+                        "enabled": True,
+                        "mode": "live",
+                        "threshold": svc.settings.get("wake_word_threshold"),
+                    },
+                    timeout=30,
+                )
+            except (AgentUnavailable, AgentError):
+                pass
+        return {
+            **st,
+            "wake_word_enabled": bool(svc.settings.get("wake_word_enabled")),
+            "wake_word_threshold": svc.settings.get("wake_word_threshold"),
+            "live_active": bool(st.get("live_active") or (svc.live and svc.live.active)),
+        }
+
+    @r.post("/voice/wake/enroll/sample")
+    async def voice_wake_enroll_sample() -> dict[str, Any]:
+        """Record one ~2.2 s 'Hey JARVIS' sample for personal two-stage voice verification."""
+        if svc.live and svc.live.active:
+            await svc.live.stop()
+        try:
+            return await svc.bridge.call("voice_wake_enroll_sample", {"duration_s": 2.2}, timeout=20)
+        except (AgentUnavailable, AgentError) as e:
+            raise HTTPException(status_code=400 if isinstance(e, AgentError) else 503, detail=str(e)) from e
+
+    @r.post("/voice/wake/enroll/finish")
+    async def voice_wake_enroll_finish() -> dict[str, Any]:
+        try:
+            st = await svc.bridge.call("voice_wake_enroll_finish", timeout=15)
+        except (AgentUnavailable, AgentError) as e:
+            raise HTTPException(status_code=400 if isinstance(e, AgentError) else 503, detail=str(e)) from e
+        if not isinstance(st, dict):
+            st = {}
+        return {
+            **st,
+            "wake_word_enabled": bool(svc.settings.get("wake_word_enabled")),
+            "wake_word_threshold": svc.settings.get("wake_word_threshold"),
+            "live_active": bool(st.get("live_active") or (svc.live and svc.live.active)),
+        }
+
+    @r.delete("/voice/wake/enroll")
+    async def voice_wake_enroll_clear() -> dict[str, Any]:
+        try:
+            st = await svc.bridge.call("voice_wake_enroll_clear", timeout=15)
+        except (AgentUnavailable, AgentError) as e:
+            raise HTTPException(status_code=400 if isinstance(e, AgentError) else 503, detail=str(e)) from e
+        if not isinstance(st, dict):
+            st = {}
+        return {
+            **st,
+            "wake_word_enabled": bool(svc.settings.get("wake_word_enabled")),
+            "wake_word_threshold": svc.settings.get("wake_word_threshold"),
+            "live_active": bool(st.get("live_active") or (svc.live and svc.live.active)),
+        }
 
     @r.post("/voice/enroll")
     async def voice_enroll() -> dict[str, Any]:

@@ -981,7 +981,47 @@ def voice_forget(_: dict[str, Any]) -> dict[str, Any]:
 
 @action
 def voice_set(args: dict[str, Any]) -> dict[str, Any]:
-    return voice.instance().set_enabled(bool(args.get("enabled")), args.get("mode"), args.get("language"))
+    return voice.instance().set_enabled(
+        bool(args.get("enabled")),
+        args.get("mode"),
+        args.get("language"),
+        args.get("threshold"),
+    )
+
+
+@action
+def voice_live_state(args: dict[str, Any]) -> dict[str, Any]:
+    return voice.instance().set_live_active(bool(args.get("active")))
+
+
+@action
+def wake_status(_: dict[str, Any]) -> dict[str, Any]:
+    return voice.instance().wake_status()
+
+
+@action
+def voice_download_wake_models(_: dict[str, Any]) -> dict[str, Any]:
+    res = voice.download_wake_models()
+    v = voice.instance()
+    return {**v.wake_status(), **res}
+
+
+@action
+def voice_wake_enroll_sample(args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return voice.instance().record_wake_sample(float(args.get("duration_s") or 2.2))
+    except RuntimeError as e:
+        raise ActionError(str(e)) from e
+
+
+@action
+def voice_wake_enroll_finish(_: dict[str, Any]) -> dict[str, Any]:
+    return voice.instance().finish_wake_enrollment()
+
+
+@action
+def voice_wake_enroll_clear(_: dict[str, Any]) -> dict[str, Any]:
+    return voice.instance().clear_wake_enrollment()
 
 
 _LIVE: live_audio.LiveAudio | None = None
@@ -1056,6 +1096,7 @@ def voice_status(_: dict[str, Any]) -> dict[str, Any]:
     v = voice.instance()
     sv = speaker.verifier()
     prep = voice.prepare()
+    wake_st = v.wake_status()
     asr_st = asr.status()
     piper_ready = bool(prep.get("piper") and Path(prep.get("voice_model") or "").is_file())
     stt_ready = bool(asr_st.get("asr_ready") or (prep.get("whisper") and voice.FILES["whisper_model"] not in prep.get("missing", [])))
@@ -1072,6 +1113,18 @@ def voice_status(_: dict[str, Any]) -> dict[str, Any]:
         "offline_ready": bool(piper_ready and stt_ready),
         **prep,
         **asr_st,
+        "wake_ready": wake_st["ready"],
+        "wake_models_installed": wake_st["models_installed"],
+        "wake_missing": wake_st["missing"],
+        "wake_downloading": wake_st["downloading"],
+        "wake_error": wake_st["error"],
+        "wake_threshold": wake_st["threshold"],
+        "live_active": wake_st["live_active"],
+        "mic_open": wake_st["mic_open"],
+        "mic_error": wake_st["mic_error"],
+        "verifier_enrolled": wake_st["verifier_enrolled"],
+        "verifier_samples": wake_st["verifier_samples"],
+        "pending_samples": wake_st["pending_samples"],
         "speaker_model": sv is not None,
         "voiceprint": bool(sv and sv.enrolled),
     }

@@ -28,8 +28,18 @@ export default function AutomationsCard({ conn }: { conn: Connection | null }) {
 
   useEffect(() => {
     load();
-    const t = window.setInterval(load, 10_000); // runs finish on their own; keep the list current
-    return () => window.clearInterval(t);
+    const t = window.setInterval(() => {
+      if (document.hidden) return;
+      void load();
+    }, 10_000); // runs finish on their own; keep the list current
+    const onVis = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [load]);
 
   const act = async (fn: () => Promise<unknown>, done?: string) => {

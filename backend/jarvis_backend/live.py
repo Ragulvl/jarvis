@@ -45,6 +45,19 @@ MODELS = (
     "gemini-2.5-flash-native-audio-preview-09-2025",
 )
 LIVE_MISSING_KEY_MSG = "Live voice requires a Gemini API key in Settings -> AI & models"
+
+
+def wake_opening_prompt(address: str = "sir") -> str:
+    """Short wake-word opening cue so Gemini greets briefly once WebView2 audio attaches."""
+    who = (address or "sir").strip() or "sir"
+    return (
+        f"[The user just called you by name ('Hey JARVIS') to wake you up. Reply immediately in 2-4 natural spoken words — "
+        f"vary casually across short replies like 'Yes, {who}?', 'Hmm? Yes, {who}.', 'Right here, {who}.', "
+        f"'Go ahead, {who}.' — and then wait silently for their request.]"
+    )
+
+
+WAKE_OPENING_PROMPT = wake_opening_prompt()
 VOICE = "Charon"  # a deep, composed male voice
 IDLE_S = 120.0  # 2 minutes of total silence before auto-sleeping an idle Live session (default; configurable 30..1800s)
 RECONNECTS = 5  # bounded consecutive reconnect attempts without a healthy completed turn
@@ -993,6 +1006,8 @@ class LiveVoice:
         self.fsm.reset(uuid.uuid4().hex[:12])
         if self._web_ws is not None:
             self._web_session_id = self.fsm.session_id
+        else:
+            self._web_attached_ev.clear()
         self._available = None
         self._api_version = LIVE_API_VERSION
         self._dropped_mic = 0
@@ -1565,13 +1580,24 @@ class LiveVoice:
         self._handle = None
         self._barged = False
         key = (self.api_key() or "").strip()
+        live_notified = False
         try:
             if not key:
                 raise LiveError(LIVE_MISSING_KEY_MSG)
             self.fsm.transition(VoiceState.CONNECTING, reason=origin or "start", trace_fn=self._trace)
             self.emit({"event": "live_connecting", "origin": origin, "session_id": run_sid, "fsm_state": self.fsm.state.value, "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch})
+            try:
+                await self.call_agent("voice_live_state", {"active": True}, timeout=5)
+                live_notified = True
+            except Exception:  # noqa: BLE001 - agent may be absent in standalone/unit tests
+                pass
             client, cm, session, model, api_version = await self._connect_best(genai, types, key)
         except Exception as e:  # noqa: BLE001
+            if live_notified:
+                try:
+                    await self.call_agent("voice_live_state", {"active": False}, timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
             msg = _scrub_secret(str(e), key)
             self.fsm.transition(VoiceState.IDLE, reason="connect_failed", trace_fn=self._trace)
             self.emit({"event": "error", "message": msg, "session_id": run_sid, "fsm_state": self.fsm.state.value, "turn_id": self.fsm.turn_id, "epoch": self.fsm.epoch})
@@ -1669,9 +1695,11 @@ class LiveVoice:
         total_reconnects = 0
         slow: SlowLine | None = None
         try:
-            if not self.web_audio_connected() and self._web_audio_pending and self._web_audio_pending():
+            if not self.web_audio_connected() and self._web_audio_pending is not None and (
+                self._web_audio_pending() or origin == "wake"
+            ):
                 try:
-                    await asyncio.wait_for(self._web_attached_ev.wait(), timeout=1.5)
+                    await asyncio.wait_for(self._web_attached_ev.wait(), timeout=2.5 if origin == "wake" else 1.5)
                 except asyncio.TimeoutError:
                     pass
             if self.web_audio_connected():
@@ -2309,6 +2337,11 @@ class LiveVoice:
                     await self._push_web_json({"type": "stop", "reason": "session_end", "session_id": run_sid})
             except Exception:  # noqa: BLE001
                 pass
+            if live_notified:
+                try:
+                    await self.call_agent("voice_live_state", {"active": False}, timeout=5)
+                except Exception:  # noqa: BLE001 - agent may be gone
+                    pass
             try:
                 await cm.__aexit__(None, None, None)
             except Exception:  # noqa: BLE001

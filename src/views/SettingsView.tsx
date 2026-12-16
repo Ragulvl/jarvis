@@ -5,10 +5,10 @@ import BackupCard from "./BackupCard";
 import DeveloperCard from "./DeveloperCard";
 import { LANGS, setLang, t as tr } from "../i18n";
 import { THEMES, setReducedEffects, setTheme, useReducedEffects, useTheme } from "../theme";
-import { ApiError, BackendHealthInfo, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, enrollVoice, forgetVoice, getHealth, getModels, getProviders, getSettings, getVoice, getVoiceDevices, kiroConnect, kiroDisconnect, kiroStatus, putSettings, setVoice, setVoiceMode, startGateway, testEmail } from "../api";
+import { ApiError, BackendHealthInfo, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, WakeWordStatus, clearWakeEnrollment, downloadWakeModels, enrollVoice, finishWakeEnrollment, forgetVoice, getHealth, getModels, getProviders, getSettings, getVoice, getVoiceDevices, getWakeStatus, kiroConnect, kiroDisconnect, kiroStatus, putSettings, recordWakeSample, setVoice, setVoiceMode, startGateway, testEmail } from "../api";
 import { UpdateCheckResult, checkForAppUpdate, downloadAndInstallUpdate, getLastUpdateCheck, subscribeUpdateCheck } from "../updater";
 import { MicIcon, RefreshIcon, StarIcon, WaveformIcon } from "../components/Icons";
-import type { Connection } from "../shell";
+import { Connection, syncShellPrefs } from "../shell";
 
 type Note = { tone: "ok" | "bad"; text: string } | null;
 type Tab = "general" | "ai" | "voice" | "permissions" | "backup" | "developers" | "system";
@@ -22,7 +22,28 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "system", label: "System" },
 ];
 const TAB_KEY = "jarvis.settingsTab";
-type Section = "provider" | "model" | "profile" | "voice" | "email";
+type Section = "provider" | "model" | "profile" | "voice" | "wake" | "email" | "tray";
+
+function wakeBadgeInfo(
+  s: Settings,
+  voice: VoiceStatus | null,
+  wakeStatus: WakeWordStatus | null,
+  downloading: boolean,
+): { text: string; tone: string; installed: boolean | undefined; ready: boolean; downloadingNow: boolean } {
+  const downloadingNow = downloading || !!wakeStatus?.downloading || !!voice?.wake_downloading;
+  const installed = wakeStatus ? wakeStatus.models_installed : voice?.wake_models_installed;
+  const ready = !!(wakeStatus ? wakeStatus.ready : voice?.wake_ready);
+  const enabled = !!s.wake_word_enabled;
+  const liveActive = !!(wakeStatus?.live_active ?? voice?.live_active);
+  const micError = wakeStatus ? (wakeStatus.mic_error ?? "") : (voice?.mic_error ?? "");
+  if (downloadingNow) return { text: "Downloading...", tone: "warn", installed, ready, downloadingNow };
+  if (installed === false) return { text: "Models not installed", tone: "warn", installed, ready, downloadingNow };
+  if (enabled && liveActive) return { text: "Paused during Live call", tone: "warn", installed, ready, downloadingNow };
+  if (enabled && micError) return { text: "Mic unavailable", tone: "bad", installed, ready, downloadingNow };
+  if (enabled && ready) return { text: "Listening locally", tone: "ok", installed, ready, downloadingNow };
+  if (installed === undefined && !voice && !wakeStatus) return { text: "Checking...", tone: "", installed, ready, downloadingNow };
+  return { text: "Disabled", tone: "", installed, ready, downloadingNow };
+}
 
 export default function SettingsView({ conn, onChanged }: { conn: Connection | null; onChanged: () => void }) {
   const [s, setS] = useState<Settings | null>(null);
@@ -39,8 +60,14 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const [models, setModels] = useState<{ chat: ModelInfo[]; embed: ModelInfo[] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
-  const [notes, setNotes] = useState<Record<Section, Note>>({ provider: null, model: null, profile: null, voice: null, email: null });
+  const [notes, setNotes] = useState<Record<Section, Note>>({ provider: null, model: null, profile: null, voice: null, wake: null, email: null, tray: null });
   const [voice, setVoiceStatus] = useState<VoiceStatus | null>(null);
+  const [wakeStatus, setWakeStatus] = useState<WakeWordStatus | null>(null);
+  const [wakeDownloading, setWakeDownloading] = useState(false);
+  const [wakeTraining, setWakeTraining] = useState(false);
+  const [wakeEnrollCount, setWakeEnrollCount] = useState(0);
+  const [wakeRecording, setWakeRecording] = useState(false);
+  const [wakeEnrollBusy, setWakeEnrollBusy] = useState(false);
   const [devices, setDevices] = useState<VoiceDevices | null>(null);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [kiroInfo, setKiroInfo] = useState<KiroStatus | null>(null);
@@ -125,6 +152,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   useEffect(() => {
     if (!conn) return;
     getVoice(conn).then(setVoiceStatus).catch((e) => note("voice", { tone: "bad", text: (e as Error).message }));
+    getWakeStatus(conn).then(setWakeStatus).catch(() => {});
     loadDevices();
   }, [conn, loadDevices]);
 
@@ -150,6 +178,77 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
     await forgetVoice(conn).catch((e) => note("voice", { tone: "bad", text: (e as Error).message }));
     setVoiceStatus(await getVoice(conn).catch(() => voice));
     note("voice", { tone: "ok", text: "Voiceprint deleted. Anyone saying “Jarvis” can wake it again." });
+  };
+
+  const downloadWake = async () => {
+    if (!conn) return;
+    setWakeDownloading(true);
+    note("wake", null);
+    try {
+      const st = await downloadWakeModels(conn);
+      setWakeStatus(st);
+      const v = await getVoice(conn).catch(() => null);
+      if (v) setVoiceStatus(v);
+      if (st.ready) note("wake", { tone: "ok", text: "Hey JARVIS wake word models installed." });
+      else note("wake", { tone: "bad", text: st.error ?? `Missing files: ${st.missing.join(", ")}.` });
+    } catch (e) {
+      note("wake", { tone: "bad", text: (e as Error).message });
+    } finally {
+      setWakeDownloading(false);
+    }
+  };
+
+  const captureWakeSample = async () => {
+    if (!conn) return;
+    setWakeRecording(true);
+    note("wake", null);
+    try {
+      const r = await recordWakeSample(conn);
+      if (!r.ok) {
+        note("wake", { tone: "bad", text: r.error ?? "Clip was too quiet — say 'Hey JARVIS' naturally and try again." });
+        setWakeEnrollCount(r.count ?? wakeEnrollCount);
+        return;
+      }
+      setWakeEnrollCount(r.count);
+      if (r.count >= (r.target || 5)) {
+        setWakeEnrollBusy(true);
+        const fin = await finishWakeEnrollment(conn);
+        setWakeStatus(fin);
+        const v = await getVoice(conn).catch(() => null);
+        if (v) setVoiceStatus(v);
+        if (fin.ok) {
+          setWakeTraining(false);
+          setWakeEnrollCount(0);
+          note("wake", { tone: "ok", text: `Voice Match active (${fin.verifier_samples ?? fin.samples ?? r.count} samples).` });
+        } else {
+          note("wake", { tone: "bad", text: fin.error ?? "Could not save Personal Voice Match." });
+        }
+      }
+    } catch (e) {
+      note("wake", { tone: "bad", text: (e as Error).message });
+    } finally {
+      setWakeRecording(false);
+      setWakeEnrollBusy(false);
+    }
+  };
+
+  const resetWakeEnrollment = async () => {
+    if (!conn) return;
+    setWakeEnrollBusy(true);
+    note("wake", null);
+    try {
+      const st = await clearWakeEnrollment(conn);
+      setWakeStatus(st);
+      const v = await getVoice(conn).catch(() => null);
+      if (v) setVoiceStatus(v);
+      setWakeTraining(false);
+      setWakeEnrollCount(0);
+      note("wake", { tone: "ok", text: "Personal Voice Match reset." });
+    } catch (e) {
+      note("wake", { tone: "bad", text: (e as Error).message });
+    } finally {
+      setWakeEnrollBusy(false);
+    }
   };
 
   const toggleVoice = async (on: boolean) => {
@@ -211,6 +310,20 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
     }
   };
 
+  const saveTrayPref = (
+    key: "close_to_tray" | "minimize_to_tray" | "start_minimized",
+    next: boolean,
+    okText: string,
+  ) => {
+    const nextPrefs = {
+      close_to_tray: key === "close_to_tray" ? next : Boolean(s?.close_to_tray),
+      minimize_to_tray: key === "minimize_to_tray" ? next : Boolean(s?.minimize_to_tray),
+      start_minimized: key === "start_minimized" ? next : Boolean(s?.start_minimized),
+    };
+    void syncShellPrefs(nextPrefs);
+    void save("tray", { [key]: next }, okText);
+  };
+
   if (!conn) return <div className="view-msg">Waiting for the backend to come online…</div>;
   if (!s || !preset) return <div className="view-msg">Loading settings…</div>;
 
@@ -268,6 +381,58 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                 </small>
               </span>
             </label>
+          </section>
+          <section className="card">
+            <h2>{tr("Tray & Window")}</h2>
+            <p className="dim small">
+              Control how JARVIS behaves when closed, minimized, or launched. Press <code>Ctrl+Alt+J</code> anytime from any app to show or hide JARVIS.
+            </p>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={!!s.close_to_tray}
+                disabled={busy}
+                onChange={(e) =>
+                  saveTrayPref(
+                    "close_to_tray",
+                    e.target.checked,
+                    e.target.checked ? "Closing the window now hides JARVIS to the system tray." : "Closing the window will exit JARVIS.",
+                  )
+                }
+              />
+              <span>Close button hides to system tray</span>
+            </label>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={!!s.minimize_to_tray}
+                disabled={busy}
+                onChange={(e) =>
+                  saveTrayPref(
+                    "minimize_to_tray",
+                    e.target.checked,
+                    e.target.checked ? "Minimizing hides JARVIS to the system tray." : "Minimizing keeps JARVIS on the taskbar.",
+                  )
+                }
+              />
+              <span>Minimize to system tray</span>
+            </label>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={!!s.start_minimized}
+                disabled={busy}
+                onChange={(e) =>
+                  saveTrayPref(
+                    "start_minimized",
+                    e.target.checked,
+                    e.target.checked ? "JARVIS will start hidden in the system tray on next launch." : "JARVIS will open its window on startup.",
+                  )
+                }
+              />
+              <span>Start minimized to tray</span>
+            </label>
+            <Note k="tray" />
           </section>
           <section className="card">
             <h2>{tr("Language")}</h2>
@@ -868,6 +1033,143 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
             </div>
             <Note k="voice" />
           </section>
+
+          {(() => {
+            const wake = wakeBadgeInfo(s, voice, wakeStatus, wakeDownloading);
+            const micErr = s.wake_word_enabled ? (wakeStatus ? (wakeStatus.mic_error ?? "") : (voice?.mic_error ?? "")) : "";
+            const wakeErr = wakeStatus?.error || voice?.wake_error || micErr;
+            const wakeMissing = wakeStatus?.missing ?? voice?.wake_missing ?? [];
+            const thresholdVal = Number(s.wake_word_threshold ?? 0.35).toFixed(2);
+            const verifierEnrolled = !!(wakeStatus?.verifier_enrolled ?? voice?.verifier_enrolled);
+            const verifierSamples = wakeStatus?.verifier_samples ?? voice?.verifier_samples ?? 0;
+            return (
+              <section className="card">
+                <div className="card-head">
+                  <h2>“Hey JARVIS” Wake Word</h2>
+                  <span className={`badge ${wake.tone}`}>{wake.text}</span>
+                </div>
+                <p className="dim small">
+                  Runs a lightweight offline ONNX detector (~5 MB) locally so saying “Hey JARVIS” starts a Gemini Live call even while hidden in the tray, without streaming idle audio.
+                </p>
+                {wakeErr && <p className="bad">{wakeErr}</p>}
+                {wake.installed === false && (
+                  <div className="field-row">
+                    <button disabled={wake.downloadingNow} onClick={downloadWake}>
+                      {wake.downloadingNow ? "Downloading..." : "Download wake models (~5 MB)"}
+                    </button>
+                    {wakeMissing.length > 0 && (
+                      <span className="dim small">Missing: {wakeMissing.join(", ")}</span>
+                    )}
+                  </div>
+                )}
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    checked={!!s.wake_word_enabled}
+                    disabled={busy || wake.downloadingNow || wake.installed !== true}
+                    onChange={async (e) => {
+                      const on = e.target.checked;
+                      setS({ ...s, wake_word_enabled: on });
+                      await save("wake", { wake_word_enabled: on }, on ? "Hey JARVIS wake word enabled." : "Hey JARVIS wake word disabled.");
+                      getWakeStatus(conn!).then(setWakeStatus).catch(() => {});
+                      if (on) {
+                        window.setTimeout(() => {
+                          getWakeStatus(conn!).then(setWakeStatus).catch(() => {});
+                        }, 350);
+                      }
+                    }}
+                  />
+                  <span>Enable “Hey JARVIS” wake word</span>
+                </label>
+                <label htmlFor="wake-threshold">Wake sensitivity</label>
+                <select
+                  id="wake-threshold"
+                  value={thresholdVal}
+                  disabled={busy || wake.downloadingNow}
+                  onChange={async (e) => {
+                    const val = parseFloat(e.target.value);
+                    setS({ ...s, wake_word_threshold: val });
+                    await save("wake", { wake_word_threshold: val }, "Wake word sensitivity updated.");
+                    getWakeStatus(conn!).then(setWakeStatus).catch(() => {});
+                  }}
+                >
+                  <option value="0.25">Extra sensitive (0.25)</option>
+                  <option value="0.35">Sensitive (0.35 — Recommended)</option>
+                  <option value="0.50">Balanced (0.50)</option>
+                  <option value="0.65">Strict (0.65)</option>
+                  {!["0.25", "0.35", "0.50", "0.65"].includes(thresholdVal) && (
+                    <option value={thresholdVal}>{thresholdVal} (custom)</option>
+                  )}
+                </select>
+                {wake.installed === true && (
+                  <div className="enroll">
+                    <div className="enroll-head">
+                      <strong>Personal Voice Match</strong>
+                      {verifierEnrolled && !wakeTraining && <span className="badge ok">Voice Match active</span>}
+                      {wakeTraining && <span className="badge">Sample {Math.min(wakeEnrollCount + 1, 5)} of 5</span>}
+                    </div>
+                    {wakeTraining ? (
+                      <>
+                        <p className="dim small">
+                          {wakeRecording
+                            ? "Listening... say 'Hey JARVIS' naturally"
+                            : "Record 5 casual samples of your voice saying “Hey JARVIS” so subtle spoken wakes trigger easily while background noise is ignored."}
+                        </p>
+                        <div className="field-row">
+                          <button disabled={wakeRecording || wakeEnrollBusy} onClick={captureWakeSample}>
+                            {wakeRecording ? "Listening..." : wakeEnrollBusy ? "Saving..." : "Record sample (2s)"}
+                          </button>
+                          <button
+                            className="ghost"
+                            disabled={wakeRecording || wakeEnrollBusy}
+                            onClick={() => { setWakeTraining(false); note("wake", null); }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </>
+                    ) : verifierEnrolled ? (
+                      <>
+                        <p className="dim small">
+                          Trained on {verifierSamples} sample{verifierSamples === 1 ? "" : "s"} of your natural voice for two-stage wake verification.
+                        </p>
+                        <div className="field-row">
+                          <button
+                            disabled={wakeRecording || wakeEnrollBusy}
+                            onClick={() => { note("wake", null); setWakeEnrollCount(0); setWakeTraining(true); }}
+                          >
+                            Re-train
+                          </button>
+                          <button className="ghost" disabled={wakeRecording || wakeEnrollBusy} onClick={resetWakeEnrollment}>
+                            Reset
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <p className="dim small">
+                          Optional two-stage personal voice verification: tune “Hey JARVIS” to your natural voice so softer wakes work reliably.
+                        </p>
+                        <div className="field-row">
+                          <button
+                            disabled={wakeRecording || wakeEnrollBusy}
+                            onClick={() => {
+                              note("wake", null);
+                              setWakeEnrollCount(wakeStatus?.pending_samples ?? voice?.pending_samples ?? 0);
+                              setWakeTraining(true);
+                            }}
+                          >
+                            Train my voice (5 samples)
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+                <Note k="wake" />
+              </section>
+            );
+          })()}
 
           <details className="card optional-panel" open={(s.voice_mode ?? "live") === "local" || !!voice?.enabled}>
             <summary>

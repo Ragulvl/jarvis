@@ -31,8 +31,18 @@ export default function HeartbeatCard({ conn }: { conn: Connection | null }) {
 
   useEffect(() => {
     load();
-    const id = window.setInterval(load, 15_000); // a check finishes on its own; keep the result current
-    return () => window.clearInterval(id);
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      void load();
+    }, 15_000); // a check finishes on its own; keep the result current
+    const onVis = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [load]);
 
   const save = async (d: HeartbeatConfig & { text: string }, done: string) => {

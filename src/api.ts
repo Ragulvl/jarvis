@@ -38,6 +38,9 @@ export interface Settings {
   language?: "en" | "hi";
   theme?: "scifi" | "dark" | "light";
   reduced_effects?: boolean;
+  close_to_tray?: boolean;
+  minimize_to_tray?: boolean;
+  start_minimized?: boolean;
   calendar_outlook?: boolean;
   gmail_address?: string;
   has_gmail_app_password?: boolean;
@@ -57,6 +60,8 @@ export interface Settings {
   voice_barge_in?: boolean;
   barge_in_mode?: BargeInMode;
   live_idle_timeout_s?: number;
+  wake_word_enabled?: boolean;
+  wake_word_threshold?: number;
   audio_input_device?: string;
   audio_output_device?: string;
   embed_provider?: string;
@@ -82,7 +87,7 @@ export interface ModelInfo {
   kind: "chat" | "embed";
 }
 
-export type SettingsUpdate = Partial<Pick<Settings, "user_name" | "address" | "proactive_alerts" | "startup_briefing" | "full_control" | "autonomy_level" | "permissions" | "presence_greetings" | "followups" | "onboarded" | "instructions" | "language" | "theme" | "reduced_effects" | "calendar_outlook" | "gmail_address" | "smtp_host" | "smtp_port" | "imap_host" | "imap_port" | "provider" | "base_url" | "chat_model" | "embed_model" | "embed_provider" | "voice_barge_in" | "barge_in_mode" | "live_idle_timeout_s" | "audio_input_device" | "audio_output_device">> & {
+export type SettingsUpdate = Partial<Pick<Settings, "user_name" | "address" | "proactive_alerts" | "startup_briefing" | "full_control" | "autonomy_level" | "permissions" | "presence_greetings" | "followups" | "onboarded" | "instructions" | "language" | "theme" | "reduced_effects" | "close_to_tray" | "minimize_to_tray" | "start_minimized" | "calendar_outlook" | "gmail_address" | "smtp_host" | "smtp_port" | "imap_host" | "imap_port" | "provider" | "base_url" | "chat_model" | "embed_model" | "embed_provider" | "voice_barge_in" | "barge_in_mode" | "live_idle_timeout_s" | "wake_word_enabled" | "wake_word_threshold" | "audio_input_device" | "audio_output_device">> & {
   api_key?: string;
   gmail_app_password?: string;
 };
@@ -189,7 +194,55 @@ export interface VoiceStatus {
   barge_in_mode?: BargeInMode;
   input_device?: string;
   output_device?: string;
+  wake_word_enabled?: boolean;
+  wake_word_threshold?: number;
+  wake_ready?: boolean;
+  wake_models_installed?: boolean;
+  wake_missing?: string[];
+  wake_downloading?: boolean;
+  wake_error?: string;
+  wake_threshold?: number;
+  live_active?: boolean;
+  mic_open?: boolean;
+  mic_error?: string;
+  verifier_enrolled?: boolean;
+  verifier_samples?: number;
+  pending_samples?: number;
 }
+
+export interface WakeWordStatus {
+  enabled?: boolean;
+  ready: boolean;
+  models_installed: boolean;
+  missing: string[];
+  onnxruntime?: boolean;
+  downloading: boolean;
+  error?: string;
+  threshold: number;
+  live_active: boolean;
+  mic_open?: boolean;
+  mic_error?: string;
+  verifier_enrolled?: boolean;
+  verifier_samples?: number;
+  pending_samples?: number;
+  wake_word_enabled?: boolean;
+  wake_word_threshold?: number;
+}
+
+export interface WakeEnrollSampleResult {
+  ok: boolean;
+  count: number;
+  target: number;
+  stage1_score: number;
+  rms: number;
+  error?: string;
+}
+
+export type WakeEnrollFinishResult = WakeWordStatus & {
+  ok?: boolean;
+  enrolled?: boolean;
+  samples?: number;
+};
 export interface VoiceDevices {
   inputs: string[];
   outputs: string[];
@@ -216,6 +269,15 @@ export const getVoice = (c: Connection) => call<VoiceStatus>(c, "/api/voice");
 export const getVoiceDevices = (c: Connection) => call<VoiceDevices>(c, "/api/voice/devices");
 export const setVoice = (c: Connection, enabled: boolean) =>
   call<VoiceStatus>(c, "/api/voice", { method: "POST", body: JSON.stringify({ enabled }) });
+export const getWakeStatus = (c: Connection) => call<WakeWordStatus>(c, "/api/voice/wake/status");
+export const downloadWakeModels = (c: Connection) =>
+  call<WakeWordStatus>(c, "/api/voice/wake/download", { method: "POST", body: "{}" });
+export const recordWakeSample = (c: Connection) =>
+  call<WakeEnrollSampleResult>(c, "/api/voice/wake/enroll/sample", { method: "POST", body: "{}" });
+export const finishWakeEnrollment = (c: Connection) =>
+  call<WakeEnrollFinishResult>(c, "/api/voice/wake/enroll/finish", { method: "POST", body: "{}" });
+export const clearWakeEnrollment = (c: Connection) =>
+  call<WakeEnrollFinishResult>(c, "/api/voice/wake/enroll", { method: "DELETE" });
 /** Records 15 s of the user reading aloud and makes their voiceprint. */
 export const enrollVoice = (c: Connection) => call<Enrollment>(c, "/api/voice/enroll", { method: "POST", body: "{}" });
 export const forgetVoice = (c: Connection) => call<Enrollment>(c, "/api/voice/enroll", { method: "DELETE" });

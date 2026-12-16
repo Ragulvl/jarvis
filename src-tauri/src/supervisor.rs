@@ -200,6 +200,14 @@ impl Supervisor {
         self.info.lock().unwrap().clone()
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn log_startup(&self, msg: &str) {
+        self.log("startup", msg);
+    }
+
     pub fn request_restart(&self) {
         self.restart_requested.store(true, Ordering::SeqCst);
     }

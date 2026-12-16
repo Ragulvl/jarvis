@@ -23,12 +23,13 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 import wave
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
-from . import speech, win
+from . import speech, wakeword, win
 
 log = logging.getLogger("jarvis.voice")
 
@@ -76,10 +77,273 @@ def hindi_files(dl: Path) -> dict[str, str | None]:
     return {"whisper_model": whisper, "voice_model": voice}
 
 
+def _short_mic_error(exc: Exception) -> str:
+    msg = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    return (msg or type(exc).__name__)[:180]
+
+
+class _WakeAudioConditioner:
+    """Stateful pure-NumPy 16 kHz audio conditioner (80 Hz high-pass + bounded speech AGC)."""
+
+    def __init__(
+        self,
+        *,
+        cutoff_hz: float = 80.0,
+        sample_rate: int = RATE,
+        noise_floor: float = 180.0,
+        target_rms: float = 2800.0,
+        max_gain: float = 6.0,
+    ) -> None:
+        import numpy as np
+
+        self.np = np
+        dt = 1.0 / float(sample_rate)
+        rc = 1.0 / (2.0 * math.pi * float(cutoff_hz))
+        self.alpha = rc / (rc + dt)
+        self.noise_floor = float(noise_floor)
+        self.target_rms = float(target_rms)
+        self.max_gain = float(max_gain)
+        # Precompute block-vectorized powers so 1-pole HPF runs without Python loops or numerical drift.
+        self._block = 320
+        idx = np.arange(self._block, dtype=np.float64)
+        self._pow = np.power(self.alpha, idx)
+        self._inv_pow = np.power(self.alpha, -idx)
+        self.reset()
+
+    def reset(self) -> None:
+        self._prev_x = 0.0
+        self._prev_y = 0.0
+        self._rms_env = 0.0
+        self._gain = 1.0
+
+    def _highpass(self, x: Any) -> Any:
+        np = self.np
+        n = x.size
+        out = np.empty(n, dtype=np.float64)
+        px = self._prev_x
+        py = self._prev_y
+        a = self.alpha
+        for start in range(0, n, self._block):
+            blk = x[start : start + self._block]
+            m = blk.size
+            d = a * np.diff(blk, prepend=px)
+            s = np.cumsum(d * self._inv_pow[:m])
+            y = a * self._pow[:m] * py + self._pow[:m] * s
+            out[start : start + m] = y
+            px = float(blk[-1])
+            py = float(y[-1])
+        self._prev_x = px
+        self._prev_y = py
+        return out
+
+    def process(self, raw: bytes) -> bytes:
+        if not raw:
+            return b""
+        np = self.np
+        samples = np.frombuffer(raw, dtype=np.int16)
+        if samples.size == 0:
+            return raw
+        hp = self._highpass(samples.astype(np.float64))
+        rms = float(np.sqrt(np.mean(hp * hp)))
+        if rms >= self.noise_floor:
+            if self._rms_env <= 0.0:
+                self._rms_env = rms
+            else:
+                env_alpha = 0.35 if rms > self._rms_env else 0.15
+                self._rms_env = env_alpha * rms + (1.0 - env_alpha) * self._rms_env
+            desired = min(self.max_gain, max(1.0, self.target_rms / max(self._rms_env, 1.0)))
+            gain_alpha = 0.50 if desired > self._gain else 0.25
+            self._gain = min(self.max_gain, max(1.0, gain_alpha * desired + (1.0 - gain_alpha) * self._gain))
+            gain = self._gain
+        else:
+            self._rms_env *= 0.85
+            # Never amplify near-silence below the noise floor.
+            self._gain = max(1.0, 1.0 + 0.5 * (self._gain - 1.0))
+            gain = 1.0
+
+        scaled = hp * gain
+        over = np.abs(scaled) > 28000.0
+        if np.any(over):
+            # Preserve linearity below 28k and apply soft shoulder saturation into [-32767, 32767].
+            scaled = np.where(
+                over,
+                np.sign(scaled) * (28000.0 + 4767.0 * np.tanh((np.abs(scaled) - 28000.0) / 4767.0)),
+                scaled,
+            )
+        return np.clip(np.rint(scaled), -32767, 32767).astype(np.int16).tobytes()
+
+
+def _to_16k_mono_pcm(raw: bytes, native_rate: int, channels: int) -> bytes:
+    """Convert raw PCM16 frames from native mic rate/channels to 16 kHz mono int16 bytes."""
+    ch = max(1, int(channels or 1))
+    rate = max(1, int(native_rate or RATE))
+    if rate == RATE and ch == 1:
+        return raw
+    import numpy as np
+
+    samples = np.frombuffer(raw, dtype=np.int16)
+    if samples.size == 0:
+        return b""
+    if ch > 1:
+        usable = (samples.size // ch) * ch
+        if usable == 0:
+            return b""
+        mono = samples[:usable].reshape(-1, ch).astype(np.float32).mean(axis=1)
+    else:
+        mono = samples.astype(np.float32)
+
+    if rate == RATE:
+        resampled = mono
+    elif rate > RATE and rate % RATE == 0:
+        ratio = rate // RATE
+        out_frames = mono.size // ratio
+        if out_frames <= 0:
+            return b""
+        resampled = mono[: out_frames * ratio].reshape(out_frames, ratio).mean(axis=1)
+    else:
+        out_frames = max(1, int(round(mono.size * RATE / float(rate))))
+        src_x = np.arange(mono.size, dtype=np.float64)
+        dst_x = np.arange(out_frames, dtype=np.float64) * (float(mono.size) / float(out_frames))
+        resampled = np.interp(dst_x, src_x, mono)
+
+    return np.clip(np.rint(resampled), -32768, 32767).astype(np.int16).tobytes()
+
+
+def _open_wake_stream(sd: Any, device: Any) -> tuple[Any, int, int, int]:
+    """Open RawInputStream at 16 kHz mono, falling back to device native rate/channels."""
+    try:
+        stream = sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=wakeword.CHUNK, device=device)
+        return stream, RATE, 1, wakeword.CHUNK
+    except Exception as first_err:  # noqa: BLE001 - inspect device capabilities and retry
+        def_sr = 0
+        max_ch = 2
+        try:
+            info = sd.query_devices(device, "input")
+            if isinstance(info, dict):
+                def_sr = int(round(float(info.get("default_samplerate") or 0)))
+                raw_ch = int(info.get("max_input_channels") or 0)
+                if raw_ch >= 1:
+                    max_ch = raw_ch
+        except Exception:  # noqa: BLE001 - device query optional
+            pass
+
+        rates: list[int] = []
+        if def_sr >= 8000 and def_sr != RATE:
+            rates.append(def_sr)
+        for fallback_rate in (48000, 44100):
+            if fallback_rate not in rates:
+                rates.append(fallback_rate)
+
+        ch_candidates = [1]
+        if max_ch >= 2:
+            ch_candidates.append(min(2, max_ch))
+
+        last_err: Exception = first_err
+        # Try mono across native/fallback rates first, then stereo if mono is rejected.
+        for ch in ch_candidates:
+            rate_list = ([RATE] + rates) if ch > 1 else rates
+            for rate in rate_list:
+                blocksize = max(1, int(round(rate * 0.08)))
+                try:
+                    stream = sd.RawInputStream(samplerate=rate, channels=ch, dtype="int16", blocksize=blocksize, device=device)
+                    return stream, rate, ch, blocksize
+                except Exception as err:  # noqa: BLE001
+                    last_err = err
+        raise last_err
+
+
 def voice_dir() -> Path:
     from jarvis_common.paths import data_dir
 
     return data_dir() / "voice"
+
+
+_WAKE_DOWNLOAD_LOCK = threading.Lock()
+_WAKE_DOWNLOAD_STATE: dict[str, Any] = {"downloading": False, "error": None}
+
+
+def prepare_wake() -> dict[str, Any]:
+    """Check readiness strictly for local ONNX wake-word detection (no Whisper/Piper/Parakeet)."""
+    dl = voice_dir() / "downloads"
+    missing_models: list[str] = []
+    present_bytes = 0
+    for name, (_url, min_bytes) in wakeword.MODEL_SPECS.items():
+        path = dl / name
+        if not path.is_file():
+            missing_models.append(name)
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            missing_models.append(name)
+            continue
+        if size < min_bytes:
+            missing_models.append(name)
+        else:
+            present_bytes += size
+
+    runtime_missing: list[str] = []
+    for mod in ("numpy", "onnxruntime", "sounddevice"):
+        try:
+            __import__(mod)
+        except ImportError:
+            runtime_missing.append(mod)
+
+    missing = list(missing_models)
+    if runtime_missing:
+        missing.append(" + ".join(runtime_missing) + f" (pip install {' '.join(runtime_missing)})")
+    return {
+        "ready": not missing_models and not runtime_missing,
+        "models_installed": not missing_models,
+        "missing": missing,
+        "downloading": bool(_WAKE_DOWNLOAD_STATE.get("downloading")),
+        "error": _WAKE_DOWNLOAD_STATE.get("error"),
+        "bytes_total": present_bytes,
+        "downloads_dir": str(dl),
+    }
+
+
+def download_wake_models(timeout: float = 60.0) -> dict[str, Any]:
+    """Download the 3 OpenWakeWord v0.5.1 .onnx files atomically into <data>/voice/downloads."""
+    with _WAKE_DOWNLOAD_LOCK:
+        dl = voice_dir() / "downloads"
+        dl.mkdir(parents=True, exist_ok=True)
+        _WAKE_DOWNLOAD_STATE["downloading"] = True
+        _WAKE_DOWNLOAD_STATE["error"] = None
+        try:
+            for name, (url, min_bytes) in wakeword.MODEL_SPECS.items():
+                dest = dl / name
+                try:
+                    if dest.is_file() and dest.stat().st_size >= min_bytes:
+                        continue
+                except OSError:
+                    pass
+                tmp = dl / f"{name}.tmp"
+                req = urllib.request.Request(url, headers={"User-Agent": "JARVIS-Desktop/0.2.0"})
+                try:
+                    written = 0
+                    with urllib.request.urlopen(req, timeout=timeout) as resp, tmp.open("wb") as out:
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            written += len(chunk)
+                    if written < min_bytes:
+                        raise ValueError(f"{name} download too small ({written} bytes < {min_bytes} required)")
+                    os.replace(tmp, dest)
+                finally:
+                    try:
+                        if tmp.exists():
+                            tmp.unlink()
+                    except OSError:
+                        pass
+        except Exception as e:  # noqa: BLE001 - report clean error without killing agent
+            _WAKE_DOWNLOAD_STATE["error"] = str(e)
+            log.warning("wake model download failed: %s", e)
+        finally:
+            _WAKE_DOWNLOAD_STATE["downloading"] = False
+    return prepare_wake()
 
 
 def _unzip(src: Path, dest: Path) -> None:
@@ -310,93 +574,360 @@ class Voice:
         self._stop_listening = threading.Event()
         self.levels = speech.Levels(emit)
         self.speaker = speech.Speaker(emit, self.levels)
-        self.any_speech = True  # also wake on "Jarvis" anywhere in a sentence, not only "Hey JARVIS" at the start
+        self.any_speech = True  # in local mode, also wake on "Jarvis" anywhere in a sentence
         self._hearing = threading.Lock()  # one transcription at a time
         self._quiet_until = 0.0
+        self.threshold: float = wakeword.THRESHOLD
+        self._detector: wakeword.WakeWord | None = None
+        self._detector_lock = threading.Lock()
+        self._wake_conditioner = _WakeAudioConditioner()
+        self._wake_enroll_lock = threading.RLock()
+        self._pending_wake_samples: list[Any] = []
+        self._ext_live_active = False
+        self._live_state_changed = threading.Event()
+        self._resume_wake_at = 0.0
+        self.mic_open: bool = False
+        self.mic_error: str = ""
+
+    def _verifier_info(self) -> tuple[bool, int]:
+        det = self._detector
+        if det is not None:
+            v = getattr(det, "verifier", None)
+            if v is not None:
+                return True, int(getattr(v, "sample_count", 0))
+        v = wakeword.PersonalWakeVerifier.load(wakeword.verifier_path())
+        if v is not None:
+            return True, v.sample_count
+        return False, 0
+
+    def _is_live_busy(self) -> bool:
+        return bool(self._ext_live_active or self.live_busy())
+
+    def set_live_active(self, active: bool) -> dict[str, Any]:
+        """Update whether Gemini Live owns the microphone; releases PortAudio while active."""
+        was = self._ext_live_active
+        self._ext_live_active = bool(active)
+        if was and not self._ext_live_active:
+            self._resume_wake_at = time.monotonic() + 0.8
+        elif self._ext_live_active:
+            self._resume_wake_at = 0.0
+            self.mic_open = False
+            self.mic_error = ""
+        self._live_state_changed.set()
+        return {"live_active": self._ext_live_active}
+
+    def wake_status(self) -> dict[str, Any]:
+        st = prepare_wake()
+        with self._wake_enroll_lock:
+            pending = len(self._pending_wake_samples)
+        enrolled, v_samples = self._verifier_info()
+        return {
+            **st,
+            "enabled": self.enabled,
+            "mode": self.mode,
+            "threshold": self.threshold,
+            "live_active": self._is_live_busy(),
+            "mic_open": bool(self.mic_open),
+            "mic_error": str(self.mic_error or ""),
+            "verifier_enrolled": enrolled,
+            "verifier_samples": v_samples,
+            "pending_samples": pending,
+        }
 
     # ----- wake word -----
 
-    def set_enabled(self, enabled: bool, mode: str | None = None, language: str | None = None) -> dict[str, Any]:
+    def set_enabled(
+        self,
+        enabled: bool,
+        mode: str | None = None,
+        language: str | None = None,
+        threshold: float | int | None = None,
+    ) -> dict[str, Any]:
         set_language(language)
         if mode in ("live", "local"):
             self.mode = mode
-        setup = prepare()
-        if enabled and self.mode == "live":
-            # live mode only needs the wake word models here; Gemini hears and speaks
-            wake_missing = [m for m in setup["missing"] if m.endswith(".onnx") and "alan" not in m or "numpy" in m]
-            setup = {**setup, "ready": not wake_missing, "missing": wake_missing}
+        if threshold is not None:
+            self.threshold = wakeword.clamp_threshold(threshold)
+            if self._detector is not None:
+                self._detector.threshold = self.threshold
+
+        if self.mode == "live":
+            setup = prepare_wake()
+        else:
+            setup = prepare()
+
         if enabled and not setup["ready"]:
             self.enabled = False
+            self.mic_open = False
+            self.mic_error = ""
+            if self._wake is not None:
+                self._wake_stop.set()
+                self._live_state_changed.set()
+                self._wake = None
             return {"enabled": False, **setup}
-        self.enabled = enabled
-        if enabled:
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            self.mic_open = False
+            self.mic_error = ""
+        if self.enabled and self.mode == "local":
             from . import asr
 
             threading.Thread(target=asr.recognizer, daemon=True).start()  # load Parakeet now, not on the first request
-        if enabled and setup.get("piper"):  # typed replies are spoken too, in either mode
-            self.speaker.setup(setup["piper"], setup["voice_model"])  # load Piper now, not on the first reply
-        if enabled and (self._wake is None or not self._wake.is_alive()):
+            if setup.get("piper"):  # typed replies are spoken too, in local mode
+                self.speaker.setup(setup["piper"], setup["voice_model"])  # load Piper now, not on the first reply
+        if self.enabled and (self._wake is None or not self._wake.is_alive()):
             self._wake_stop = threading.Event()
+            self._live_state_changed.clear()
             self._wake = threading.Thread(target=self._wake_loop, args=(self._wake_stop,), daemon=True)
             self._wake.start()
-        if not enabled and self._wake is not None:
+        if not self.enabled and self._wake is not None:
             self._wake_stop.set()  # the loop closes the microphone within 80 ms
+            self._live_state_changed.set()
             self._wake = None
-        return {"enabled": self.enabled, **setup}
+        return {
+            "enabled": self.enabled,
+            "threshold": self.threshold,
+            "live_active": self._is_live_busy(),
+            "mic_open": bool(self.mic_open),
+            "mic_error": str(self.mic_error or ""),
+            **setup,
+        }
+
+    def record_wake_sample(self, duration_s: float = 2.2) -> dict[str, Any]:
+        """Pause live wake loop if running, record one wake utterance, extract embeddings, and buffer it."""
+        import sounddevice as sd
+
+        setup = prepare_wake()
+        if not setup.get("ready"):
+            missing = ", ".join(setup.get("missing") or []) or "wake models missing"
+            raise RuntimeError(f"Wake word models are not ready: {missing}")
+
+        dur = max(1.3, min(4.0, float(duration_s or 2.2)))
+        with self._wake_enroll_lock:
+            if not self._busy.acquire(blocking=False):
+                raise RuntimeError("Microphone capture is busy; try again in a moment.")
+            try:
+                self._live_state_changed.set()
+                deadline = time.monotonic() + 1.5
+                while self.mic_open and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+                in_dev = speech.resolve_device(speech._INPUT_DEVICE, "input")
+                cond = _WakeAudioConditioner()
+                pieces: list[bytes] = []
+                stream, native_rate, channels, read_frames = _open_wake_stream(sd, in_dev)
+                chunk_s = max(0.01, float(read_frames) / float(native_rate))
+                steps = max(1, int(math.ceil(dur / chunk_s)))
+                with stream as mic:
+                    for _ in range(steps):
+                        data, _ = mic.read(read_frames)
+                        mono_16k = _to_16k_mono_pcm(bytes(data), native_rate, channels)
+                        if mono_16k:
+                            pieces.append(cond.process(mono_16k))
+                pcm = b"".join(pieces)
+            finally:
+                self._resume_wake_at = time.monotonic() + 0.3
+                self._busy.release()
+                self._live_state_changed.set()
+
+            rms = _rms(pcm)
+            if rms < 180.0:
+                return {
+                    "ok": False,
+                    "error": "Too quiet — please say 'Hey JARVIS' naturally closer to the mic.",
+                    "count": len(self._pending_wake_samples),
+                    "target": 5,
+                    "stage1_score": 0.0,
+                    "rms": round(rms, 1),
+                }
+
+            with self._detector_lock:
+                det = self._detector or wakeword.WakeWord(voice_dir() / "downloads", threshold=self.threshold)
+                window = det.extract_embeddings(pcm)
+                s1_score = float(getattr(det, "last_extract_score", 0.0))
+
+            self._pending_wake_samples.append(window)
+            if len(self._pending_wake_samples) > 5:
+                self._pending_wake_samples = self._pending_wake_samples[-5:]
+            return {
+                "ok": True,
+                "count": len(self._pending_wake_samples),
+                "target": 5,
+                "stage1_score": round(s1_score, 3),
+                "rms": round(rms, 1),
+            }
+
+    def finish_wake_enrollment(self) -> dict[str, Any]:
+        """Save pending wake embeddings to wake_verifier.npz and hot-reload the active detector."""
+        with self._wake_enroll_lock:
+            count = len(self._pending_wake_samples)
+            if count < 3:
+                return {
+                    "ok": False,
+                    "error": f"Record at least 3 wake samples before finishing (have {count}).",
+                    "count": count,
+                    "target": 5,
+                    **self.wake_status(),
+                }
+            verifier = wakeword.PersonalWakeVerifier(self._pending_wake_samples)
+            verifier.save(wakeword.verifier_path())
+            with self._detector_lock:
+                if self._detector is not None:
+                    self._detector.set_verifier(verifier)
+            self._pending_wake_samples.clear()
+            return {
+                "ok": True,
+                "enrolled": True,
+                "samples": verifier.sample_count,
+                **self.wake_status(),
+            }
+
+    def clear_wake_enrollment(self) -> dict[str, Any]:
+        """Remove saved PersonalWakeVerifier templates and unload from active detector."""
+        with self._wake_enroll_lock:
+            self._pending_wake_samples.clear()
+            try:
+                wakeword.verifier_path().unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self._detector_lock:
+                if self._detector is not None:
+                    self._detector.set_verifier(None)
+            return {
+                "ok": True,
+                "enrolled": False,
+                "samples": 0,
+                **self.wake_status(),
+            }
 
     def _wake_loop(self, stop: threading.Event) -> None:
         import sounddevice as sd
 
-        from .wakeword import CHUNK, WakeWord
+        from .wakeword import PersonalWakeVerifier, WakeWord
 
         try:
-            detector = WakeWord(voice_dir() / "downloads")
+            verifier = PersonalWakeVerifier.load(wakeword.verifier_path())
+            detector = WakeWord(voice_dir() / "downloads", threshold=self.threshold)
+            if verifier is not None and hasattr(detector, "set_verifier"):
+                detector.set_verifier(verifier)
+            self._detector = detector
         except Exception as e:  # noqa: BLE001
             log.exception("wake word models could not load")
+            self.mic_open = False
+            self.mic_error = _short_mic_error(e)
             self.emit({"event": "error", "message": f"Wake word could not start: {e}"})
             return
         gate = SpeechGate()
+        conditioner = self._wake_conditioner
         recent: list[bytes] = []  # the last ~1.6 s, to check who said "Hey JARVIS"
-        log.info("listening for JARVIS (wake word%s)", " and any speech" if self.any_speech else "")
-        while not stop.is_set():
-            in_dev = speech.resolve_device(speech._INPUT_DEVICE, "input")
-            try:
-                with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=CHUNK, device=in_dev) as mic:
-                    while not stop.is_set():
-                        data, _ = mic.read(CHUNK)
-                        chunk = bytes(data)
-                        now = time.monotonic()
-                        if self.live_busy() and self.live_talking():
-                            # JARVIS is talking: nothing the mic hears cuts it off, except "Hey JARVIS"
-                            gate.reset()
-                            if detector.heard(chunk) is not None:
-                                log.info("wake word heard over the reply: stopping it")
-                                self.on_barge()
-                                self.emit({"event": "barge"})
-                            continue
-                        if self._busy.locked() or self.live_busy() or now < self._quiet_until:
-                            detector.reset()  # already taking a request: do not trigger on it
-                            gate.reset()
-                            continue
-                        recent = (recent + [chunk])[-20:]
-                        score = detector.heard(chunk)
-                        if score is not None and not self._is_user(b"".join(recent)):
-                            log.info("wake word heard (%.2f) in someone else's voice; ignored", score)
-                            score = None
-                        if score is not None:
-                            log.info("wake word heard (%.2f)", score)
-                            gate.reset()
-                            self._quiet_until = now + 3.0
-                            self.on_wake(score)
-                            continue
-                        if not self.any_speech or self._hearing.locked():
-                            continue
-                        pcm = gate.feed(chunk)
-                        if pcm:
-                            threading.Thread(target=self._consider, args=(pcm,), daemon=True).start()
-            except Exception as e:  # noqa: BLE001 - device unplugged or busy: try again shortly
-                log.warning("microphone unavailable (%s); retrying in 3s", e)
-                stop.wait(3)
+        logged_native_cfg: tuple[int, int, Any] | None = None
+        last_near_miss_at = 0.0
+        log.info("listening for JARVIS (wake word%s, threshold=%.2f)", " and any speech" if (self.mode == "local" and self.any_speech) else "", self.threshold)
+        try:
+            while not stop.is_set():
+                # Release PortAudio completely while WebView2 Live or local capture owns the mic.
+                while not stop.is_set() and (
+                    self._is_live_busy()
+                    or self._busy.locked()
+                    or time.monotonic() < self._resume_wake_at
+                ):
+                    self.mic_open = False
+                    if self._is_live_busy():
+                        self.mic_error = ""
+                    with self._detector_lock:
+                        detector.reset()
+                    conditioner.reset()
+                    gate.reset()
+                    recent.clear()
+                    self._live_state_changed.clear()
+                    if self._is_live_busy() or self._busy.locked():
+                        wait_s = 0.25
+                    else:
+                        rem = self._resume_wake_at - time.monotonic()
+                        wait_s = min(0.25, max(0.02, rem))
+                    self._live_state_changed.wait(timeout=wait_s)
+                if stop.is_set():
+                    break
+                in_dev = speech.resolve_device(speech._INPUT_DEVICE, "input")
+                try:
+                    stream, native_rate, channels, read_frames = _open_wake_stream(sd, in_dev)
+                    if (native_rate != RATE or channels != 1) and logged_native_cfg != (native_rate, channels, in_dev):
+                        log.info("wake mic opened at resampled rate=%d -> %d, channels=%d", native_rate, RATE, channels)
+                        logged_native_cfg = (native_rate, channels, in_dev)
+                    with stream as mic:
+                        conditioner.reset()
+                        self.mic_open = True
+                        self.mic_error = ""
+                        try:
+                            while not stop.is_set():
+                                if self._is_live_busy() or self._busy.locked():
+                                    with self._detector_lock:
+                                        detector.reset()
+                                    gate.reset()
+                                    break
+                                data, _ = mic.read(read_frames)
+                                mono = _to_16k_mono_pcm(bytes(data), native_rate, channels)
+                                if not mono:
+                                    continue
+                                chunk = conditioner.process(mono)
+                                now = time.monotonic()
+                                if self._is_live_busy() or self._busy.locked() or now < self._quiet_until:
+                                    with self._detector_lock:
+                                        detector.reset()
+                                    gate.reset()
+                                    if self._is_live_busy() or self._busy.locked():
+                                        break
+                                    continue
+                                recent = (recent + [chunk])[-20:]
+                                with self._detector_lock:
+                                    detector.threshold = self.threshold
+                                    detect_fn = getattr(detector, "feed", None) or detector.heard
+                                    score = detect_fn(chunk)
+                                    raw_score = float(getattr(detector, "last_score", 0.0) or 0.0) if score is None else score
+                                    v_score = float(getattr(detector, "last_verifier_score", 0.0) or 0.0)
+                                if score is None and 0.15 <= raw_score and (raw_score < self.threshold or v_score > 0.0) and (now - last_near_miss_at) >= 3.0:
+                                    last_near_miss_at = now
+                                    if v_score > 0.0:
+                                        log.info("wake near-miss score=%.2f verifier=%.2f (threshold=%.2f)", raw_score, v_score, self.threshold)
+                                    else:
+                                        log.info("wake near-miss score=%.2f (threshold=%.2f)", raw_score, self.threshold)
+                                if score is not None and not self._is_user(b"".join(recent)):
+                                    log.info("wake word heard (%.2f) in someone else's voice; ignored", score)
+                                    score = None
+                                if score is not None:
+                                    log.info("wake word heard (%.2f)", score)
+                                    with self._detector_lock:
+                                        detector.reset()
+                                    gate.reset()
+                                    recent.clear()
+                                    self._quiet_until = now + 3.0
+                                    self.on_wake(score)
+                                    if self.mode == "live":
+                                        # Drop PortAudio immediately so WebView2 WebRTC AEC3 opens uncontested.
+                                        self._resume_wake_at = now + 2.0
+                                        break
+                                    continue
+                                if self.mode == "live" or not self.any_speech or self._hearing.locked():
+                                    continue
+                                pcm = gate.feed(chunk)
+                                if pcm:
+                                    threading.Thread(target=self._consider, args=(pcm,), daemon=True).start()
+                        finally:
+                            self.mic_open = False
+                except Exception as e:  # noqa: BLE001 - device unplugged or busy: try again shortly
+                    self.mic_open = False
+                    if self.enabled and not self._is_live_busy() and not stop.is_set():
+                        self.mic_error = _short_mic_error(e)
+                    else:
+                        self.mic_error = ""
+                    log.warning("microphone unavailable (%s); retrying in 3s", e)
+                    stop.wait(3)
+        finally:
+            self.mic_open = False
+            if not self.enabled or self._is_live_busy():
+                self.mic_error = ""
+            with self._detector_lock:
+                self._detector = None
 
     def _consider(self, pcm: bytes) -> None:
         """Transcribe an overheard utterance and wake if it was meant for JARVIS."""

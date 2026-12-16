@@ -43,9 +43,15 @@ function mayReload(): boolean {
 export function startRecovery(): void {
   window.addEventListener("error", (e) => reportError("window", e.error ?? e.message));
   window.addEventListener("unhandledrejection", (e) => reportError("promise", e.reason));
-  const alive = () => post("/ui/alive");
-  alive();
-  window.setInterval(alive, 10_000);
+  const alive = (force = false) => {
+    if (document.hidden && !force) return;
+    void post("/ui/alive");
+  };
+  alive(true);
+  window.setInterval(() => alive(false), 10_000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) alive(true);
+  });
 }
 
 export class Recover extends Component<{ children: ReactNode }, { failed: boolean }> {

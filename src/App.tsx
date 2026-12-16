@@ -4,9 +4,11 @@ import Reactor from "./Reactor";
 import type { Activity } from "./fx/activity";
 import { useTelemetry } from "./telemetry";
 import { setReducedEffects, setTheme, useReducedEffects } from "./theme";
-import { Connection, Overall, ShellStatus, getConnection, getStatus, insideShell, onStatus } from "./shell";
-import { BROWSER_TOOLS, Quota, VoiceEvent, getQuota, getSettings, getVoiceEvents, getVoiceSeq, startBriefing, stopSpeaking, toggleBrowserPanel } from "./api";
+import { listen } from "@tauri-apps/api/event";
+import { Connection, Overall, ShellStatus, getConnection, getStatus, insideShell, onStatus, syncShellPrefs } from "./shell";
+import { BROWSER_TOOLS, Quota, VoiceEvent, getQuota, getSettings, getVoiceEvents, getVoiceSeq, listenNow, startBriefing, stopSpeaking, toggleBrowserPanel } from "./api";
 import { setWebAudioDevices, webVoiceAudio } from "./voiceAudio";
+import { playWakeChime } from "./fx/wakeChime";
 import EmergencyStop from "./components/EmergencyStop";
 import TaskPanel from "./views/TaskPanel";
 import ModelPicker from "./views/ModelPicker";
@@ -250,6 +252,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
     let after = -1;
     let inLive = false;
     let liveSessionId: string | null = null;
+    let chimedWakeSession: string | null = null;
     const put = (s: VoiceState) => {
       setState(s);
       onState(s);
@@ -304,6 +307,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
           } else if (e.event === "emergency_stop") {
             inLive = false;
             liveSessionId = null;
+            chimedWakeSession = null;
             webVoiceAudio.stop();
             setCaption("");
             subs.show("");
@@ -313,6 +317,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
             if (inLive && (!e.session_id || e.session_id !== liveSessionId)) continue;
             inLive = false;
             liveSessionId = null;
+            chimedWakeSession = null;
             webVoiceAudio.stop();
             setCaption("");
             subs.show("");
@@ -330,6 +335,13 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
           } else if (e.event === "live_connecting") {
             inLive = true;
             if (e.session_id) liveSessionId = e.session_id;
+            if (e.origin === "wake") {
+              const sid = e.session_id ?? "__wake__";
+              if (chimedWakeSession !== sid) {
+                chimedWakeSession = sid;
+                playWakeChime();
+              }
+            }
             if (!webVoiceAudio.running) {
               void webVoiceAudio.start(conn, {
                 onUnavailable: (r) => setNote(`Audio fallback (${r})`),
@@ -345,6 +357,13 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
           } else if (e.event === "live_start") {
             inLive = true;
             if (e.session_id) liveSessionId = e.session_id;
+            if (e.origin === "wake") {
+              const sid = e.session_id ?? "__wake__";
+              if (chimedWakeSession !== sid) {
+                chimedWakeSession = sid;
+                playWakeChime();
+              }
+            }
             if (!webVoiceAudio.running) {
               void webVoiceAudio.start(conn, {
                 onUnavailable: (r) => setNote(`Audio fallback (${r})`),
@@ -399,6 +418,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
             if (e.session_id && liveSessionId && e.session_id !== liveSessionId) continue;
             inLive = false;
             liveSessionId = null;
+            chimedWakeSession = null;
             webVoiceAudio.stop();
             setCaption("");
             subs.show("");
@@ -408,6 +428,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
             if (e.session_id && liveSessionId && e.session_id !== liveSessionId) continue;
             inLive = false;
             liveSessionId = null;
+            chimedWakeSession = null;
             webVoiceAudio.stop();
             setCaption("");
             subs.show("");
@@ -524,6 +545,11 @@ export default function App() {
         setWebAudioDevices({ inputDevice: s.audio_input_device, outputDevice: s.audio_output_device });
         if (s.theme) setTheme(s.theme);
         if (s.reduced_effects !== undefined) setReducedEffects(s.reduced_effects);
+        void syncShellPrefs({
+          close_to_tray: Boolean(s.close_to_tray),
+          minimize_to_tray: Boolean(s.minimize_to_tray),
+          start_minimized: Boolean(s.start_minimized),
+        });
       })
       .catch(() => setConfigured(false));
   }, [conn]);
@@ -531,6 +557,27 @@ export default function App() {
   useEffect(() => {
     refreshSettings();
   }, [refreshSettings]);
+
+  const connRef = useRef<Connection | null>(null);
+  connRef.current = conn;
+  const voiceRef = useRef<VoiceState>("off");
+  voiceRef.current = voice;
+
+  useEffect(() => {
+    if (!shell) return;
+    let unlisten: (() => void) | undefined;
+    listen("tray-voice-listen", () => {
+      const c = connRef.current;
+      if (!c) return;
+      if (voiceRef.current === "off") {
+        void webVoiceAudio.start(c).catch(() => false);
+        void listenNow(c).catch(() => webVoiceAudio.stop());
+      }
+    }).then((u) => {
+      unlisten = u;
+    });
+    return () => unlisten?.();
+  }, [shell]);
 
   useEffect(() => {
     return subscribeUpdateCheck((res) => {

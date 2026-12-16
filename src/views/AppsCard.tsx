@@ -27,8 +27,18 @@ export default function AppsCard({ conn }: { conn: Connection | null }) {
 
   useEffect(() => {  // a sign-in finishes in the browser
     if (!apps.some((a) => a.status.startsWith("Waiting"))) return;
-    const timer = setInterval(load, 3000);
-    return () => clearInterval(timer);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void load();
+    }, 3000);
+    const onVis = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [apps, load]);
 
   const act = async (fn: () => Promise<unknown>, done: string) => {

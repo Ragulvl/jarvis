@@ -24,10 +24,24 @@ export interface Connection {
 
 export const insideShell = (): boolean => "__TAURI_INTERNALS__" in window;
 
+export interface ShellPrefs {
+  close_to_tray: boolean;
+  minimize_to_tray: boolean;
+  start_minimized: boolean;
+}
+
 export const getStatus = () => invoke<ShellStatus>("get_status");
 export const getConnection = () => invoke<Connection | null>("get_connection");
 export const restartServices = () => invoke<void>("restart_services");
 export const prepareForUpdate = () => invoke<void>("prepare_for_update");
+export const syncShellPrefs = (prefs: ShellPrefs): Promise<void> =>
+  insideShell()
+    ? invoke<void>("set_shell_prefs", {
+        close_to_tray: prefs.close_to_tray,
+        minimize_to_tray: prefs.minimize_to_tray,
+        start_minimized: prefs.start_minimized,
+      }).catch(() => {})
+    : Promise.resolve();
 
 export const onStatus = (cb: (s: ShellStatus) => void) => listen<ShellStatus>("status", (e) => cb(e.payload));
 
