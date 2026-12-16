@@ -8,8 +8,9 @@ import { LANGS, setLang, t as tr } from "../i18n";
 import { THEMES, setReducedEffects, setTheme, useReducedEffects, useTheme } from "../theme";
 import { ApiError, BackendHealthInfo, KiroModelInfo, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, WakeWordStatus, clearWakeEnrollment, downloadWakeModels, enrollVoice, finishWakeEnrollment, forgetVoice, getHealth, getKiroModels, getModels, getProviders, getSettings, getVoice, getVoiceDevices, getWakeStatus, kiroConnect, kiroDisconnect, kiroStatus, putSettings, recordWakeSample, setVoice, setVoiceMode, startGateway, testEmail } from "../api";
 import { UpdateCheckResult, checkForAppUpdate, downloadAndInstallUpdate, getLastUpdateCheck, subscribeUpdateCheck } from "../updater";
+import { getVersion } from "@tauri-apps/api/app";
 import { MicIcon, RefreshIcon, StarIcon, WaveformIcon } from "../components/Icons";
-import { Connection, syncShellPrefs } from "../shell";
+import { Connection, insideShell, syncShellPrefs } from "../shell";
 
 type Note = { tone: "ok" | "bad"; text: string } | null;
 type Tab = "general" | "ai" | "voice" | "permissions" | "backup" | "developers" | "system";
@@ -89,6 +90,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const [kiroModels, setKiroModels] = useState<KiroModelInfo[] | null>(null);
   const [loadingKiroModels, setLoadingKiroModels] = useState(false);
   const [health, setHealth] = useState<BackendHealthInfo | null>(null);
+  const [appVersion, setAppVersion] = useState<string>(__JARVIS_APP_VERSION__);
   const [updateState, setUpdateState] = useState<UpdateCheckResult | null>(() => getLastUpdateCheck());
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateBusy, setUpdateBusy] = useState<"download" | "install" | null>(null);
@@ -168,8 +170,18 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   }, [load]);
 
   useEffect(() => {
+    if (!insideShell()) return;
+    getVersion().then((v) => {
+      if (v) setAppVersion(v);
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
     return subscribeUpdateCheck((res) => {
       setUpdateState(res);
+      if (res.status === "available" && res.currentVersion) {
+        setAppVersion(res.currentVersion);
+      }
       setUpdateErr(res.status === "error" ? res.message : null);
     });
   }, []);
@@ -705,7 +717,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
             <div className="card-head">
               <h2>App Updates</h2>
               <span className={`badge ${updateState?.status === "available" || updateState?.status === "up_to_date" ? "ok" : ""}`}>
-                v{health?.version ?? "0.2.0"} · {health?.build_sha ?? __JARVIS_BUILD_SHA__}
+                v{appVersion} · {health?.build_sha ?? __JARVIS_BUILD_SHA__}
               </span>
             </div>
             <p className="dim small">
@@ -760,7 +772,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
               </div>
             )}
             {updateState?.status === "up_to_date" && (
-              <p className="ok small update-note">You are running the latest version (v{health?.version ?? "0.2.0"}).</p>
+              <p className="ok small update-note">You are running the latest version (v{appVersion}).</p>
             )}
             {updateState?.status === "dev_mode" && (
               <p className="dim small update-note">{updateState.message}</p>

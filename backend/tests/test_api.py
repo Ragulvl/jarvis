@@ -43,8 +43,33 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertIn("version", body)
         self.assertIsInstance(body["version"], str)
+        pkg_ver = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(body["version"], pkg_ver)
         self.assertIsInstance(body["agent_connected"], bool)
         self.assertIn("pid", body)
+
+    def test_build_info_prefers_frozen_meta_version(self):
+        from unittest.mock import patch
+        from jarvis_backend import build_info
+
+        with tempfile.TemporaryDirectory() as td:
+            meta = Path(td) / "build_meta.json"
+            meta.write_text(
+                json.dumps({"build_sha": "abc1234", "build_time": "2026-01-01T00:00:00Z", "version": "9.9.9"}),
+                encoding="utf-8",
+            )
+            build_info.get_build_info.cache_clear()
+            build_info.get_app_version.cache_clear()
+            try:
+                with patch.object(build_info.sys, "frozen", True, create=True), patch.object(
+                    build_info, "_bundled_meta_path", return_value=meta
+                ):
+                    info = build_info.get_build_info()
+                    self.assertEqual(info["version"], "9.9.9")
+                    self.assertEqual(build_info.get_app_version(), "9.9.9")
+            finally:
+                build_info.get_build_info.cache_clear()
+                build_info.get_app_version.cache_clear()
 
     def test_health_protected_routes_still_require_token(self):
         self.assertEqual(self.client.get("/api/settings").status_code, 401)

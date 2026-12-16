@@ -238,7 +238,7 @@ def create_app(port: int, token: str | None = None) -> FastAPI:
         return {
             "service": "jarvis-backend",
             "status": "ok",
-            "version": __version__,
+            "version": meta.get("version") or __version__,
             "build_sha": meta["build_sha"],
             "build_time": meta["build_time"],
             "frozen": meta["frozen"],

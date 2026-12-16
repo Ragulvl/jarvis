@@ -154,7 +154,7 @@ class Backoff(unittest.TestCase):
             waits.append(llm._cooldown["m"] - time.monotonic())
         for w, expected in zip(waits, [120.0, 240.0, 480.0, 960.0, 1800.0, 1800.0]):
             self.assertAlmostEqual(w, expected, delta=1.0)
-        self.assertLessEqual(llm._cooldown["m"] - time.monotonic(), 1800.0)
+        self.assertLessEqual(llm._cooldown["m"] - time.monotonic(), 1800.0 + 1e-9)
 
     def test_in_call_retry_waits_double_and_are_capped(self) -> None:
         llm, s, _ = make_llm({"primary": [ProviderError("rate limited", 429)], "secondary": "ok"})

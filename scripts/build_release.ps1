@@ -126,14 +126,19 @@ $BuildTime = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 $env:JARVIS_BUILD_SHA = $BuildSha
 $env:JARVIS_BUILD_TIME = $BuildTime
 
-$MetaJson = @{ build_sha = $BuildSha; build_time = $BuildTime } | ConvertTo-Json -Compress
+$AppVersion = '0.2.1'
+if (Test-Path $BaseConfPath) {
+    $ParsedConf = Get-Content $BaseConfPath -Raw | ConvertFrom-Json
+    if ($ParsedConf.version) { $AppVersion = ([string]$ParsedConf.version).Trim() }
+}
+$MetaJson = @{ build_sha = $BuildSha; build_time = $BuildTime; version = $AppVersion } | ConvertTo-Json -Compress
 $BackendMetaPath = Join-Path $Root 'backend\jarvis_backend\build_meta.json'
 [System.IO.File]::WriteAllText($BackendMetaPath, $MetaJson, [System.Text.UTF8Encoding]::new($false))
 if ($env:GITHUB_ENV) {
     Add-Content -Path $env:GITHUB_ENV -Value "JARVIS_BUILD_SHA=$BuildSha"
     Add-Content -Path $env:GITHUB_ENV -Value "JARVIS_BUILD_TIME=$BuildTime"
 }
-Pass "Stamped build metadata: sha=$BuildSha time=$BuildTime"
+Pass "Stamped build metadata: version=$AppVersion sha=$BuildSha time=$BuildTime"
 
 $BinRoot = Join-Path $Root 'src-tauri\binaries'
 $CleanDirs = @(
