@@ -73,6 +73,7 @@ Every desktop/UI/window action must follow:
    - Frontend typecheck: `npx tsc --noEmit`
    - Rust supervisor: `cargo test --manifest-path src-tauri\Cargo.toml`
 4. **Git discipline**: Do **not** run `git commit` or `git push` unless explicitly instructed.
-5. **Truthful verification reporting**:
+5. **Local release installer sync**: Whenever bumping the version or cutting a release/app update, always also rebuild the local NSIS installer via `powershell -ExecutionPolicy Bypass -File .\scripts\build_release.ps1` so `C:\Project\jarvis\src-tauri\target\release\bundle\nsis` has the matching `JARVIS_<version>_x64-setup.exe`.
+6. **Truthful verification reporting**:
    - Always classify verification as **`PASS` / `FAIL` / `NOT VERIFIED`** with exact command outputs.
    - Live Windows 11 GUI behavior that cannot run headlessly must be marked `NOT VERIFIED` with concrete manual verification steps.
