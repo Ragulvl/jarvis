@@ -3,7 +3,7 @@ import { CloseIcon, CustomizeIcon, GlobeIcon, HistoryIcon, MemoryIcon, PlusIcon,
 import Reactor from "./Reactor";
 import type { Activity } from "./fx/activity";
 import { useTelemetry } from "./telemetry";
-import { setReducedEffects, setTheme, useReducedEffects } from "./theme";
+import { setReducedEffects, setTheme, statusCoreColor, useReducedEffects, useTheme } from "./theme";
 import { listen } from "@tauri-apps/api/event";
 import { Connection, Overall, ShellStatus, getConnection, getStatus, insideShell, onStatus, syncShellPrefs } from "./shell";
 import { BROWSER_TOOLS, Quota, VoiceEvent, getQuota, getSettings, getVoiceEvents, getVoiceSeq, listenNow, startBriefing, stopSpeaking, toggleBrowserPanel } from "./api";
@@ -33,14 +33,6 @@ const LABEL: Record<Overall, string> = {
   failed: "OFFLINE",
 };
 
-const COLOR: Record<Overall, string> = {
-  online: "#29d3ff",
-  starting: "#ffb84d",
-  degraded: "#ffb84d",
-  reconnecting: "#ffb84d",
-  failed: "#ff6b6b",
-};
-
 const ICONS: Record<Exclude<Drawer, null>, ReactNode> = {
   history: <HistoryIcon size={19} />,
   memory: <MemoryIcon size={19} />,
@@ -59,12 +51,13 @@ const TITLES: Record<Exclude<Drawer, null>, string> = {
 
 function Gauge({ label, value, tip }: { label: string; value: number | undefined; tip?: string }) {
   const v = Math.max(0, Math.min(100, value ?? 0));
-  const c = 2 * Math.PI * 16;
+  const c = 2 * Math.PI * 17.5;
+  const arc = c * (260 / 360);
   return (
     <div className={`gauge ${v > 90 ? "hot" : ""}`} title={tip ?? `${label} ${value === undefined ? "—" : `${v.toFixed(0)}%`}`}>
-      <svg viewBox="0 0 40 40">
-        <circle cx="20" cy="20" r="16" className="g-track" />
-        <circle cx="20" cy="20" r="16" className="g-val" strokeDasharray={`${(v / 100) * c} ${c}`} />
+      <svg viewBox="0 0 42 42">
+        <circle cx="21" cy="21" r="17.5" className="g-track" strokeDasharray={`${arc} ${c}`} />
+        <circle cx="21" cy="21" r="17.5" className="g-val" strokeDasharray={`${(v / 100) * arc} ${c}`} />
       </svg>
       <span className="g-num">{value === undefined ? "—" : v.toFixed(0)}</span>
       <span className="g-label">{label}</span>
@@ -78,11 +71,26 @@ const clock = (epoch: number) => new Date(epoch * 1000).toLocaleTimeString([], {
  *  quota, so limits appear once a provider's own quota error has named them. */
 const kilo = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`);
 
+const stripModelPrefix = (name: string) => name.replace(/^models\//, "");
+
+type RouteInfo = { provider?: string; model?: string; refresh?: boolean };
+
 function QuotaStrip({ conn, activity }: { conn: Connection | null; activity: Activity }) {
   const [q, setQ] = useState<Quota | null>(null);
   const [open, setOpen] = useState(false);
+  const [lastRoute, setLastRoute] = useState<{ provider?: string; model?: string } | null>(null);
   const lastJson = useRef("");
+  const boxRef = useRef<HTMLDivElement>(null);
   const busy = activity === "thinking" || activity === "speaking";
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [open]);
 
   useEffect(() => {
     if (!conn) return;
@@ -102,37 +110,74 @@ function QuotaStrip({ conn, activity }: { conn: Connection | null; activity: Act
     const onVis = () => {
       if (!document.hidden) load(true);
     };
+    const onModelsChanged = () => {
+      setLastRoute(null);
+      load(true);
+    };
+    const onRouteUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<RouteInfo>).detail;
+      if (!detail) return;
+      if (detail.provider || detail.model) {
+        setLastRoute((prev) => ({
+          provider: detail.provider ?? prev?.provider,
+          model: detail.model ?? prev?.model,
+        }));
+      }
+      if (detail.refresh) load(true);
+    };
     load(true);
     const id = window.setInterval(() => load(false), busy ? 5000 : 30000);
     document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("jarvis:models-changed", onModelsChanged);
+    window.addEventListener("jarvis:route-updated", onRouteUpdated);
     return () => {
       alive = false;
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("jarvis:models-changed", onModelsChanged);
+      window.removeEventListener("jarvis:route-updated", onRouteUpdated);
     };
   }, [conn, busy]);
 
   if (!q || !q.models.length) return null;
-  const main = q.models[0];
+  const routedGeminiRow =
+    lastRoute?.provider === "gemini" && lastRoute.model
+      ? q.models.find((m) => stripModelPrefix(m.model) === stripModelPrefix(lastRoute.model!))
+      : undefined;
+  const firstRow = q.models[0];
+  const activeUsedRow =
+    firstRow.used === 0
+      ? q.models.find((m) => m.used > 0 && m.state !== "out") ?? q.models.find((m) => m.used > 0)
+      : undefined;
+  const main = routedGeminiRow ?? activeUsedRow ?? firstRow;
+  const modelLabel = stripModelPrefix(main.model);
+  const kiroLast = lastRoute?.provider === "kiro";
+  const hideStaleZero = kiroLast && main.used === 0 && main.state === "out";
   const out = q.models.filter((m) => m.state === "out").length;
   const pct = main.limit ? Math.min(100, (main.used / main.limit) * 100) : null;
+  const tip = kiroLast
+    ? `Last reply via Kiro (${lastRoute?.model || "kiro-acp"}) · Click for ${main.model} quota`
+    : `Free-tier usage today for ${main.model}, counted by JARVIS`;
   return (
-    <div className={`quota glass ${main.state === "out" ? "is-out" : ""}`}>
-      <button className="quota-row" onClick={() => setOpen(!open)} aria-expanded={open} title="Free-tier usage today, counted by JARVIS">
+    <div ref={boxRef} className={`quota glass ${main.state === "out" && !kiroLast ? "is-out" : ""}`}>
+      <button className="quota-row" onClick={() => setOpen(!open)} aria-expanded={open} title={tip}>
         <span className="quota-label">QUOTA</span>
-        <span className="quota-model">{main.model}</span>
-        <span className="quota-num">{main.state === "out" ? "OUT" : main.limit ? `${main.used}/${main.limit}` : `${main.used} today`}</span>
-        {pct !== null && <span className="quota-bar"><i style={{ width: `${pct}%` }} /></span>}
-        {out > 0 && <span className="quota-out">{out} out</span>}
+        <span className="quota-model" title={main.model}>{modelLabel}</span>
+        {!hideStaleZero && (
+          <span className="quota-num">{main.state === "out" ? "OUT" : main.limit ? `${main.used}/${main.limit}` : `${main.used} today`}</span>
+        )}
+        {pct !== null && !hideStaleZero && <span className="quota-bar"><i style={{ width: `${pct}%` }} /></span>}
+        {kiroLast && <span className="quota-via">KIRO</span>}
+        {out > 0 && !kiroLast && <span className="quota-out">{out} out</span>}
       </button>
       {open && (
-        <div className="quota-list">
+        <div className="quota-list quota-pop glass">
           <div className="quota-meta">
             via {q.provider_name} · resets {clock(q.resets_at)}
           </div>
           {q.models.map((m) => (
             <div key={m.model} className={`quota-item ${m.state}`}>
-              <span>{m.model}</span>
+              <span>{stripModelPrefix(m.model)}</span>
               <span>
                 {m.state === "out" ? `${m.reason ?? "out"} · back ${m.until ? clock(m.until) : "later"}` : m.limit ? `${m.used} / ${m.limit}` : `${m.used} today`}
               </span>
@@ -236,9 +281,16 @@ class Subtitles {
 
 let briefingAsked = false; // once per window: the backend also refuses a second briefing per launch
 
-/** Follows the agent's voice events: shows when JARVIS is listening, hands what was heard to the
- *  chat, and lets a click stop JARVIS mid-sentence. */
-function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState: (s: VoiceState) => void; onTurn: (conversationId: string) => void }) {
+/** Follows the agent's voice events (kept active while hidden in tray): returns the HUD caption element
+ *  to dock cleanly above the input bar without overlapping multi-line text. */
+type VoiceTurnKind = "live_turn" | "live_idle" | "live_end";
+
+function useVoiceLink(
+  conn: Connection | null,
+  onState: (s: VoiceState) => void,
+  onTurn: (conversationId: string, kind: VoiceTurnKind) => void,
+  onLiveSessionStart?: (origin?: string) => void,
+): ReactNode {
   const [state, setState] = useState<VoiceState>("off");
   const [caption, setCaption] = useState<string>("");
   const [subText, setSubText] = useState<string>(""); // the words of the caption already spoken
@@ -335,6 +387,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
           } else if (e.event === "live_connecting") {
             inLive = true;
             if (e.session_id) liveSessionId = e.session_id;
+            if (e.origin !== "briefing") onLiveSessionStart?.(e.origin);
             if (e.origin === "wake") {
               const sid = e.session_id ?? "__wake__";
               if (chimedWakeSession !== sid) {
@@ -357,6 +410,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
           } else if (e.event === "live_start") {
             inLive = true;
             if (e.session_id) liveSessionId = e.session_id;
+            if (e.origin !== "briefing") onLiveSessionStart?.(e.origin);
             if (e.origin === "wake") {
               const sid = e.session_id ?? "__wake__";
               if (chimedWakeSession !== sid) {
@@ -406,9 +460,9 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
             if (inLive) put(FSM_TO_VOICE[e.fsm_state ?? ""] ?? "working");
           }
           else if (e.event === "live_turn" && e.conversation_id) {
-            onTurn(e.conversation_id);
+            onTurn(e.conversation_id, "live_turn");
           } else if (e.event === "live_idle") {
-            if (e.conversation_id) onTurn(e.conversation_id);
+            if (e.conversation_id) onTurn(e.conversation_id, "live_idle");
             if (e.fsm_state !== "AWAITING_CONFIRMATION") {
               setCaption("");
               subs.show("");
@@ -422,7 +476,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
             webVoiceAudio.stop();
             setCaption("");
             subs.show("");
-            if (e.conversation_id) onTurn(e.conversation_id);
+            if (e.conversation_id) onTurn(e.conversation_id, "live_end");
             put("off");
           } else if (e.event === "error") {
             if (e.session_id && liveSessionId && e.session_id !== liveSessionId) continue;
@@ -442,7 +496,7 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
       ctrl.abort();
       webVoiceAudio.stop();
     };
-  }, [conn, onState, onTurn, subs]);
+  }, [conn, onState, onTurn, onLiveSessionStart, subs]);
 
   useEffect(() => {
     if (!heard && !note) return;
@@ -466,10 +520,14 @@ function VoiceLink({ conn, onState, onTurn }: { conn: Connection | null; onState
               : spoken ? spoken
                 : state === "live" ? "Live · listening"
                   : state === "listening" ? "Listening" : state === "transcribing" ? "Understanding" : "";  // speaking: only the words as they're said
+  const canClickStop = state === "speaking" && !live;
   return (
-    <div className={plain ? `voice-caption ${state}` : `voice-pill glass ${state}`} role="status"
-      onClick={state === "speaking" && !live ? () => conn && stopSpeaking(conn).catch(() => { }) : undefined}
-      title={live ? "Just speak to interrupt · End Call to hang up" : state === "speaking" ? "Click to stop" : undefined}>
+    <div
+      className={`voice-hud ${plain ? "caption" : "pill glass"} ${state}${canClickStop ? " is-clickable" : ""}`}
+      role="status"
+      onClick={canClickStop ? () => conn && stopSpeaking(conn).catch(() => { }) : undefined}
+      title={live ? "Just speak to interrupt · End Call to hang up" : canClickStop ? "Click to stop" : undefined}
+    >
       {state !== "off" && (
         <span className="voice-bars" aria-hidden="true"><i /><i /><i /><i /><i /></span>
       )}
@@ -513,11 +571,28 @@ export default function App() {
   const [availableUpdate, setAvailableUpdate] = useState<string | null>(null);
   const bgUpdateCheckedRef = useRef(false);
   const reducedEffects = useReducedEffects();
-  const onTurn = useCallback((id: string) => {
+  const activeTheme = useTheme();
+  const conversationRef = useRef<string | null>(conversation);
+  conversationRef.current = conversation;
+  const textStreamingRef = useRef(false);
+  const textTakeoverRef = useRef<{ activeConvId: string | null; until: number }>({ activeConvId: null, until: 0 });
+  const onTurn = useCallback((id: string, kind: VoiceTurnKind) => {
+    setHistoryVersion((v) => v + 1);
+    const curConv = conversationRef.current;
+    const takeoverActive =
+      textStreamingRef.current ||
+      Date.now() < textTakeoverRef.current.until ||
+      ((kind === "live_idle" || kind === "live_end") &&
+        Boolean(curConv) &&
+        curConv !== id &&
+        textTakeoverRef.current.activeConvId === curConv);
+    if (takeoverActive) return;
     setConversation(id);
     setReload((n) => n + 1);
-    setHistoryVersion((v) => v + 1);
   }, []); // bumps replay the aurora sweep: on launch and on every new chat
+  const onLiveSessionStart = useCallback(() => {
+    textTakeoverRef.current = { activeConvId: null, until: 0 };
+  }, []);
 
   useEffect(() => {
     if (!shell) return;
@@ -605,13 +680,36 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDrawer(null);
+      if (e.key === "Escape") {
+        setDrawer(null);
+        setBrowserOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  const voiceHud = useVoiceLink(conn, setVoiceState, onTurn, onLiveSessionStart);
+
+  const onTextSubmitStart = useCallback(() => {
+    textTakeoverRef.current = { activeConvId: conversationRef.current, until: Date.now() + 15000 };
+  }, []);
+
+  const onStreamingChange = useCallback((streaming: boolean) => {
+    textStreamingRef.current = streaming;
+  }, []);
+
+  const onInterruptVoice = useCallback(() => {
+    textTakeoverRef.current = { activeConvId: conversationRef.current, until: Date.now() + 15000 };
+    webVoiceAudio.stop();
+    if (connRef.current) void stopSpeaking(connRef.current).catch(() => {});
+  }, []);
+
   const onConversation = useCallback((id: string | null, changed: boolean) => {
+    conversationRef.current = id;
+    if (id) {
+      textTakeoverRef.current = { ...textTakeoverRef.current, activeConvId: id };
+    }
     setConversation(id);
     if (changed) setHistoryVersion((v) => v + 1);
   }, []);
@@ -634,7 +732,7 @@ export default function App() {
   const s = tel.agent?.stats ?? {};
 
   return (
-    <div className={`app ${overall} act-${coreActivity}`} style={{ ["--core" as string]: COLOR[overall] }}>
+    <div className={`app ${overall} act-${coreActivity}`} style={{ ["--core" as string]: statusCoreColor(overall, activeTheme) }}>
       <div className="grid" aria-hidden="true" />
       <Reactor activity={coreActivity} label={LABEL[overall]} reducedEffects={reducedEffects} />
       <div className="aurora" aria-hidden="true"><i /><i /><i /></div>
@@ -649,7 +747,7 @@ export default function App() {
         <div className="topbar-right">
           {availableUpdate && (
             <button
-              className="status-chip small-btn"
+              className="status-chip update-chip"
               onClick={() => setDrawer("settings")}
               title={`JARVIS v${availableUpdate} is available — click to install in Settings`}
             >
@@ -657,8 +755,21 @@ export default function App() {
               <span>Update v{availableUpdate}</span>
             </button>
           )}
-          <EmergencyStop conn={conn} />
-          <div className="gauges" onClick={() => setDrawer("system")} role="button" tabIndex={0} aria-label="Open system details">
+          <ModelPicker conn={conn} onChanged={() => { void refreshSettings(); }} />
+          <QuotaStrip conn={conn} activity={coreActivity} />
+          <div
+            className="gauges"
+            onClick={() => setDrawer(drawer === "system" ? null : "system")}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setDrawer(drawer === "system" ? null : "system");
+              }
+            }}
+            role="button"
+            tabIndex={0}
+            aria-label="Open system details"
+          >
             <Gauge label="CPU" value={s.cpu_percent} tip={s.cpu_percent === undefined ? "CPU —" : `CPU utilization: ${s.cpu_percent.toFixed(1)}%`} />
             <Gauge
               label="RAM"
@@ -675,8 +786,7 @@ export default function App() {
               }
             />
           </div>
-          <ModelPicker conn={conn} onChanged={() => setReload((n) => n + 1)} />
-          <QuotaStrip conn={conn} activity={coreActivity} />
+          <EmergencyStop conn={conn} />
         </div>
       </header>
 
@@ -686,13 +796,14 @@ export default function App() {
             {ICONS[d]}
           </button>
         ))}
-        <button className={browserOpen ? "on" : ""} onClick={() => setBrowserOpen((o) => !o)} aria-label={t("Browser")} title={t("JARVIS's browser")}>
+        <button className={browserOpen ? "on" : ""} onClick={() => setBrowserOpen((o) => !o)} aria-label={t("JARVIS's browser")}>
           <GlobeIcon size={19} />
         </button>
         <button
           className="rail-new"
           aria-label={t("New conversation")}
           onClick={() => {
+            textTakeoverRef.current = { activeConvId: null, until: 0 };
             setConversation(null);
             setDrawer(null);
             setWake((w) => w + 1);
@@ -702,11 +813,8 @@ export default function App() {
         </button>
       </nav>
 
-      <VoiceLink conn={conn} onState={setVoiceState} onTurn={onTurn} />
-
       <main className="front">
         <TaskPanel conn={conn} />
-        <Onboarding conn={conn} onChanged={() => setReload((n) => n + 1)} />
         <ChatView
           conn={conn}
           configured={configured}
@@ -717,8 +825,14 @@ export default function App() {
           goSettings={() => setDrawer("settings")}
           reload={reload}
           voice={voice}
+          voiceHud={voiceHud}
+          onStreamingChange={onStreamingChange}
+          onInterruptVoice={onInterruptVoice}
+          onTextSubmitStart={onTextSubmitStart}
         />
       </main>
+
+      <Onboarding conn={conn} onChanged={() => setReload((n) => n + 1)} />
 
       {browserOpen && <BrowserPanel conn={conn} onClose={() => setBrowserOpen(false)} />}
 

@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -320,7 +321,15 @@ class GeminiProviderTest(unittest.TestCase):
         import google.genai as genai
 
         p, client = self.make()
-        genai.Client.assert_called_with(api_key=self.KEY)
+        kwargs = genai.Client.call_args.kwargs
+        self.assertEqual(kwargs["api_key"], self.KEY)
+        self.assertIs(kwargs["vertexai"], False)
+        self.assertEqual(kwargs["http_options"].api_version, "v1beta")
+        self.assertEqual(kwargs["http_options"].base_url, "https://generativelanguage.googleapis.com")
+        self.assertEqual(kwargs["http_options"].timeout, 25_000)
+        self.assertIsNotNone(kwargs["http_options"].retry_options)
+        self.assertEqual(kwargs["http_options"].retry_options.attempts, 1)
+        self.assertEqual(kwargs["http_options"].retry_options.http_status_codes, [])
 
     def test_chat_happy_path(self):
         p, _ = self.make(stream_texts=("Hello", " gemini"))
@@ -350,6 +359,163 @@ class GeminiProviderTest(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertEqual(r["status"], 401)
 
+    def test_free_tier_filter_excludes_paid_deprecated_and_non_chat_and_ranks(self):
+        catalog = [
+            "models/antigravity-preview-05-2026",
+            "models/gemini-4-carbon",
+            "models/gemini-4-neon",
+            "models/gemini-4-argon",
+            "models/gemini-3.1-pro-preview",
+            "models/gemini-2.5-pro",
+            "models/gemini-2.5-flash",
+            "models/gemini-2.5-flash-lite",
+            "models/gemini-3.8-flash-tts",
+            "models/gemini-4-live",
+            "models/nano-banana-pro-preview",
+            "models/gemini-omni-2",
+            "models/genie-3",
+            "models/imagen-3.0",
+            "models/veo-2.0",
+            "models/aqa",
+            "models/gemma-3-27b-it",
+            "models/gemini-3.5-flash-lite",
+            "models/gemini-3.6-flash",
+            "models/gemini-4-hydrogen",
+            "models/gemini-3.8-flash",
+            "models/gemini-3.1-flash-lite",
+        ]
+        raw = [SimpleNamespace(name=n, display_name=n.removeprefix("models/"), supported_actions=["generateContent"]) for n in catalog]
+        raw.append(SimpleNamespace(name="models/gemini-embedding-001", display_name="Embed", supported_actions=["embedContent"]))
+
+        p, _ = self.make(models=raw)
+        listed_free = _run(p.list_models(free_tier_only=True))
+        chat_free = [m["name"] for m in listed_free if m["kind"] == "chat"]
+        self.assertEqual(
+            chat_free,
+            [
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                "gemini-2.5-flash-lite",
+            ],
+        )
+        self.assertEqual([m["name"] for m in listed_free if m["kind"] == "embed"], ["gemini-embedding-001"])
+
+        # Unlocking paid models includes pro/carbon/neon/argon/2.5-flash, while keeping non-chat and broken preview excluded
+        listed_all = _run(p.list_models(free_tier_only=False))
+        chat_all = [m["name"] for m in listed_all if m["kind"] == "chat"]
+        for expected_paid in ("gemini-4-carbon", "gemini-4-neon", "gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-2.5-flash"):
+            self.assertIn(expected_paid, chat_all)
+        for always_excluded in ("antigravity-preview-05-2026", "gemini-4-live", "gemini-3.8-flash-tts", "nano-banana-pro-preview", "imagen-3.0", "veo-2.0", "aqa"):
+            self.assertNotIn(always_excluded, chat_all)
+
+    def test_pick_chat_prefers_stable_and_free_tier_over_antigravity(self):
+        raw_chat = [
+            {"name": "antigravity-preview-05-2026", "display_name": "antigravity-preview-05-2026", "kind": "chat"},
+            {"name": "gemini-2.5-flash-lite", "display_name": "Gemini 2.5 Flash Lite", "kind": "chat"},
+            {"name": "gemini-3.6-flash", "display_name": "Gemini 3.6 Flash", "kind": "chat"},
+            {"name": "gemini-4-hydrogen", "display_name": "Gemini 4 Hydrogen", "kind": "chat"},
+        ]
+        self.assertEqual(GeminiProvider.pick_chat(raw_chat, free_tier_only=True), "gemini-4-hydrogen")
+        stable_25 = [
+            {"name": "antigravity-preview-05-2026", "display_name": "antigravity", "kind": "chat"},
+            {"name": "gemini-2.5-flash", "display_name": "Gemini 2.5 Flash", "kind": "chat"},
+            {"name": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro", "kind": "chat"},
+        ]
+        self.assertEqual(GeminiProvider.pick_chat(stable_25, free_tier_only=False), "gemini-2.5-flash")
+
+    def test_zero_limit_429_maps_to_immediate_failover_without_retry(self):
+        from google.genai import errors
+        from jarvis_backend.llm import LLM
+
+        p, _ = self.make(
+            stream_error=errors.ClientError(429, "Quota exceeded for metric, limit: 0, please check billing", {})
+        )
+        with self.assertRaises(ProviderError) as cm:
+            _run(p.stream_chat("gemini-4-carbon", "s", [("user", "h")]).__anext__())
+        self.assertEqual(cm.exception.status, 429)
+        self.assertIsNone(cm.exception.retry_after)
+        llm = object.__new__(LLM)
+        self.assertIsNone(llm._retry_wait(cm.exception, 0))
+
+    def test_503_uses_single_http_attempt_without_backoff_and_maps_immediately(self):
+        from jarvis_backend.llm import LLM
+
+        attempts = 0
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            return httpx.Response(
+                503,
+                json={
+                    "error": {
+                        "code": 503,
+                        "message": "This model is currently experiencing high demand.",
+                        "status": "UNAVAILABLE",
+                    }
+                },
+            )
+
+        async def _check():
+            p = GeminiProvider(self.KEY)
+            try:
+                p.client._api_client._async_httpx_client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler)
+                )
+                t0 = time.monotonic()
+                with self.assertRaises(ProviderError) as cm:
+                    await p.stream_chat("gemini-4-hydrogen", "s", [("user", "hi")]).__anext__()
+                elapsed = time.monotonic() - t0
+                return cm.exception, elapsed
+            finally:
+                await p.aclose()
+
+        exc, elapsed = _run(_check())
+        self.assertEqual(attempts, 1)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(exc.status, 503)
+        self.assertTrue(exc.transient)
+        self.assertIsNone(exc.retry_after)
+        llm = object.__new__(LLM)
+        self.assertIsNone(llm._retry_wait(exc, 0, provider_id="gemini"))
+
+    def test_list_models_60s_ttl_cache_and_force_refresh(self):
+        calls = 0
+
+        def fake_list():
+            nonlocal calls
+            calls += 1
+            return [
+                SimpleNamespace(
+                    name="models/gemini-4-hydrogen",
+                    display_name="Gemini 4 Hydrogen",
+                    supported_actions=["generateContent"],
+                    input_token_limit=65536,
+                ),
+            ]
+
+        p, client = self.make()
+        client.models.list = fake_list
+
+        clock = [1000.0]
+        with mock.patch("jarvis_backend.providers.gemini.time.monotonic", side_effect=lambda: clock[0]):
+            first = _run(p.list_models())
+            second = _run(p.list_models())
+            self.assertEqual(calls, 1)
+            self.assertEqual(first, second)
+
+            forced = _run(p.list_models(force_refresh=True))
+            self.assertEqual(calls, 2)
+            self.assertEqual(len(forced), 1)
+
+            clock[0] += 61.0
+            expired = _run(p.list_models())
+            self.assertEqual(calls, 3)
+            self.assertEqual(expired[0]["name"], "gemini-4-hydrogen")
+
 
 class RegistryTest(unittest.TestCase):
     def test_six_provider_ids_map_to_concrete_classes(self):
@@ -359,6 +525,8 @@ class RegistryTest(unittest.TestCase):
             self.assertIsInstance(cls, type)
             self.assertTrue(issubclass(cls, Provider))
             self.assertFalse(getattr(cls, "__abstractmethods__", None), f"{cls} is abstract")
+        self.assertIs(registry()["gemini"], GeminiProvider)
+        self.assertIs(registry()["anthropic"], AnthropicProvider)
 
     def test_make_provider_builds_each(self):
         for pid in SIX:

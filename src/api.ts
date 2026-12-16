@@ -65,6 +65,11 @@ export interface Settings {
   audio_input_device?: string;
   audio_output_device?: string;
   embed_provider?: string;
+  smart_routing?: boolean;
+  coding_provider?: string;
+  general_provider?: string;
+  gemini_free_tier_only?: boolean;
+  kiro_model?: string;
   api_key_hint: string;
   providers_with_keys: string[];
   load_error: string | null;
@@ -87,7 +92,7 @@ export interface ModelInfo {
   kind: "chat" | "embed";
 }
 
-export type SettingsUpdate = Partial<Pick<Settings, "user_name" | "address" | "proactive_alerts" | "startup_briefing" | "full_control" | "autonomy_level" | "permissions" | "presence_greetings" | "followups" | "onboarded" | "instructions" | "language" | "theme" | "reduced_effects" | "close_to_tray" | "minimize_to_tray" | "start_minimized" | "calendar_outlook" | "gmail_address" | "smtp_host" | "smtp_port" | "imap_host" | "imap_port" | "provider" | "base_url" | "chat_model" | "embed_model" | "embed_provider" | "voice_barge_in" | "barge_in_mode" | "live_idle_timeout_s" | "wake_word_enabled" | "wake_word_threshold" | "audio_input_device" | "audio_output_device">> & {
+export type SettingsUpdate = Partial<Pick<Settings, "user_name" | "address" | "proactive_alerts" | "startup_briefing" | "full_control" | "autonomy_level" | "permissions" | "presence_greetings" | "followups" | "onboarded" | "instructions" | "language" | "theme" | "reduced_effects" | "close_to_tray" | "minimize_to_tray" | "start_minimized" | "calendar_outlook" | "gmail_address" | "smtp_host" | "smtp_port" | "imap_host" | "imap_port" | "provider" | "base_url" | "chat_model" | "embed_model" | "embed_provider" | "smart_routing" | "coding_provider" | "general_provider" | "gemini_free_tier_only" | "kiro_model" | "voice_barge_in" | "barge_in_mode" | "live_idle_timeout_s" | "wake_word_enabled" | "wake_word_threshold" | "audio_input_device" | "audio_output_device">> & {
   api_key?: string;
   gmail_app_password?: string;
 };
@@ -108,6 +113,16 @@ export const getProviders = (c: Connection) => call<ProviderPreset[]>(c, "/api/p
 export const putSettings = (c: Connection, body: SettingsUpdate) =>
   call<Settings>(c, "/api/settings", { method: "PUT", body: JSON.stringify(body) });
 // ---------- Kiro ACP provider ----------
+
+export interface KiroModelInfo {
+  id: string;
+  name: string;
+  description?: string;
+  credits?: string;
+  default?: boolean;
+}
+export const getKiroModels = (c: Connection, refresh = false) =>
+  call<{ current: string; models: KiroModelInfo[] }>(c, `/api/kiro/models${refresh ? "?refresh=true" : ""}`);
 
 export interface KiroStatus {
   installed: boolean;
@@ -196,6 +211,8 @@ export interface VoiceStatus {
   output_device?: string;
   wake_word_enabled?: boolean;
   wake_word_threshold?: number;
+  voice_enabled?: boolean;
+  voice_mode?: string;
   wake_ready?: boolean;
   wake_models_installed?: boolean;
   wake_missing?: string[];
@@ -267,8 +284,8 @@ export const getVoiceAudioTicket = (c: Connection) =>
 export const startBriefing = (c: Connection) => call<{ started: boolean; mode?: string; text?: string }>(c, "/api/briefing", { method: "POST", body: "{}" });
 export const getVoice = (c: Connection) => call<VoiceStatus>(c, "/api/voice");
 export const getVoiceDevices = (c: Connection) => call<VoiceDevices>(c, "/api/voice/devices");
-export const setVoice = (c: Connection, enabled: boolean) =>
-  call<VoiceStatus>(c, "/api/voice", { method: "POST", body: JSON.stringify({ enabled }) });
+export const setVoice = (c: Connection, enabled: boolean, mode?: "live" | "local") =>
+  call<VoiceStatus>(c, "/api/voice", { method: "POST", body: JSON.stringify(mode ? { enabled, mode } : { enabled }) });
 export const getWakeStatus = (c: Connection) => call<WakeWordStatus>(c, "/api/voice/wake/status");
 export const downloadWakeModels = (c: Connection) =>
   call<WakeWordStatus>(c, "/api/voice/wake/download", { method: "POST", body: "{}" });
@@ -331,7 +348,30 @@ export interface ModelStatus {
   recent_failures: number;
   used_today?: number | null;
 }
-export const getModelStatus = (c: Connection) => call<{ current: string; models: ModelStatus[] }>(c, "/api/models/status");
+export interface ProviderHealth {
+  ready: boolean;
+  configured?: boolean;
+  installed?: boolean;
+  logged_in?: boolean;
+  lockdown_active?: boolean;
+  cooling_s?: number;
+  reason?: string;
+}
+export interface ModelStatusResponse {
+  current: string;
+  provider?: string;
+  smart_routing?: boolean;
+  gemini_free_tier_only?: boolean;
+  gemini_chat_model?: string;
+  kiro_model?: string;
+  dual_ready?: boolean;
+  routing?: {
+    gemini?: ProviderHealth;
+    kiro?: ProviderHealth;
+  };
+  models: ModelStatus[];
+}
+export const getModelStatus = (c: Connection) => call<ModelStatusResponse>(c, "/api/models/status");
 export const testModel = (c: Connection, model: string) =>
   call<{ model: string; ok: boolean; ms?: number; error?: string }>(c, "/api/models/test", { method: "POST", body: JSON.stringify({ model }) });
 
@@ -510,6 +550,9 @@ export interface Message {
   role: "user" | "model";
   content: string;
   actions?: ActionEvent[];
+  routed_provider?: string | null;
+  routed_model?: string | null;
+  route_reason?: string | null;
 }
 
 export const listConversations = (c: Connection, q?: string) =>
@@ -525,12 +568,19 @@ export const patchConversation = (c: Connection, id: string, body: { title?: str
 export const deleteConversation = (c: Connection, id: string) =>
   call<{ ok: boolean }>(c, `/api/conversations/${id}`, { method: "DELETE" });
 
+export interface RouteMeta {
+  routed_provider: string;
+  routed_model?: string;
+  route_reason?: string;
+}
+
 export interface ChatHandlers {
-  meta?: (d: { conversation_id: string; user_message_id: string; reply_id: string }) => void;
+  meta?: (d: { conversation_id: string; user_message_id: string; reply_id: string } & Partial<RouteMeta>) => void;
+  route?: (d: RouteMeta) => void;
   memory?: (d: { core: number; relevant: number }) => void;
   notice?: (d: { message: string }) => void;
   delta?: (d: { text: string }) => void;
-  done?: (d: { reply_id: string }) => void;
+  done?: (d: { reply_id: string } & Partial<RouteMeta>) => void;
   error?: (d: { message: string }) => void;
   tool?: (d: ActionEvent) => void;
 }
@@ -538,7 +588,7 @@ export interface ChatHandlers {
 /** Streams a reply over server-sent events. Abort the signal to stop generation. */
 export async function streamChat(
   c: Connection,
-  body: { message: string; conversation_id?: string | null; voice?: boolean },
+  body: { message: string; conversation_id?: string | null; voice?: boolean; provider?: string; model?: string },
   signal: AbortSignal,
   on: ChatHandlers,
 ): Promise<void> {

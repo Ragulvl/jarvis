@@ -6,6 +6,7 @@ K2.3 — Kiro-side lockdown manager
 K2.4 — provider registration and settings
 """
 from .client import AcpClient, AcpError, AcpEvent
+from .models import list_kiro_models
 from .protocol import KIRO_BINARY
 
-__all__ = ["AcpClient", "AcpError", "AcpEvent", "KIRO_BINARY"]
+__all__ = ["AcpClient", "AcpError", "AcpEvent", "KIRO_BINARY", "list_kiro_models"]

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { BackgroundJob, getAutostart, getJobs, setAutostart, stopEverything } from "../api";
+import { t } from "../i18n";
 import type { Connection } from "../shell";
 
 /** Start with Windows, the emergency stop, and re-running the first-run setup. */
@@ -33,28 +34,48 @@ export default function SystemCard({ conn }: { conn: Connection | null }) {
 
   return (
     <section className="card">
-      <h2>System</h2>
-      <label className="switch">
-        <input type="checkbox" checked={!!autostart} disabled={busy || autostart === null} onChange={(e) => toggle(e.target.checked)} />
-        <span>Start JARVIS when I sign in to Windows</span>
-      </label>
+      <h2>{t("Startup & Maintenance")}</h2>
+      {autostart === null && !note ? (
+        <div className="skeleton-list" aria-busy="true">
+          <div className="skeleton-row short" />
+        </div>
+      ) : (
+        <label className="switch">
+          <input type="checkbox" checked={!!autostart} disabled={busy || autostart === null} onChange={(e) => toggle(e.target.checked)} />
+          <span>Start JARVIS when I sign in to Windows</span>
+        </label>
+      )}
       <div className="field-row">
-        <button className="deny" onClick={() => conn && stopEverything(conn).then(() => setNote({ tone: "ok", text: "Stopped everything." }))}>
-          STOP EVERYTHING
+        <button
+          type="button"
+          className="danger"
+          disabled={!conn || busy}
+          onClick={() => {
+            if (!conn || busy) return;
+            setBusy(true);
+            setNote(null);
+            stopEverything(conn)
+              .then(() => setNote({ tone: "ok", text: "Stopped everything." }))
+              .catch((e) => setNote({ tone: "bad", text: (e as Error).message }))
+              .finally(() => setBusy(false));
+          }}
+        >
+          {busy ? "Stopping…" : "Stop everything"}
         </button>
         <span className="dim small">Same as Ctrl+Alt+Shift+S from any app: stops speech, voice, the running task and pending approvals.</span>
       </div>
       <div className="field-row">
-        <button className="ghost" onClick={() => window.dispatchEvent(new CustomEvent("jarvis:onboarding"))}>RUN FIRST-TIME SETUP AGAIN</button>
+        <button type="button" className="ghost" onClick={() => window.dispatchEvent(new CustomEvent("jarvis:onboarding"))}>Run first-time setup</button>
       </div>
       {jobs.length > 0 && (
         <>
+          <h3>Background jobs</h3>
           <p className="dim small">Background jobs run while you're away or not using the PC, so they never slow you down:</p>
           <ul className="perms">
             {jobs.map((j) => (
               <li key={j.name}>
                 <span className="perm-label">{j.name} <em className="perm-lock">every {j.every_hours} h</em></span>
-                <span className="dim small" title={j.last_result}>
+                <span className="dim small job-ts" title={j.last_result}>
                   {j.last_run ? `last ${new Date(j.last_run * 1000).toLocaleString()}` : "not run yet"}
                 </span>
               </li>

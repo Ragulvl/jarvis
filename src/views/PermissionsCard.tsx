@@ -73,7 +73,7 @@ export default function PermissionsCard({
   const [rows, setRows] = useState<Permission[] | null>(null);
   const [history, setHistory] = useState<ActionHistoryEntry[] | null>(null);
   const [filter, setFilter] = useState<HistoryFilter>("all");
-  const [historyOpen, setHistoryOpen] = useState(true);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -163,31 +163,39 @@ export default function PermissionsCard({
           })}
         </div>
 
-        <ul className="perms">
-          {(rows ?? []).map((p) => (
-            <li key={p.id}>
-              <span className="perm-label">
-                {p.label}
-                {p.risk_tier && <em className={`perm-tier tier-${p.risk_tier.toLowerCase()}`}>{p.risk_tier}</em>}
-                {p.locked && <em className="perm-lock" title="Can be blocked, never allowed without asking">always asks</em>}
-              </span>
-              <span className="seg" role="radiogroup" aria-label={p.label}>
-                {CHOICES.map((c) => (
-                  <button
-                    key={c.id}
-                    role="radio"
-                    aria-checked={p.policy === c.id}
-                    className={p.policy === c.id ? "on" : ""}
-                    disabled={busy || (p.locked && c.id === "allow")}
-                    onClick={() => p.policy !== c.id && set({ permissions: { [p.id]: c.id } }, `${p.label}: ${c.label}.`)}
-                  >
-                    {c.label}
-                  </button>
-                ))}
-              </span>
-            </li>
-          ))}
-        </ul>
+        {rows === null ? (
+          <div className="skeleton-list" aria-busy="true">
+            <div className="skeleton-row" />
+            <div className="skeleton-row" />
+            <div className="skeleton-row short" />
+          </div>
+        ) : (
+          <ul className="perms">
+            {rows.map((p) => (
+              <li key={p.id}>
+                <span className="perm-label">
+                  {p.label}
+                  {p.risk_tier && <em className={`perm-tier tier-${p.risk_tier.toLowerCase()}`}>{p.risk_tier}</em>}
+                  {p.locked && <em className="perm-lock" title="Can be blocked, never allowed without asking">always asks</em>}
+                </span>
+                <span className="seg" role="radiogroup" aria-label={p.label}>
+                  {CHOICES.map((c) => (
+                    <button
+                      key={c.id}
+                      role="radio"
+                      aria-checked={p.policy === c.id}
+                      className={p.policy === c.id ? "on" : ""}
+                      disabled={busy || (p.locked && c.id === "allow")}
+                      onClick={() => p.policy !== c.id && set({ permissions: { [p.id]: c.id } }, `${p.label}: ${c.label}.`)}
+                    >
+                      {c.label}
+                    </button>
+                  ))}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
         {note && <p className={`${note.tone} small`}>{note.text}</p>}
       </section>
 
@@ -195,21 +203,23 @@ export default function PermissionsCard({
         <div className="card-head">
           <h2>Action History</h2>
           <div className="row-actions">
-            <button
-              type="button"
-              className="ghost small-btn icon-btn"
-              disabled={!conn || loadingHistory}
-              onClick={loadHistory}
-            >
-              <RefreshIcon size={13} />
-              <span>{loadingHistory ? "Refreshing…" : "Refresh"}</span>
-            </button>
+            {historyOpen && (
+              <button
+                type="button"
+                className="ghost small-btn icon-btn"
+                disabled={!conn || loadingHistory}
+                onClick={loadHistory}
+              >
+                <RefreshIcon size={13} />
+                <span>{loadingHistory ? "Refreshing…" : "Refresh"}</span>
+              </button>
+            )}
             <button
               type="button"
               className="ghost small-btn"
               onClick={() => setHistoryOpen((v) => !v)}
             >
-              {historyOpen ? "Hide" : "Show"}
+              {historyOpen ? "Hide history" : "Show history"}
             </button>
           </div>
         </div>
@@ -234,7 +244,13 @@ export default function PermissionsCard({
                 </button>
               ))}
             </div>
-            {visibleHistory.length === 0 ? (
+            {loadingHistory && history === null ? (
+              <div className="skeleton-list" aria-busy="true">
+                <div className="skeleton-row" />
+                <div className="skeleton-row" />
+                <div className="skeleton-row short" />
+              </div>
+            ) : visibleHistory.length === 0 ? (
               <p className="dim small">No matching action history recorded yet.</p>
             ) : (
               <ul className="audit-list">

@@ -32,6 +32,7 @@ _RETRY_TRIES = 2
 _RETRY_BASE_S = 1.0
 _RETRY_MAX_S = 30.0
 FIRST_RESPONSE_TIMEOUT_S = 30.0
+MODELS_CACHE_TTL_S = 60.0
 _GONE_S = 6 * 3600.0  # a model the provider says doesn't exist (any more) is skipped this long
 _GONE = re.compile(r"not found|not supported|isn't supported|is not available|no longer available|deprecated|unknown model|"
                    r"does not exist|decommissioned", re.I)
@@ -94,6 +95,11 @@ class LLM:
         self._backup: tuple[tuple[str, str], Provider, str] | None = None
         self._backup_retry_at = 0.0
         self._told: dict[tuple[str, str], float] = {}
+        self._extra_providers: dict[str, tuple[tuple[str, str], Provider]] = {}
+        self._extra_models: dict[str, tuple[list[dict[str, Any]], float]] = {}
+        self._models_ttl_cache: dict[tuple[str, str, str], tuple[list[dict[str, Any]], float]] = {}
+        self._models_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+        self._provider_cooldown: dict[str, tuple[float, str]] = {}
         self.usage: QuotaTracker | None = None  # set by the app once the database is open
 
     # ---------- configuration ----------
@@ -102,17 +108,24 @@ class LLM:
     def provider_id(self) -> str:
         return self.settings.provider
 
+    def _make(self, pid: str, key: str, base: str) -> Provider:
+        if pid == "gemini":
+            fto = bool(self.settings.get("gemini_free_tier_only")) if hasattr(self, "settings") else True
+            return make_provider(pid, key, base, free_tier_only=fto)
+        return make_provider(pid, key, base)
+
     def provider(self) -> Provider:
         pid = self.provider_id
         key = self.settings.api_key(pid)
         base = self.settings.provider_cfg(pid)["base_url"]
         if PRESETS[pid]["needs_key"] and not key:
             raise LLMNotConfigured(f"No API key is set for {PRESETS[pid]['name']}. Add it in Settings.")
-        sig = (pid, key, base)
+        fto = bool(self.settings.get("gemini_free_tier_only")) if pid == "gemini" else True
+        sig = (pid, key, f"{base}|fto={int(fto)}" if pid == "gemini" else base)
         if sig != self._signature or self._provider is None:
             old = self._provider
             try:
-                self._provider = make_provider(pid, key, base)
+                self._provider = self._make(pid, key, base)
             except ProviderError as e:
                 raise LLMNotConfigured(str(e)) from e
             self._provider.on_usage = self._tokens
@@ -175,6 +188,87 @@ class LLM:
     def can_embed(self) -> bool:
         return self.resolve_embed_provider() is not None
 
+    def provider_for(self, pid: str | None = None) -> Provider:
+        """Return an active Provider instance for `pid` without changing saved default provider."""
+        target = pid or self.provider_id
+        if target == self.provider_id:
+            return self.provider()
+        key = self.settings.api_key(target)
+        base = self.settings.provider_cfg(target)["base_url"]
+        if PRESETS[target]["needs_key"] and not key:
+            raise LLMNotConfigured(f"No API key is set for {PRESETS[target]['name']}. Add it in Settings.")
+        extras = getattr(self, "_extra_providers", None)
+        if extras is None:
+            extras = self._extra_providers = {}
+        fto = bool(self.settings.get("gemini_free_tier_only")) if target == "gemini" else True
+        sig = (key, f"{base}|fto={int(fto)}" if target == "gemini" else base)
+        cached = extras.get(target)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        if cached is not None:
+            old = cached[1]
+            try:
+                asyncio.get_running_loop().create_task(old.aclose())
+            except RuntimeError:
+                pass
+        try:
+            prov = self._make(target, key, base)
+        except ProviderError as e:
+            raise LLMNotConfigured(str(e)) from e
+        prov.on_usage = self._tokens
+        extras[target] = (sig, prov)
+        return prov
+
+    def chat_model_for(self, pid: str | None = None) -> str:
+        target = pid or self.provider_id
+        if target == self.provider_id:
+            return self.chat_model
+        m = self.settings.provider_cfg(target)["chat_model"]
+        if not m:
+            raise LLMNotConfigured(f"No chat model is selected for {PRESETS.get(target, {}).get('name', target)}.")
+        return m
+
+    def is_provider_ready(self, pid: str | None = None) -> bool:
+        target = pid or self.provider_id
+        if target == self.provider_id:
+            return self.ready
+        if target not in PRESETS or target == "kiro":
+            return False
+        has_key = bool(self.settings.api_key(target)) or not PRESETS[target]["needs_key"]
+        return has_key and bool(self.settings.provider_cfg(target)["chat_model"])
+
+    def cool_provider(self, pid: str, seconds: float = 60.0, reason: str = "") -> None:
+        cd = getattr(self, "_provider_cooldown", None)
+        if cd is None:
+            cd = self._provider_cooldown = {}
+        cd[pid] = (time.monotonic() + max(1.0, seconds), reason)
+
+    def provider_cooling_info(self, pid: str | None = None) -> tuple[int, str]:
+        target = pid or self.provider_id
+        cd = getattr(self, "_provider_cooldown", {})
+        entry = cd.get(target)
+        if entry:
+            left = entry[0] - time.monotonic()
+            if left > 0:
+                return (round(left), entry[1] or "cooldown")
+        model = self.settings.provider_cfg(target).get("chat_model", "") if hasattr(self, "settings") else ""
+        if model:
+            st = self.model_state(model)
+            if st.get("cooling_s", 0) > 0:
+                # Only treat the whole provider as cooling if cached models show no ready fallback left.
+                models = (self._models_cache if target == self.provider_id else getattr(self, "_extra_models", {}).get(target, ([], 0.0))[0]) or []
+                if not models:
+                    for sig_k, (cached_m, _) in (getattr(self, "_models_ttl_cache", {}) or {}).items():
+                        if sig_k and sig_k[0] == target and cached_m:
+                            models = cached_m
+                            break
+                cls = provider_class(target) if target in PRESETS else None
+                fto_kw = {"free_tier_only": bool(self.settings.get("gemini_free_tier_only"))} if target == "gemini" else {}
+                fb = cls.fallbacks(models, model, **fto_kw) if (cls and models) else []
+                if not any(self.model_state(n).get("cooling_s", 0) == 0 for n in [model, *fb]):
+                    return (int(st["cooling_s"]), "overloaded / cooldown")
+        return (0, "")
+
     @property
     def ready(self) -> bool:
         pid = self.provider_id
@@ -206,42 +300,168 @@ class LLM:
                                                                       "error": out["error"][:200]}})
         return out
 
-    async def list_models(self, provider_id: str | None = None, api_key: str | None = None, base_url: str | None = None) -> list[dict[str, Any]]:
-        """Models for the current provider, or for a candidate provider/key/URL being validated."""
-        candidate = provider_id is not None or api_key is not None or base_url is not None
-        if candidate:
+    async def list_models(
+        self,
+        provider_id: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        *,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Models for the current provider (cached 60s), or for a candidate provider/key/URL being validated."""
+        candidate_creds = api_key is not None or base_url is not None
+        if candidate_creds:
             pid = provider_id or self.provider_id
-            p = make_provider(
+            p = self._make(
                 pid,
                 api_key if api_key is not None else self.settings.api_key(pid),
                 base_url if base_url is not None else self.settings.provider_cfg(pid)["base_url"],
             )
             try:
-                return await p.list_models()
+                return await p.list_models(force_refresh=True) if pid == "gemini" else await p.list_models()
             except ProviderError as e:
                 raise describe(e, pid, None) from e
             finally:
                 await p.aclose()
-        try:
-            models = await self.provider().list_models()
-        except ProviderError as e:
-            raise describe(e, self.provider_id, None) from e
-        self._models_cache = models
-        return models
+
+        pid = provider_id or self.provider_id
+        ttl_cache = getattr(self, "_models_ttl_cache", None)
+        if ttl_cache is None:
+            ttl_cache = self._models_ttl_cache = {}
+        locks = getattr(self, "_models_locks", None)
+        if locks is None:
+            locks = self._models_locks = {}
+
+        if hasattr(self, "settings"):
+            key = self.settings.api_key(pid)
+            base = self.settings.provider_cfg(pid)["base_url"]
+            fto = bool(self.settings.get("gemini_free_tier_only")) if pid == "gemini" else True
+            sig = (pid, key, f"{base}|fto={int(fto)}" if pid == "gemini" else base)
+        else:
+            sig = (pid, "", "")
+
+        if not force_refresh and sig in ttl_cache:
+            cached, cached_at = ttl_cache[sig]
+            if (time.monotonic() - cached_at) < MODELS_CACHE_TTL_S:
+                if pid == "gemini":
+                    self.reconcile_gemini_chat_model(cached)
+                return [dict(m) for m in cached]
+
+        lock = locks.setdefault(sig, asyncio.Lock())
+        async with lock:
+            if not force_refresh and sig in ttl_cache:
+                cached, cached_at = ttl_cache[sig]
+                if (time.monotonic() - cached_at) < MODELS_CACHE_TTL_S:
+                    if pid == "gemini":
+                        self.reconcile_gemini_chat_model(cached)
+                    return [dict(m) for m in cached]
+
+            if provider_id is not None and provider_id != self.provider_id:
+                p = self.provider_for(pid)
+            else:
+                p = self.provider()
+            try:
+                if force_refresh and getattr(p, "id", None) == "gemini":
+                    models = await p.list_models(force_refresh=True)
+                else:
+                    models = await p.list_models()
+            except ProviderError as e:
+                raise describe(e, pid, None) from e
+
+            ttl_cache[sig] = (list(models), time.monotonic())
+            if pid == self.provider_id:
+                self._models_cache = models
+            else:
+                extra = getattr(self, "_extra_models", None)
+                if extra is None:
+                    extra = self._extra_models = {}
+                extra[pid] = (models, time.monotonic())
+            if pid == "gemini":
+                self.reconcile_gemini_chat_model(models)
+            return [dict(m) for m in models]
+
+    def invalidate_models_cache(self, provider_id: str | None = None) -> None:
+        if provider_id is None or provider_id == self.provider_id:
+            self._models_cache = None
+            self._models_retry_at = 0.0
+            if self._provider is not None and hasattr(self._provider, "_models_raw_cache"):
+                self._provider._models_raw_cache = None
+                self._provider._models_raw_at = 0.0
+            self._provider = None
+            self._signature = None
+        ttl_cache = getattr(self, "_models_ttl_cache", None)
+        if ttl_cache is not None:
+            for k in list(ttl_cache):
+                if provider_id is None or k[0] == provider_id:
+                    ttl_cache.pop(k, None)
+        extra = getattr(self, "_extra_models", None)
+        if extra is not None:
+            if provider_id is None:
+                extra.clear()
+            else:
+                extra.pop(provider_id, None)
+        ep = getattr(self, "_extra_providers", None)
+        if ep is not None:
+            if provider_id is None:
+                ep.clear()
+            else:
+                ep.pop(provider_id, None)
+
+    def reconcile_gemini_chat_model(self, models: list[dict[str, Any]]) -> str | None:
+        """Migrate an excluded/deprecated saved Gemini chat_model onto the top working ranked model."""
+        if not hasattr(self, "settings") or not models:
+            return None
+        from .providers.gemini import GeminiProvider
+
+        fto = bool(self.settings.get("gemini_free_tier_only"))
+        chat_models = [m for m in models if m.get("kind") == "chat"]
+        if not chat_models:
+            return None
+        saved = str(self.settings.provider_cfg("gemini").get("chat_model") or "").strip()
+        live_names = {m["name"] for m in chat_models}
+        best = GeminiProvider.pick_chat(models, free_tier_only=fto)
+        if not best:
+            return None
+        if saved and GeminiProvider.is_allowed_chat_model(saved, free_tier_only=fto) and saved in live_names:
+            return saved
+        if saved != best:
+            log.info("gemini: migrated incompatible saved chat_model '%s' -> '%s'", saved or "(unset)", best)
+            self.settings.set_provider_cfg("gemini", chat_model=best)
+        return best
 
     def default_models(self, provider_id: str, models: list[dict[str, Any]]) -> dict[str, str]:
         cls = provider_class(provider_id)
+        if provider_id == "gemini":
+            fto = bool(self.settings.get("gemini_free_tier_only")) if hasattr(self, "settings") else True
+            return {
+                "chat_model": cls.pick_chat(models, free_tier_only=fto),  # type: ignore[call-arg]
+                "embed_model": cls.pick_embed(models),
+            }
         return {"chat_model": cls.pick_chat(models), "embed_model": cls.pick_embed(models) if PRESETS[provider_id]["embeddings"] else ""}
 
-    async def _models(self) -> list[dict[str, Any]]:
-        # A failed fetch (e.g. the gateway was still starting) is retried, not remembered: the list
-        # is what the backup models come from, and without it every reply rides on one model.
-        if self._models_cache is None and time.monotonic() >= self._models_retry_at:
+    async def _models(self, provider_id: str | None = None) -> list[dict[str, Any]]:
+        target = provider_id or self.provider_id
+        if target == self.provider_id:
+            # A failed fetch (e.g. the gateway was still starting) is retried, not remembered: the list
+            # is what the backup models come from, and without it every reply rides on one model.
+            if self._models_cache is None and time.monotonic() >= self._models_retry_at:
+                try:
+                    await self.list_models()
+                except LLMError:
+                    self._models_retry_at = time.monotonic() + 30.0
+            return self._models_cache or []
+        extra = getattr(self, "_extra_models", None)
+        if extra is None:
+            extra = self._extra_models = {}
+        cached_models, retry_at = extra.get(target, (None, 0.0))
+        if cached_models is None and time.monotonic() >= retry_at:
             try:
-                await self.list_models()
-            except LLMError:
-                self._models_retry_at = time.monotonic() + 30.0
-        return self._models_cache or []
+                cached_models = await self.list_models(provider_id=target)
+                extra[target] = (cached_models, 0.0)
+            except (LLMError, LLMNotConfigured):
+                extra[target] = (None, time.monotonic() + 30.0)
+                return []
+        return cached_models or []
 
     # ---------- fallback ----------
 
@@ -295,12 +515,19 @@ class LLM:
         log.warning("model unavailable; skipping it", extra={"fields": {"model": model, "error": str(e)[:200]}})
         self._cooldown[model] = time.monotonic() + _GONE_S
 
-    def _retry_wait(self, e: ProviderError, attempt: int) -> float | None:
+    def _retry_wait(self, e: ProviderError, attempt: int, provider_id: str | None = None) -> float | None:
         """Seconds to wait before trying a busy model once more inside the same reply; None to move on.
         The server's Retry-After is honored when present, capped so one reply never blocks for minutes."""
         msg = str(e).lower()
-        if e.status == 429 and "quota" in msg and "minute" not in msg:
-            return None  # a used-up daily quota does not come back in seconds; skip to the next model
+        if e.status == 429 and (
+            "limit 0" in msg
+            or "limit: 0" in msg
+            or "billing" in msg
+            or ("quota" in msg and "minute" not in msg)
+        ):
+            return None  # a zero-limit or used-up daily quota does not come back in seconds; skip to the next model
+        if e.status == 503 and (provider_id == "gemini" or "unavailable" in msg or "high demand" in msg):
+            return None  # overloaded 503 on Gemini should fail over immediately and cool the model instead of stalling
         if e.status == NETWORK_ERROR or not e.transient or attempt >= _RETRY_TRIES:
             return None
         return min(e.retry_after or _RETRY_BASE_S * 2 ** attempt, _RETRY_MAX_S)
@@ -313,8 +540,18 @@ class LLM:
         n = self._failures.get(model, 0) + 1
         self._failures[model] = n
         backoff = min(_COOLDOWN_S * 2 ** (n - 1), _MAX_COOLDOWN_S)
-        if e.status == 429 and "quota" in str(e).lower() and "minute" not in str(e).lower():
-            # A used-up daily quota comes back at the reset, not in minutes; until then the model is skipped.
+        low = str(e).lower()
+        is_daily_or_zero = (
+            e.status == 429
+            and (
+                "limit 0" in low
+                or "limit: 0" in low
+                or "billing" in low
+                or ("quota" in low and "minute" not in low)
+            )
+        )
+        if is_daily_or_zero:
+            # A zero-quota paid model or used-up daily quota comes back at reset (or later), not in minutes.
             self._cooldown[model] = time.monotonic() + max(next_reset() - time.time(), _MAX_COOLDOWN_S)
         else:
             self._cooldown[model] = time.monotonic() + max(e.retry_after or 0, backoff if not e.retry_after else 0, 5.0)
@@ -374,17 +611,21 @@ class LLM:
             on_notice(f"Every {PRESETS[self.provider_id]['name']} model is busy or out of quota; this reply came through the "
                       f"local gateway ({model}).")
 
-    async def advise(self, prompt: str) -> str | None:
+    async def advise(self, prompt: str, provider_id: str | None = None) -> str | None:
         """Ask the strongest available model (the provider's pick) for a short review; None if it can't answer."""
-        p = self.provider()
+        pid = provider_id or self.provider_id
+        p = self.provider_for(pid) if provider_id else self.provider()
+        primary = self.chat_model_for(pid) if provider_id else self.chat_model
         try:
-            advisor = p.pick_advisor(await self._models(), self.chat_model)
+            models = await self._models(pid) if provider_id else await self._models()
+            fto_kw = {"free_tier_only": p.free_tier_only} if hasattr(p, "free_tier_only") else {}
+            advisor = p.pick_advisor(models, primary, **fto_kw)
         except LLMError:
-            advisor = self.chat_model
+            advisor = primary
         schema = {"type": "object", "properties": {"on_track": {"type": "boolean"}, "advice": {"type": "string"}},
                   "required": ["on_track", "advice"]}
         try:
-            out = await self._first_success(self._available(list(dict.fromkeys([advisor, self.chat_model]))),
+            out = await self._first_success(self._available(list(dict.fromkeys([advisor, primary]))),
                                             lambda m: p.generate_json(m, prompt, schema), timeout=45.0)
         except (LLMError, ProviderError):
             return None
@@ -407,7 +648,9 @@ class LLM:
         """Today's per-model counts for the models JARVIS would use, plus any it used today."""
         names: list[str] = []
         try:
-            names = [self.chat_model] + self.provider().fallbacks(await self._models(), self.chat_model)
+            p = self.provider()
+            fto_kw = {"free_tier_only": p.free_tier_only} if hasattr(p, "free_tier_only") else {}
+            names = [self.chat_model] + p.fallbacks(await self._models(), self.chat_model, **fto_kw)
         except LLMError:
             pass
         if self.embed_model:
@@ -415,21 +658,27 @@ class LLM:
         snap = self.usage.snapshot(names) if self.usage else {"models": []}
         return {**snap, "provider": self.provider_id, "provider_name": PRESETS.get(self.provider_id, {}).get("name", self.provider_id)}
 
-    async def _chat_candidates(self) -> list[str]:
-        primary = self.chat_model
-        return self._available([primary] + self.provider().fallbacks(await self._models(), primary))
+    async def _chat_candidates(self, provider_id: str | None = None, model_override: str | None = None) -> list[str]:
+        pid = provider_id or self.provider_id
+        p = self.provider_for(pid) if provider_id else self.provider()
+        primary = model_override or (self.chat_model_for(pid) if provider_id else self.chat_model)
+        models = await (self._models(pid) if provider_id else self._models())
+        fto_kw = {"free_tier_only": p.free_tier_only} if hasattr(p, "free_tier_only") else {}
+        return self._available([primary] + p.fallbacks(models, primary, **fto_kw))
 
     async def _utility_candidates(self) -> list[str]:
         p = self.provider()
         primary = self.chat_model
         models = await self._models()
-        utility = p.pick_utility(models, primary) if models else primary
-        names = [utility] + p.fallbacks(models, primary) + [primary]
+        fto_kw = {"free_tier_only": p.free_tier_only} if hasattr(p, "free_tier_only") else {}
+        utility = p.pick_utility(models, primary, **fto_kw) if models else primary
+        names = [utility] + p.fallbacks(models, primary, **fto_kw) + [primary]
         return self._available(list(dict.fromkeys(n for n in names if n)))
 
     async def _first_success(self, candidates: list[str], call: Callable[[str], Awaitable[T]], timeout: float = FIRST_RESPONSE_TIMEOUT_S,
                              backup_call: Callable[[Provider, str], Awaitable[T]] | None = None,
-                             on_notice: Callable[[str], None] | None = None) -> T:
+                             on_notice: Callable[[str], None] | None = None,
+                             provider_id: str | None = None) -> T:
         last: ProviderError | None = None
         last_model = candidates[0] if candidates else None
         queue, attempts, retried = list(candidates), {}, set()
@@ -451,7 +700,7 @@ class LLM:
                     queue.insert(0, model)
                     await asyncio.sleep(0.3)
                     continue
-                if (wait := self._retry_wait(e, attempts.get(model, 0))) is not None:
+                if (wait := self._retry_wait(e, attempts.get(model, 0), provider_id=provider_id)) is not None:
                     attempts[model] = attempts.get(model, 0) + 1
                     queue.insert(0, model)
                     await asyncio.sleep(wait)
@@ -471,11 +720,18 @@ class LLM:
     # ---------- operations ----------
 
     async def stream_chat(
-        self, system: str, history: list[tuple[str, str]], on_notice: Callable[[str], None] | None = None
+        self,
+        system: str,
+        history: list[tuple[str, str]],
+        on_notice: Callable[[str], None] | None = None,
+        provider_id: str | None = None,
+        model_override: str | None = None,
+        on_model: Callable[[str], None] | None = None,
     ) -> AsyncIterator[str]:
-        p = self.provider()
-        preferred = self.chat_model
-        candidates = await self._chat_candidates()
+        pid = provider_id or self.provider_id
+        p = self.provider_for(pid) if provider_id else self.provider()
+        preferred = model_override or (self.chat_model_for(pid) if provider_id else self.chat_model)
+        candidates = await (self._chat_candidates(pid, model_override) if (provider_id or model_override) else self._chat_candidates())
         last: ProviderError | None = None
         last_model = candidates[0]
         queue, attempts, retried = list(candidates), {}, set()
@@ -491,8 +747,11 @@ class LLM:
                         break
                     if not text:
                         continue
-                    if not started and model != preferred:
-                        self._switched(on_notice, preferred, model)
+                    if not started:
+                        if on_model:
+                            on_model(model)
+                        if model != preferred:
+                            self._switched(on_notice, preferred, model)
                     started = True
                     yield text
                 self._ok(model)
@@ -503,13 +762,13 @@ class LLM:
                     last, last_model = e, model
                     continue
                 if started or not e.transient:
-                    raise describe(e, self.provider_id, model) from e
+                    raise describe(e, pid, model) from e
                 if e.status == NETWORK_ERROR and model not in retried:
                     retried.add(model)
                     queue.insert(0, model)
                     await asyncio.sleep(0.3)
                     continue
-                if not started and (wait := self._retry_wait(e, attempts.get(model, 0))) is not None:
+                if not started and (wait := self._retry_wait(e, attempts.get(model, 0), provider_id=getattr(p, "id", None))) is not None:
                     attempts[model] = attempts.get(model, 0) + 1
                     queue.insert(0, model)
                     await asyncio.sleep(wait)
@@ -523,6 +782,8 @@ class LLM:
                 async for text in bp.stream_chat(bm, system, history):
                     if text and not started:
                         started = True
+                        if on_model:
+                            on_model(bm)
                         self._via_backup(on_notice, bm)
                     yield text
                 return
@@ -530,7 +791,7 @@ class LLM:
                 if started:
                     raise describe(e, "gateway", bm) from e
                 log.warning("the gateway could not answer either", extra={"fields": {"error": str(e)[:200]}})
-        raise describe(last, self.provider_id, last_model) if last else LLMError("No model is available.")
+        raise describe(last, pid, last_model) if last else LLMError("No model is available.")
 
     async def generate_json(self, prompt: str, schema: dict[str, Any]) -> Any:
         if self.provider_id == "kiro":
@@ -559,7 +820,8 @@ class LLM:
             raise LLMNotConfigured("No auxiliary cloud model is configured for Kiro JSON extraction.")
         p = self.provider()
         return await self._first_success(await self._utility_candidates(), lambda m: p.generate_json(m, prompt, schema),
-                                         backup_call=lambda bp, bm: bp.generate_json(bm, prompt, schema))
+                                         backup_call=lambda bp, bm: bp.generate_json(bm, prompt, schema),
+                                         provider_id=getattr(p, "id", None))
 
     async def embed(self, texts: list[str], task: str) -> list[list[float]]:
         resolved = self.resolve_embed_provider()
@@ -611,13 +873,17 @@ class LLM:
         on_thought: Callable[[str], None] | None = None,
         advise: Callable[[int, list[tuple[ToolCall, dict[str, Any]]]], Awaitable[str | None]] | None = None,
         on_step: Callable[[], None] | None = None,
+        provider_id: str | None = None,
+        model_override: str | None = None,
+        on_model: Callable[[str], None] | None = None,
     ) -> str:
         """Let the model call tools until it produces a final answer. Returns that answer.
 
         The first step may fall back to any available model. Later steps (after tools ran) can
         only move to another model when the session is portable; see _next_step."""
-        p = self.provider()
-        preferred = self.chat_model
+        pid = provider_id or self.provider_id
+        p = self.provider_for(pid) if provider_id else self.provider()
+        preferred = model_override or (self.chat_model_for(pid) if provider_id else self.chat_model)
         session = p.tool_session(system, history, tools)
         if effort:
             session.effort = effort()
@@ -625,7 +891,7 @@ class LLM:
         step: Step | None = None
         last: ProviderError | None = None
         last_model = preferred
-        queue, attempts, retried = await self._chat_candidates(), {}, set()
+        queue, attempts, retried = await (self._chat_candidates(pid, model_override) if (provider_id or model_override) else self._chat_candidates()), {}, set()
         while queue:
             candidate = queue.pop(0)
             try:
@@ -641,13 +907,13 @@ class LLM:
                     last, last_model = e, candidate
                     continue
                 if not e.transient:
-                    raise describe(e, self.provider_id, candidate) from e
+                    raise describe(e, pid, candidate) from e
                 if e.status == NETWORK_ERROR and candidate not in retried:
                     retried.add(candidate)
                     queue.insert(0, candidate)
                     await asyncio.sleep(0.3)
                     continue
-                if (wait := self._retry_wait(e, attempts.get(candidate, 0))) is not None:
+                if (wait := self._retry_wait(e, attempts.get(candidate, 0), provider_id=getattr(p, "id", None))) is not None:
                     attempts[candidate] = attempts.get(candidate, 0) + 1
                     queue.insert(0, candidate)
                     await asyncio.sleep(wait)
@@ -667,9 +933,11 @@ class LLM:
                 log.warning("the gateway could not answer either", extra={"fields": {"error": str(e)[:200]}})
         if step is None or model is None:
             if last is not None and last.status == 429:
-                raise LLMError(f"Every available {PRESETS[self.provider_id]['name']} model is out of quota right now. {last} "
+                raise LLMError(f"Every available {PRESETS[pid]['name']} model is out of quota right now. {last} "
                                "Try again later, or connect a key with more quota in Settings.")
-            raise describe(last, self.provider_id, last_model) if last else LLMError("No model is available.")
+            raise describe(last, pid, last_model) if last else LLMError("No model is available.")
+        if on_model:
+            on_model(model)
         if model != preferred and not getattr(session, "via_backup", False):
             self._switched(on_notice, preferred, model)
 
@@ -708,20 +976,34 @@ class LLM:
                 session.trim_results(keep=KEEP_RESULTS)
             if effort:
                 session.effort = effort()
-            step, model = await self._next_step(session, model, on_notice)
+            step, model = await (
+                self._next_step(session, model, on_notice, provider_id=pid)
+                if provider_id
+                else self._next_step(session, model, on_notice)
+            )
+            if on_model:
+                on_model(model)
         return step.text or "I stopped after several steps without finishing; tell me if you want me to keep going."
 
-    async def _next_step(self, session: Any, model: str, on_notice: Callable[[str], None] | None) -> tuple[Step, str]:
+    async def _next_step(
+        self,
+        session: Any,
+        model: str,
+        on_notice: Callable[[str], None] | None,
+        provider_id: str | None = None,
+    ) -> tuple[Step, str]:
         """One more step of a task whose tools already ran. A busy model gets one retry; a used-up
         quota does not come back in seconds, so it gets none. Then, if the session can move between
         models, a backup model finishes the task instead of the whole reply failing."""
+        pid = provider_id or self.provider_id
         try:
             step = await _timed(session.step(model), 60.0)
             self._ok(model)
             return step, model
         except ProviderError as e:
             err = e
-        if err.transient and err.status != 429:
+        fast_fail_503 = err.status == 503 and self._retry_wait(err, 0, provider_id=pid) is None
+        if err.transient and err.status != 429 and not fast_fail_503:
             await asyncio.sleep(min(err.retry_after or 3.0, 20.0))
             try:
                 step = await _timed(session.step(model), 60.0)
@@ -732,7 +1014,8 @@ class LLM:
         if err.transient:
             self._cool(model, err)
             if session.portable and not getattr(session, "via_backup", False):
-                backups = [m for m in await self._chat_candidates() if m != model][:3]
+                cands = await (self._chat_candidates(pid) if provider_id else self._chat_candidates())
+                backups = [m for m in cands if m != model][:3]
                 for other in backups:
                     try:
                         step = await _timed(session.step(other), 60.0)
@@ -746,7 +1029,7 @@ class LLM:
                         on_notice(f"{model} stopped answering mid-task; {other} finished it.")
                     return step, other
         # Actions already ran; the caller reports them even though the model can't finish.
-        raise AgentIncomplete(str(describe(err, self.provider_id, model))) from err
+        raise AgentIncomplete(str(describe(err, pid, model))) from err
 
     async def describe_image(self, prompt: str, image: bytes, light: bool = False) -> str:
         """light: a quick, narrow look (finding a button to click) on the utility model, which has a higher

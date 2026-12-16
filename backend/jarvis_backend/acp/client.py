@@ -72,6 +72,8 @@ class AcpClient:
         self._next_id = 0
         self._agent_caps: dict = {}
         self._session_id: str | None = None
+        self._available_models: list[dict[str, Any]] = []
+        self._current_model: str = ""
         self._authenticated: bool = False
         self._dead_count = 0
         self._last_death: float = 0.0
@@ -250,6 +252,46 @@ class AcpClient:
     def session_id(self) -> str | None:
         return self._session_id
 
+    @property
+    def available_models(self) -> list[dict[str, Any]]:
+        return list(self._available_models)
+
+    @property
+    def current_model(self) -> str:
+        return self._current_model
+
+    def _capture_session_models(self, result: dict[str, Any]) -> None:
+        from .models import parse_acp_models_result, update_kiro_models_cache
+
+        mods, cur = parse_acp_models_result(result)
+        if cur:
+            self._current_model = cur
+        if mods:
+            self._available_models = mods
+            update_kiro_models_cache(mods)
+
+    async def set_model(self, model_id: str) -> None:
+        """Select the model for the active ACP session (using V3 config option)."""
+        target = (model_id or "").strip() or "auto"
+        if not self._session_id or target == self._current_model:
+            return
+        try:
+            res = await self._request(
+                "session/set_config_option",
+                {"sessionId": self._session_id, "configId": "model", "value": target},
+                timeout=20,
+            )
+            self._capture_session_models(res)
+            if not self._current_model:
+                self._current_model = target
+            log.info("ACP session model set to %s", self._current_model)
+        except AcpError as e:
+            if "-32601" in str(e):
+                await self._request("session/set_model", {"sessionId": self._session_id, "modelId": target}, timeout=20)
+                self._current_model = target
+            else:
+                log.warning("ACP set_model(%s) skipped: %s", target, e)
+
     async def new_session(self, cwd: str | None = None, agent_id: str | None = "jarvis") -> str:
         """Create a new ACP session and register the JARVIS MCP server.
 
@@ -268,6 +310,7 @@ class AcpClient:
         # documented V3 mechanism; there is no per-session agent picker.
         result = await self._request("session/new", params, timeout=90)
         self._session_id = result.get("sessionId") or result.get("session_id", "")
+        self._capture_session_models(result)
         log.info("ACP session created id=%s", self._session_id)
         return self._session_id
 
@@ -279,8 +322,9 @@ class AcpClient:
             "cwd": cwd or self.cwd,
             "mcpServers": [mcp_entry] if mcp_entry else [],
         }
-        await self._request("session/load", params, timeout=120)
+        result = await self._request("session/load", params, timeout=120)
         self._session_id = session_id
+        self._capture_session_models(result)
         log.info("ACP session loaded id=%s", session_id)
 
     async def prompt(self, text: str, images: list[bytes] | None = None) -> dict:

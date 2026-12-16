@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { CalendarView, NewEvent, addEvent, deleteEvent, getCalendar, linkCalendar, putSettings, unlinkCalendar } from "../api";
+import GlassSelect from "../components/GlassSelect";
+import { PlusIcon } from "../components/Icons";
 import { t } from "../i18n";
 import type { Connection } from "../shell";
 
@@ -20,13 +22,15 @@ const clock = (s: string) => s.slice(11, 16);
 export default function CalendarCard({ conn }: { conn: Connection | null }) {
   const [view, setView] = useState<CalendarView | null>(null);
   const [draft, setDraft] = useState<NewEvent | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [confirmUnlink, setConfirmUnlink] = useState<string | null>(null);
   const [link, setLink] = useState({ name: "", url: "" });
   const [note, setNote] = useState<Note>(null);
   const [busy, setBusy] = useState(false);
   const fail = (e: unknown) => setNote({ tone: "bad", text: (e as Error).message });
 
   const load = useCallback(async () => {
-    if (conn) setView(await getCalendar(conn).catch((e) => { fail(e); return null; }));
+    if (conn) setView(await getCalendar(conn).catch((e) => { fail(e); return { events: [], problems: [], linked: [], outlook: false }; }));
   }, [conn]);
 
   useEffect(() => {
@@ -66,7 +70,12 @@ export default function CalendarCard({ conn }: { conn: Connection | null }) {
       <section className="card">
         <div className="card-head">
           <h2>{t("Coming up")}</h2>
-          {!draft && <button onClick={() => { setNote(null); setDraft(EMPTY()); }}>{t("+ NEW EVENT")}</button>}
+          {!draft && (
+            <button type="button" className="icon-btn" onClick={() => { setNote(null); setDraft(EMPTY()); }}>
+              <PlusIcon size={13} />
+              <span>New event</span>
+            </button>
+          )}
         </div>
         <p className="dim small">
           Everything from JARVIS's own calendar, the calendars you link below and, if you turn it on, Outlook on this PC. You can
@@ -102,56 +111,89 @@ export default function CalendarCard({ conn }: { conn: Connection | null }) {
             <div className="grid2">
               <label>
                 <span>{t("Add to")}</span>
-                <select value={draft.calendar} onChange={(e) => setDraft({ ...draft, calendar: e.target.value as NewEvent["calendar"] })}>
-                  <option value="jarvis">{t("JARVIS's calendar")}</option>
-                  <option value="outlook">{t("Outlook on this PC")}</option>
-                  <option value="google">{t("Google Calendar (opens it)")}</option>
-                  <option value="outlook_web">{t("Outlook on the web (opens it)")}</option>
-                </select>
+                <GlassSelect
+                  ariaLabel={t("Add to")}
+                  value={draft.calendar}
+                  options={[
+                    { value: "jarvis", label: t("JARVIS's calendar") },
+                    { value: "outlook", label: t("Outlook on this PC") },
+                    { value: "google", label: t("Google Calendar (opens it)") },
+                    { value: "outlook_web", label: t("Outlook on the web (opens it)") },
+                  ]}
+                  onChange={(val) => setDraft({ ...draft, calendar: val as NewEvent["calendar"] })}
+                />
               </label>
               <label>
                 <span>{t("Remind me")}</span>
-                <select value={draft.remind_minutes ?? ""} disabled={draft.all_day || draft.calendar === "google" || draft.calendar === "outlook_web"}
-                  onChange={(e) => setDraft({ ...draft, remind_minutes: e.target.value === "" ? null : Number(e.target.value) })}>
-                  <option value="">No</option>
-                  <option value="10">10 minutes before</option>
-                  <option value="30">30 minutes before</option>
-                  <option value="60">1 hour before</option>
-                </select>
+                <GlassSelect
+                  ariaLabel={t("Remind me")}
+                  value={draft.remind_minutes === null ? "" : String(draft.remind_minutes)}
+                  disabled={draft.all_day || draft.calendar === "google" || draft.calendar === "outlook_web"}
+                  options={[
+                    { value: "", label: "No" },
+                    { value: "10", label: "10 minutes before" },
+                    { value: "30", label: "30 minutes before" },
+                    { value: "60", label: "1 hour before" },
+                  ]}
+                  onChange={(val) => setDraft({ ...draft, remind_minutes: val === "" ? null : Number(val) })}
+                />
               </label>
             </div>
             <div className="field-row">
-              <button disabled={busy || !draft.title.trim() || !draft.start} onClick={() => save(draft)}>{t("SAVE")}</button>
-              <button className="ghost" disabled={busy} onClick={() => setDraft(null)}>{t("CANCEL")}</button>
+              <button type="button" disabled={busy || !draft.title.trim() || !draft.start} onClick={() => save(draft)}>{t("Save")}</button>
+              <button type="button" className="ghost" disabled={busy} onClick={() => setDraft(null)}>{t("Cancel")}</button>
             </div>
           </div>
         )}
 
-        {view?.problems.map((p) => <p key={p} className="bad small">{p}</p>)}
-        {view && !view.events.length && <p className="dim small">{t("Nothing in the next two weeks.")}</p>}
-        {days.map(([day, list]) => (
-          <div key={day} className="cal-day">
-            <h3>{dayLabel(day)}</h3>
-            <ul className="skills">
-              {list.map((e, i) => (
-                <li key={`${e.id ?? e.title}-${i}`}>
-                  <div className="skill-main">
-                    <strong>{e.all_day ? t("All day") : `${clock(e.start)}–${clock(e.end)}`} · {e.title}</strong>
-                    <span className="dim small">{[e.location, e.calendar].filter(Boolean).join(" · ")}</span>
-                  </div>
-                  {e.id && (
-                    <div className="skill-actions">
-                      <button className="ghost" disabled={busy} aria-label={`Delete ${e.title}`}
-                        onClick={() => conn && window.confirm(`Delete “${e.title}”?`) && act(() => deleteEvent(conn, e.id!), "Deleted.")}>
-                        {t("DELETE")}
-                      </button>
-                    </div>
-                  )}
-                </li>
-              ))}
-            </ul>
+        {view === null ? (
+          <div className="skeleton-list" aria-busy="true">
+            <div className="skeleton-row" />
+            <div className="skeleton-row short" />
           </div>
-        ))}
+        ) : (
+          <>
+            {view.problems.map((p) => <p key={p} className="bad small">{p}</p>)}
+            {!view.events.length && <p className="dim small">{t("Nothing in the next two weeks.")}</p>}
+            {days.map(([day, list]) => (
+              <div key={day} className="cal-day">
+                <h3>{dayLabel(day)}</h3>
+                <ul className="skills">
+                  {list.map((e, i) => (
+                    <li key={`${e.id ?? e.title}-${i}`}>
+                      <div className="skill-main">
+                        <strong>{e.all_day ? t("All day") : `${clock(e.start)}–${clock(e.end)}`} · {e.title}</strong>
+                        <span className="dim small">{[e.location, e.calendar].filter(Boolean).join(" · ")}</span>
+                      </div>
+                      {e.id && (
+                        <div className="skill-actions">
+                          {confirmDelete === e.id ? (
+                            <div className="confirm">
+                              <span>Delete event?</span>
+                              <button
+                                type="button"
+                                className="danger"
+                                disabled={busy}
+                                onClick={() => conn && act(() => deleteEvent(conn, e.id!), "Deleted.").then(() => setConfirmDelete(null))}
+                              >
+                                {t("Delete")}
+                              </button>
+                              <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmDelete(null)}>{t("Keep")}</button>
+                            </div>
+                          ) : (
+                            <button type="button" className="ghost" disabled={busy} aria-label={`Delete ${e.title}`} onClick={() => setConfirmDelete(e.id!)}>
+                              {t("Delete")}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </>
+        )}
         {note && <p className={note.tone}>{note.text}</p>}
       </section>
 
@@ -174,9 +216,24 @@ export default function CalendarCard({ conn }: { conn: Connection | null }) {
               <li key={c.name}>
                 <div className="skill-main"><strong>{c.name}</strong></div>
                 <div className="skill-actions">
-                  <button className="ghost" disabled={busy} onClick={() => conn && act(() => unlinkCalendar(conn, c.name), `Removed ${c.name}.`)}>
-                    {t("REMOVE")}
-                  </button>
+                  {confirmUnlink === c.name ? (
+                    <div className="confirm">
+                      <span>Remove calendar?</span>
+                      <button
+                        type="button"
+                        className="danger"
+                        disabled={busy}
+                        onClick={() => conn && act(() => unlinkCalendar(conn, c.name), `Removed ${c.name}.`).then(() => setConfirmUnlink(null))}
+                      >
+                        Remove
+                      </button>
+                      <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmUnlink(null)}>{t("Keep")}</button>
+                    </div>
+                  ) : (
+                    <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmUnlink(c.name)}>
+                      Remove
+                    </button>
+                  )}
                 </div>
               </li>
             ))}
@@ -194,16 +251,19 @@ export default function CalendarCard({ conn }: { conn: Connection | null }) {
           </label>
         </div>
         <div className="field-row">
-          <button disabled={busy || !link.name.trim() || !link.url.trim()}
+          <button type="button" disabled={busy || !link.name.trim() || !link.url.trim()}
             onClick={() => conn && act(async () => { await linkCalendar(conn, link.name.trim(), link.url.trim()); setLink({ name: "", url: "" }); }, `Linked ${link.name.trim()}.`)}>
-            {t("LINK")}
+            Link calendar
           </button>
         </div>
-        <label className="switch">
+        <label className="switch switch-multi">
           <input type="checkbox" checked={!!view?.outlook} disabled={busy || !view}
             onChange={(e) => conn && act(() => putSettings(conn, { calendar_outlook: e.target.checked }),
               e.target.checked ? "JARVIS now reads Outlook's calendar too (Outlook opens in the background when needed)." : "Outlook is no longer read.")} />
-          <span>{t("Also use classic Outlook on this PC")} (whatever account it's signed in to; the new Outlook app can't be used)</span>
+          <span className="switch-text">
+            <span>{t("Also use classic Outlook on this PC")}</span>
+            <span className="dim small">Uses whatever account it's signed in to; the new Outlook app can't be used.</span>
+          </span>
         </label>
       </section>
     </>

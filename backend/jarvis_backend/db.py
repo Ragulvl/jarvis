@@ -78,6 +78,10 @@ class DB:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(messages)")}
             if "actions" not in cols:  # added in milestone 3: what JARVIS did while answering
                 self._conn.execute("ALTER TABLE messages ADD COLUMN actions TEXT")
+            if "routed_provider" not in cols:
+                self._conn.execute("ALTER TABLE messages ADD COLUMN routed_provider TEXT")
+            if "routed_model" not in cols:
+                self._conn.execute("ALTER TABLE messages ADD COLUMN routed_model TEXT")
             conv_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(conversations)")}
             if "summary" not in conv_cols:  # compaction: what was said before the messages still sent in full
                 self._conn.execute("ALTER TABLE conversations ADD COLUMN summary TEXT")

@@ -199,25 +199,46 @@ export default function BrowserPanel({ conn, onClose }: { conn: Connection | nul
               </button>
             ))}
           </div>
-          <button className="close" onClick={onClose} aria-label="Hide browser" title="Hide (JARVIS keeps working in the background)"><CloseIcon size={15} /></button>
+          <button type="button" className="close" onClick={onClose} aria-label="Hide browser" title="Hide browser (Esc) — JARVIS keeps working in the background"><CloseIcon size={15} /></button>
         </header>
         <div className="browser-nav">
-          <button onClick={() => history(-1)} aria-label="Back"><ChevronLeftIcon size={15} /></button>
-          <button onClick={() => history(1)} aria-label="Forward"><ChevronRightIcon size={15} /></button>
-          <button onClick={() => cdp.current?.send("Page.reload")} aria-label="Reload"><RefreshIcon size={14} /></button>
+          <button type="button" onClick={() => history(-1)} aria-label="Back"><ChevronLeftIcon size={15} /></button>
+          <button type="button" onClick={() => history(1)} aria-label="Forward"><ChevronRightIcon size={15} /></button>
+          <button type="button" onClick={() => cdp.current?.send("Page.reload")} aria-label="Reload"><RefreshIcon size={14} /></button>
           <form onSubmit={(e) => { e.preventDefault(); go(url); }}>
-            <input value={url} onFocus={() => setEditing(true)} onBlur={() => setEditing(false)} onChange={(e) => setUrl(e.target.value)}
-                   onKeyDown={(e) => e.stopPropagation()} spellCheck={false} aria-label="Address" />
+            <input
+              value={url}
+              onFocus={() => setEditing(true)}
+              onBlur={() => setEditing(false)}
+              onChange={(e) => setUrl(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.currentTarget.blur();
+                  onClose();
+                  return;
+                }
+                e.stopPropagation();
+              }}
+              spellCheck={false}
+              aria-label="Address"
+            />
           </form>
         </div>
         <div className="browser-view" tabIndex={0} onKeyDown={(e) => key("keyDown", e)} onKeyUp={(e) => key("keyUp", e)}>
-          {frame && (
+          {frame ? (
             <img ref={img} src={frame} alt="JARVIS's browser" draggable={false}
                  onMouseDown={(e) => { (e.currentTarget.parentElement as HTMLElement).focus(); mouse("mousePressed", e); }}
                  onMouseUp={(e) => mouse("mouseReleased", e)} onMouseMove={(e) => mouse("mouseMoved", e)}
                  onWheel={wheel} onContextMenu={(e) => e.preventDefault()} />
+          ) : (
+            <div className="browser-placeholder">
+              <span className="spin-dot" aria-hidden="true" />
+              <span>{note || "Connecting to JARVIS's browser…"}</span>
+            </div>
           )}
-          {note && <p className="browser-note">{note}</p>}
+          {frame && note && <p className="browser-note">{note}</p>}
         </div>
       </section>
     </div>

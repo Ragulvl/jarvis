@@ -3,9 +3,10 @@ import PermissionsCard from "./PermissionsCard";
 import SystemCard from "./SystemCard";
 import BackupCard from "./BackupCard";
 import DeveloperCard from "./DeveloperCard";
+import GlassSelect from "../components/GlassSelect";
 import { LANGS, setLang, t as tr } from "../i18n";
 import { THEMES, setReducedEffects, setTheme, useReducedEffects, useTheme } from "../theme";
-import { ApiError, BackendHealthInfo, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, WakeWordStatus, clearWakeEnrollment, downloadWakeModels, enrollVoice, finishWakeEnrollment, forgetVoice, getHealth, getModels, getProviders, getSettings, getVoice, getVoiceDevices, getWakeStatus, kiroConnect, kiroDisconnect, kiroStatus, putSettings, recordWakeSample, setVoice, setVoiceMode, startGateway, testEmail } from "../api";
+import { ApiError, BackendHealthInfo, KiroModelInfo, KiroStatus, ModelInfo, ProviderPreset, Settings, SettingsUpdate, VoiceDevices, VoiceStatus, WakeWordStatus, clearWakeEnrollment, downloadWakeModels, enrollVoice, finishWakeEnrollment, forgetVoice, getHealth, getKiroModels, getModels, getProviders, getSettings, getVoice, getVoiceDevices, getWakeStatus, kiroConnect, kiroDisconnect, kiroStatus, putSettings, recordWakeSample, setVoice, setVoiceMode, startGateway, testEmail } from "../api";
 import { UpdateCheckResult, checkForAppUpdate, downloadAndInstallUpdate, getLastUpdateCheck, subscribeUpdateCheck } from "../updater";
 import { MicIcon, RefreshIcon, StarIcon, WaveformIcon } from "../components/Icons";
 import { Connection, syncShellPrefs } from "../shell";
@@ -19,10 +20,12 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "permissions", label: "PC control & safety" },
   { id: "backup", label: "Backup & sync" },
   { id: "developers", label: "Developers" },
-  { id: "system", label: "System" },
+  { id: "system", label: "Startup & Maintenance" },
 ];
 const TAB_KEY = "jarvis.settingsTab";
-type Section = "provider" | "model" | "profile" | "voice" | "wake" | "email" | "tray";
+type Section = "provider" | "model" | "appearance" | "language" | "profile" | "proactive" | "voice" | "wake" | "offline_voice" | "email" | "tray";
+
+const CORE_PROVIDER_IDS = new Set(["gateway", "gemini", "openai", "anthropic", "kiro"]);
 
 function wakeBadgeInfo(
   s: Settings,
@@ -36,12 +39,12 @@ function wakeBadgeInfo(
   const enabled = !!s.wake_word_enabled;
   const liveActive = !!(wakeStatus?.live_active ?? voice?.live_active);
   const micError = wakeStatus ? (wakeStatus.mic_error ?? "") : (voice?.mic_error ?? "");
-  if (downloadingNow) return { text: "Downloading...", tone: "warn", installed, ready, downloadingNow };
+  if (downloadingNow) return { text: "Downloading…", tone: "warn", installed, ready, downloadingNow };
   if (installed === false) return { text: "Models not installed", tone: "warn", installed, ready, downloadingNow };
   if (enabled && liveActive) return { text: "Paused during Live call", tone: "warn", installed, ready, downloadingNow };
   if (enabled && micError) return { text: "Mic unavailable", tone: "bad", installed, ready, downloadingNow };
   if (enabled && ready) return { text: "Listening locally", tone: "ok", installed, ready, downloadingNow };
-  if (installed === undefined && !voice && !wakeStatus) return { text: "Checking...", tone: "", installed, ready, downloadingNow };
+  if (installed === undefined && !voice && !wakeStatus) return { text: "Checking…", tone: "", installed, ready, downloadingNow };
   return { text: "Disabled", tone: "", installed, ready, downloadingNow };
 }
 
@@ -60,7 +63,19 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const [models, setModels] = useState<{ chat: ModelInfo[]; embed: ModelInfo[] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
-  const [notes, setNotes] = useState<Record<Section, Note>>({ provider: null, model: null, profile: null, voice: null, wake: null, email: null, tray: null });
+  const [notes, setNotes] = useState<Record<Section, Note>>({
+    provider: null,
+    model: null,
+    appearance: null,
+    language: null,
+    profile: null,
+    proactive: null,
+    voice: null,
+    wake: null,
+    offline_voice: null,
+    email: null,
+    tray: null,
+  });
   const [voice, setVoiceStatus] = useState<VoiceStatus | null>(null);
   const [wakeStatus, setWakeStatus] = useState<WakeWordStatus | null>(null);
   const [wakeDownloading, setWakeDownloading] = useState(false);
@@ -71,6 +86,8 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const [devices, setDevices] = useState<VoiceDevices | null>(null);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [kiroInfo, setKiroInfo] = useState<KiroStatus | null>(null);
+  const [kiroModels, setKiroModels] = useState<KiroModelInfo[] | null>(null);
+  const [loadingKiroModels, setLoadingKiroModels] = useState(false);
   const [health, setHealth] = useState<BackendHealthInfo | null>(null);
   const [updateState, setUpdateState] = useState<UpdateCheckResult | null>(() => getLastUpdateCheck());
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -115,7 +132,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
       setAddress(fresh.address);
       setBaseUrl(fresh.base_url);
       setGmailAddress(fresh.gmail_address ?? "");
-      if (fresh.ready) {
+      if (fresh.ready || fresh.providers_with_keys.includes("gemini")) {
         setLoadingModels(true);
         try {
           setModels(await getModels(conn));
@@ -127,6 +144,19 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
         }
       } else {
         setModels(null);
+      }
+      if (fresh.provider === "kiro" || ks?.installed || ks?.logged_in || ks?.lockdown_active) {
+        setLoadingKiroModels(true);
+        try {
+          const km = await getKiroModels(conn);
+          setKiroModels(km.models);
+        } catch {
+          setKiroModels(null);
+        } finally {
+          setLoadingKiroModels(false);
+        }
+      } else {
+        setKiroModels(null);
       }
     } catch (e) {
       note("provider", { tone: "bad", text: (e as Error).message });
@@ -159,15 +189,15 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   const [enrolling, setEnrolling] = useState(0); // seconds left while recording the user's voice
   const teachVoice = async () => {
     if (!conn) return;
-    note("voice", null);
+    note("offline_voice", null);
     setEnrolling(15);
     const tick = window.setInterval(() => setEnrolling((n) => Math.max(1, n - 1)), 1000);
     try {
       const r = await enrollVoice(conn);
-      note("voice", { tone: "ok", text: `Got it. Only your voice wakes JARVIS now (${r.pieces} samples, match ${Math.round((r.consistency ?? 0) * 100)}%).` });
+      note("offline_voice", { tone: "ok", text: `Got it. Only your voice wakes JARVIS now (${r.pieces} samples, match ${Math.round((r.consistency ?? 0) * 100)}%).` });
       setVoiceStatus(await getVoice(conn));
     } catch (e) {
-      note("voice", { tone: "bad", text: (e as Error).message });
+      note("offline_voice", { tone: "bad", text: (e as Error).message });
     } finally {
       window.clearInterval(tick);
       setEnrolling(0);
@@ -175,9 +205,9 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   };
   const forget = async () => {
     if (!conn) return;
-    await forgetVoice(conn).catch((e) => note("voice", { tone: "bad", text: (e as Error).message }));
+    await forgetVoice(conn).catch((e) => note("offline_voice", { tone: "bad", text: (e as Error).message }));
     setVoiceStatus(await getVoice(conn).catch(() => voice));
-    note("voice", { tone: "ok", text: "Voiceprint deleted. Anyone saying “Jarvis” can wake it again." });
+    note("offline_voice", { tone: "ok", text: "Voiceprint deleted. Anyone saying “Jarvis” can wake it again." });
   };
 
   const downloadWake = async () => {
@@ -251,17 +281,25 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
     }
   };
 
-  const toggleVoice = async (on: boolean) => {
+  const toggleOfflineVoice = async (on: boolean) => {
     if (!conn) return;
     setVoiceBusy(true);
-    note("voice", null);
+    note("offline_voice", null);
     try {
-      const v = await setVoice(conn, on);
+      const v = await setVoice(conn, on, "local");
       setVoiceStatus(v);
-      if (on && !v.enabled) note("voice", { tone: "bad", text: v.error ?? `Voice files still missing: ${v.missing.join(", ")}.` });
-      else note("voice", { tone: "ok", text: on ? "Listening for “Hey JARVIS”. Say it, wait for the chime, then your request." : "Voice is off; the microphone is released." });
+      setS((prev) =>
+        prev
+          ? {
+              ...prev,
+              wake_word_enabled: v.wake_word_enabled ?? prev.wake_word_enabled,
+            }
+          : prev,
+      );
+      if (on && !v.enabled) note("offline_voice", { tone: "bad", text: v.error ?? `Voice files still missing: ${v.missing.join(", ")}.` });
+      else note("offline_voice", { tone: "ok", text: on ? "Offline voice is listening for “Jarvis”." : "Offline voice is off; the microphone is released." });
     } catch (e) {
-      note("voice", { tone: "bad", text: (e as Error).message });
+      note("offline_voice", { tone: "bad", text: (e as Error).message });
     } finally {
       setVoiceBusy(false);
     }
@@ -275,6 +313,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
       setS(await putSettings(conn, body));
       note(section, { tone: "ok", text: okText });
       onChanged();
+      window.dispatchEvent(new Event("jarvis:models-changed"));
       if (reload) {
         setKey("");
         await load();
@@ -286,6 +325,18 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
     }
   };
 
+  const refreshKiroModels = async () => {
+    if (!conn || loadingKiroModels) return;
+    setLoadingKiroModels(true);
+    try {
+      const km = await getKiroModels(conn, true);
+      setKiroModels(km.models);
+    } catch (e) {
+      note("model", { tone: "bad", text: (e as Error).message });
+    } finally {
+      setLoadingKiroModels(false);
+    }
+  };
   // The gateway button also starts the gateway's server in the background, so it is ready to answer.
   const pickGateway = async () => {
     if (!conn) return;
@@ -325,18 +376,42 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
   };
 
   if (!conn) return <div className="view-msg">Waiting for the backend to come online…</div>;
-  if (!s || !preset) return <div className="view-msg">Loading settings…</div>;
+  if (!s || !preset) {
+    return (
+      <div className="settings-shell">
+        <div className="settings-nav" aria-hidden="true">
+          {TABS.map((t) => (
+            <div key={t.id} className="skeleton-row skeleton-nav" />
+          ))}
+        </div>
+        <div className="settings">
+          <div className="card skeleton-card">
+            <div className="skeleton-row skeleton-title" />
+            <div className="skeleton-row" />
+            <div className="skeleton-row short" />
+          </div>
+          <div className="card skeleton-card">
+            <div className="skeleton-row skeleton-title" />
+            <div className="skeleton-row" />
+          </div>
+        </div>
+      </div>
+    );
+  }
 
-  // Cloud-first: hide ollama unless already active; keep gateway, current provider, saved keys, and key-free featured providers visible.
+  // Cloud-first: hide ollama unless already active; keep gateway, core cloud providers, Kiro, and saved-key providers visible.
   const visiblePresets = presets.filter((p) => p.id !== "ollama" || p.id === s.provider);
-  const shown = visiblePresets.filter((p) => p.id === "gateway" || p.id === s.provider || s.providers_with_keys.includes(p.id) || (p.featured && !p.needs_key && !p.base_url));
+  const shown = visiblePresets.filter(
+    (p) => CORE_PROVIDER_IDS.has(p.id) || p.id === s.provider || s.providers_with_keys.includes(p.id) || p.featured,
+  );
   const hidden = visiblePresets.filter((p) => !shown.includes(p));
   const showBaseUrl = ["ollama", "custom", "gateway"].includes(preset.id);
   const showKey = preset.needs_key || ["custom", "gateway"].includes(preset.id);
   // Kiro has needs_key=false and no base_url — it's always connectable (uses kiro-cli login)
   const isKiro = preset.id === "kiro";
   const canConnect = !busy && (isKiro ? true : preset.needs_key ? !!key.trim() || (s.has_api_key && baseUrl !== s.base_url) : !!baseUrl.trim());
-  const Note = ({ k }: { k: Section }) => (notes[k] ? <p className={notes[k]!.tone}>{notes[k]!.text}</p> : null);
+  const Note = ({ k }: { k: Section }) => (notes[k] ? <p className={`${notes[k]!.tone} small`}>{notes[k]!.text}</p> : null);
+  const voiceMode = s.voice_mode ?? "live";
 
   return (
     <div className="settings-shell">
@@ -357,37 +432,37 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
             <div className="themes" role="radiogroup" aria-label={tr("Theme")}>
               {THEMES.map((x) => (
                 <button key={x.id} role="radio" aria-checked={theme === x.id} className={`theme-tile t-${x.id} ${theme === x.id ? "on" : ""}`}
-                  onClick={() => { setTheme(x.id); save("profile", { theme: x.id }, `${x.label} theme.`); }}>
+                  onClick={() => { setTheme(x.id); save("appearance", { theme: x.id }, `${x.label} theme.`); }}>
                   <span className="theme-preview" aria-hidden="true"><i /><i /><i /><b /></span>
                   <span className="theme-name">{tr(x.label)}</span>
                   <span className="theme-hint">{tr(x.hint)}</span>
                 </button>
               ))}
             </div>
-            <label className="switch" style={{ marginTop: 12 }}>
+            <label className="switch switch-multi">
               <input
                 type="checkbox"
                 checked={reducedEffects}
                 onChange={(e) => {
                   const next = e.target.checked;
                   setReducedEffects(next);
-                  save("profile", { reduced_effects: next }, next ? "Lightweight UI enabled." : "Lightweight UI disabled.");
+                  save("appearance", { reduced_effects: next }, next ? "Lightweight UI enabled." : "Lightweight UI disabled.");
                 }}
               />
-              <span>
-                <strong>Lightweight UI</strong>
-                <small style={{ display: "block", opacity: 0.7 }}>
-                  Pause decorative animations and backdrop blur to cut GPU/CPU usage.
-                </small>
+              <span className="switch-text">
+                <span>Lightweight UI</span>
+                <span className="dim small">Pause decorative animations and backdrop blur to cut GPU/CPU usage.</span>
               </span>
             </label>
+            <Note k="appearance" />
           </section>
+
           <section className="card">
             <h2>{tr("Tray & Window")}</h2>
             <p className="dim small">
-              Control how JARVIS behaves when closed, minimized, or launched. Press <code>Ctrl+Alt+J</code> anytime from any app to show or hide JARVIS.
+              Control how JARVIS behaves when closed, minimized, or launched. Press <kbd className="kbd-chip">Ctrl+Alt+J</kbd> anytime to show or hide JARVIS.
             </p>
-            <label className="switch">
+            <label className="switch switch-multi">
               <input
                 type="checkbox"
                 checked={!!s.close_to_tray}
@@ -400,9 +475,12 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                   )
                 }
               />
-              <span>Close button hides to system tray</span>
+              <span className="switch-text">
+                <span>Close button hides to system tray</span>
+                <span className="dim small">Keep JARVIS alive in the tray instead of exiting on close.</span>
+              </span>
             </label>
-            <label className="switch">
+            <label className="switch switch-multi">
               <input
                 type="checkbox"
                 checked={!!s.minimize_to_tray}
@@ -415,9 +493,12 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                   )
                 }
               />
-              <span>Minimize to system tray</span>
+              <span className="switch-text">
+                <span>Minimize to system tray</span>
+                <span className="dim small">Move the window out of the taskbar when minimized.</span>
+              </span>
             </label>
-            <label className="switch">
+            <label className="switch switch-multi">
               <input
                 type="checkbox"
                 checked={!!s.start_minimized}
@@ -430,10 +511,14 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                   )
                 }
               />
-              <span>Start minimized to tray</span>
+              <span className="switch-text">
+                <span>Start minimized to tray</span>
+                <span className="dim small">Launch quietly in the background until woken or summoned.</span>
+              </span>
             </label>
             <Note k="tray" />
           </section>
+
           <section className="card">
             <h2>{tr("Language")}</h2>
             <p className="dim small">
@@ -442,82 +527,89 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
             <div className="chips">
               {LANGS.map((l) => (
                 <button key={l.id} className={(s.language ?? "en") === l.id ? "on" : ""} disabled={busy}
-                  onClick={() => { setLang(l.id); save("profile", { language: l.id }, l.id === "hi" ? "JARVIS अब हिन्दी में बात करेगा।" : "JARVIS speaks English now."); }}>
+                  onClick={() => { setLang(l.id); save("language", { language: l.id }, l.id === "hi" ? "JARVIS अब हिन्दी में बात करेगा।" : "JARVIS speaks English now."); }}>
                   {l.label}
                 </button>
               ))}
             </div>
+            <Note k="language" />
           </section>
+
           <section className="card">
-            <h2>{tr("How JARVIS addresses you")}</h2>
+            <h2>{tr("Identity")}</h2>
+            <p className="dim small">How JARVIS refers to you in conversation and voice greetings.</p>
             <div className="grid2">
               <label>
                 <span>{tr("Your name")}</span>
                 <input value={name} maxLength={80} onChange={(e) => setName(e.target.value)} />
               </label>
               <label>
-                <span>Form of address</span>
+                <span>{tr("Form of address")}</span>
                 <input value={address} maxLength={40} placeholder="sir" onChange={(e) => setAddress(e.target.value)} />
               </label>
             </div>
-            <label className="switch">
-              <input
-                type="checkbox"
-                checked={s.proactive_alerts}
-                disabled={busy}
-                onChange={(e) =>
-                  save("profile", { proactive_alerts: e.target.checked },
-                    e.target.checked ? "JARVIS will speak up about low battery, a full drive or sustained overload." : "Proactive alerts are off.")
-                }
-              />
-              <span>Speak up proactively (low battery, full drive, sustained CPU or memory overload)</span>
-            </label>
-            <label className="switch">
-              <input
-                type="checkbox"
-                checked={s.startup_briefing}
-                disabled={busy}
-                onChange={(e) =>
-                  save("profile", { startup_briefing: e.target.checked },
-                    e.target.checked ? "JARVIS will brief you out loud each time it starts." : "Start-up briefing is off.")
-                }
-              />
-              <span>Start-up briefing: system health, open apps and processes, spoken when JARVIS opens</span>
-            </label>
-            <label className="switch">
-              <input
-                type="checkbox"
-                checked={s.presence_greetings ?? true}
-                disabled={busy}
-                onChange={(e) =>
-                  save("profile", { presence_greetings: e.target.checked },
-                    e.target.checked ? "JARVIS will welcome you back after you've been away." : "No welcome back.")
-                }
-              />
-              <span>Welcome me back after I've been away (uses mouse and keyboard idle time and screen lock, nothing else)</span>
-            </label>
-            <label className="switch">
-              <input
-                type="checkbox"
-                checked={s.followups ?? true}
-                disabled={busy}
-                onChange={(e) =>
-                  save("profile", { followups: e.target.checked },
-                    e.target.checked ? "JARVIS may follow up on a conversation left hanging (at most 3 times an hour)." : "No follow-ups.")
-                }
-              />
-              <span>Keep conversations going: follow up on an open question or unfinished thread, at most 3 times an hour</span>
-            </label>
             <div className="field-row">
               <button
                 disabled={busy || (name === s.user_name && address === s.address)}
                 onClick={() => save("profile", { user_name: name.trim(), address: address.trim() || "sir" }, "Saved.")}
               >
-                SAVE
+                {tr("Save")}
               </button>
             </div>
             <Note k="profile" />
           </section>
+
+          <section className="card">
+            <h2>{tr("Proactive behavior")}</h2>
+            <p className="dim small">Control when JARVIS speaks up or checks back in automatically.</p>
+            <label className="switch switch-multi">
+              <input
+                type="checkbox"
+                checked={s.proactive_alerts}
+                disabled={busy}
+                onChange={(e) =>
+                  save("proactive", { proactive_alerts: e.target.checked },
+                    e.target.checked ? "JARVIS will speak up about low battery, a full drive or sustained overload." : "Proactive alerts are off.")
+                }
+              />
+              <span className="switch-text">
+                <span>Speak up proactively</span>
+                <span className="dim small">Warn about low battery, full drives, or sustained CPU/memory overload.</span>
+              </span>
+            </label>
+            <label className="switch switch-multi">
+              <input
+                type="checkbox"
+                checked={s.presence_greetings ?? true}
+                disabled={busy}
+                onChange={(e) =>
+                  save("proactive", { presence_greetings: e.target.checked },
+                    e.target.checked ? "JARVIS will welcome you back after you've been away." : "No welcome back.")
+                }
+              />
+              <span className="switch-text">
+                <span>Welcome me back after I've been away</span>
+                <span className="dim small">Uses local input idle time and screen lock only.</span>
+              </span>
+            </label>
+            <label className="switch switch-multi">
+              <input
+                type="checkbox"
+                checked={s.followups ?? true}
+                disabled={busy}
+                onChange={(e) =>
+                  save("proactive", { followups: e.target.checked },
+                    e.target.checked ? "JARVIS may follow up on a conversation left hanging (at most 3 times an hour)." : "No follow-ups.")
+                }
+              />
+              <span className="switch-text">
+                <span>Keep conversations going</span>
+                <span className="dim small">Follow up on an open question or unfinished thread, at most 3 times an hour.</span>
+              </span>
+            </label>
+            <Note k="proactive" />
+          </section>
+
           <section className="card">
             <div className="card-head">
               <h2>Email (Gmail)</h2>
@@ -562,7 +654,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                   setGmailPassword("");
                 }}
               >
-                SAVE
+                {tr("Save")}
               </button>
               <button
                 className="ghost"
@@ -608,11 +700,12 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
             </div>
             <Note k="email" />
           </section>
+
           <section className="card">
             <div className="card-head">
               <h2>App Updates</h2>
               <span className={`badge ${updateState?.status === "available" || updateState?.status === "up_to_date" ? "ok" : ""}`}>
-                v{health?.version ?? "0.1.0"} · {health?.build_sha ?? __JARVIS_BUILD_SHA__}
+                v{health?.version ?? "0.2.0"} · {health?.build_sha ?? __JARVIS_BUILD_SHA__}
               </span>
             </div>
             <p className="dim small">
@@ -662,31 +755,31 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
               )}
             </div>
             {updateBusy === "download" && (
-              <div style={{ marginTop: 10 }}>
-                <progress max={100} value={updatePct} style={{ width: "100%", height: 8 }} />
+              <div className="update-progress">
+                <progress className="progress-bar" max={100} value={updatePct} />
               </div>
             )}
             {updateState?.status === "up_to_date" && (
-              <p className="ok small" style={{ marginTop: 10 }}>You are running the latest version (v{health?.version ?? "0.1.0"}).</p>
+              <p className="ok small update-note">You are running the latest version (v{health?.version ?? "0.2.0"}).</p>
             )}
             {updateState?.status === "dev_mode" && (
-              <p className="dim small" style={{ marginTop: 10 }}>{updateState.message}</p>
+              <p className="dim small update-note">{updateState.message}</p>
             )}
             {updateState?.status === "available" && (
-              <div style={{ marginTop: 10 }}>
+              <div className="update-note">
                 <p className="ok small">
                   Update available: <strong>v{updateState.version}</strong>
                   {updateState.date ? ` (${updateState.date.slice(0, 10)})` : ""}
                 </p>
                 {updateState.body && (
-                  <p className="dim small" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
+                  <p className="dim small update-changelog">
                     {updateState.body.length > 400 ? `${updateState.body.slice(0, 400)}…` : updateState.body}
                   </p>
                 )}
               </div>
             )}
             {updateErr && (
-              <p className="bad small" style={{ marginTop: 10 }}>{updateErr}</p>
+              <p className="bad small update-note">{updateErr}</p>
             )}
           </section>
           </>
@@ -711,7 +804,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                   <span>
                     {p.featured && <StarIcon size={12} className="star" />}
                     {p.name}
-                    {p.badge && <em className="badge">{p.badge}</em>}
+                    {p.badge && <em className="badge accent">{p.badge}</em>}
                   </span>
                   {s.providers_with_keys.includes(p.id) && <span className="status-dot on" title="Key saved" aria-label="Key saved" />}
                 </button>
@@ -719,21 +812,20 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
             </div>
             {hidden.length > 0 && (
               <details className="more-providers">
-                <summary>Use another provider</summary>
-                <select
-                  value=""
-                  disabled={busy}
-                  aria-label="Other AI providers"
-                  onChange={(e) => {
-                    const p = presets.find((x) => x.id === e.target.value);
-                    if (p) save("provider", { provider: p.id }, `Switched to ${p.name}. Paste its key below.`, true);
-                  }}
-                >
-                  <option value="">Choose…</option>
-                  {hidden.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </select>
+                <summary>More providers</summary>
+                <div className="more-providers-body">
+                  <GlassSelect
+                    ariaLabel="Other AI providers"
+                    value=""
+                    placeholder="Choose another provider…"
+                    disabled={busy}
+                    options={hidden.map((p) => ({ value: p.id, label: p.name }))}
+                    onChange={(val) => {
+                      const p = presets.find((x) => x.id === val);
+                      if (p) save("provider", { provider: p.id }, `Switched to ${p.name}. Paste its key below.`, true);
+                    }}
+                  />
+                </div>
               </details>
             )}
             <p className="dim small">{preset.key_hint}</p>
@@ -785,11 +877,11 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                   save("provider", body, `Connected to ${preset.name}.`, true);
                 }}
               >
-                {busy ? "CONNECTING…" : "CONNECT"}
+                {busy ? "Connecting…" : "Connect"}
               </button>
               {s.has_api_key && (
                 <button className="ghost" disabled={busy} onClick={() => save("provider", { api_key: "" }, "Key removed.", true)}>
-                  REMOVE KEY
+                  Remove key
                 </button>
               )}
             </div>
@@ -803,12 +895,12 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                   </span>
                 </p>
                 {s.provider === "kiro" && (
-                  <button className="ghost small" disabled={busy} onClick={async () => {
+                  <button className="ghost small-btn" disabled={busy} onClick={async () => {
                     setBusy(true);
                     try { await kiroDisconnect(conn); await save("provider", { provider: "gemini" }, "Disconnected from Kiro.", true); }
                     catch (e) { note("provider", { tone: "bad", text: String(e) }); }
                     finally { setBusy(false); }
-                  }}>DISCONNECT KIRO</button>
+                  }}>Disconnect Kiro</button>
                 )}
               </div>
             ) : (
@@ -821,69 +913,167 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
           </section>
           <section className="card">
             <h2>Models</h2>
-            {!models ? (
-              <p className="dim">{loadingModels ? "Loading models…" : "Connect a provider first. The list comes from what your account can access."}</p>
+            <p className="dim small">Choose smart routing, Gemini tier filtering, and your active chat or memory models.</p>
+            <label className="switch switch-multi">
+              <input
+                type="checkbox"
+                checked={s.smart_routing ?? true}
+                disabled={busy}
+                onChange={(e) =>
+                  save(
+                    "model",
+                    { smart_routing: e.target.checked },
+                    e.target.checked
+                      ? "Smart workload routing enabled (Auto: Gemini + Kiro)."
+                      : "Smart workload routing is off; using your pinned provider.",
+                  )
+                }
+              />
+              <span className="switch-text">
+                <span>Smart workload routing</span>
+                <span className="dim small">
+                  Automatically send coding, debugging, and repo tasks to Kiro, while keeping general chat, PC actions, and Live voice on Gemini (with automatic failover).
+                </span>
+              </span>
+            </label>
+            {(s.provider === "gemini" || s.providers_with_keys.includes("gemini")) && (
+              <label className="switch switch-multi">
+                <input
+                  type="checkbox"
+                  checked={s.gemini_free_tier_only ?? true}
+                  disabled={busy}
+                  onChange={(e) =>
+                    save(
+                      "model",
+                      { gemini_free_tier_only: e.target.checked },
+                      e.target.checked
+                        ? "Filtered Gemini models to verified Free-Tier chat models."
+                        : "Unlocked all available Gemini chat models (billing may apply to paid tiers).",
+                      true,
+                    )
+                  }
+                />
+                <span className="switch-text">
+                  <span>Free-tier Gemini models only</span>
+                  <span className="dim small">
+                    Hide paid-only, deprecated, and incompatible preview models so only working Free-Tier Gemini models appear.
+                  </span>
+                </span>
+              </label>
+            )}
+            {(isKiro || kiroInfo?.installed || kiroInfo?.lockdown_active) && (
+              <div className="field-block kiro-model-field">
+                <div className="field-head">
+                  <span className="field-label">Kiro coding model</span>
+                  <button
+                    type="button"
+                    className="ghost small-btn icon-btn"
+                    disabled={loadingKiroModels || busy}
+                    onClick={() => void refreshKiroModels()}
+                    title="Refresh Kiro models"
+                    aria-label="Refresh Kiro models"
+                  >
+                    <RefreshIcon size={12} />
+                    <span>{loadingKiroModels ? "Refreshing…" : "Refresh"}</span>
+                  </button>
+                </div>
+                <GlassSelect
+                  ariaLabel="Kiro coding model"
+                  value={s.kiro_model ?? "auto"}
+                  disabled={busy || loadingKiroModels}
+                  options={(kiroModels && kiroModels.length > 0
+                    ? kiroModels
+                    : [{ id: "auto", name: "Auto (Recommended — Free Tier)", credits: "1.00x credits" }]
+                  ).map((m) => ({
+                    value: m.id,
+                    label: m.name,
+                    hint: [m.credits, m.description].filter(Boolean).join(" · ") || undefined,
+                  }))}
+                  onChange={(val) =>
+                    save(
+                      "model",
+                      { kiro_model: val },
+                      val === "auto"
+                        ? "Kiro coding model set to Auto (Free Tier)."
+                        : `Kiro coding model set to ${val}.`,
+                    )
+                  }
+                />
+              </div>
+            )}
+            {!models || (isKiro && models.chat.length === 0) ? (
+              <p className="dim small">
+                {loadingModels
+                  ? "Loading models…"
+                  : isKiro
+                    ? "Save a Google Gemini key too to choose a Gemini model for general chat and Auto: Gemini + Kiro routing."
+                    : "Connect a provider first. The list comes from what your account can access."}
+              </p>
             ) : (
               <div className="grid2">
                 <label>
-                  <span>Chat model</span>
-                  <select
-                    value={s.chat_model}
+                  <span>{isKiro ? "Gemini fallback / general model" : "Chat model"}</span>
+                  <GlassSelect
+                    ariaLabel="Chat model"
+                    value={isKiro ? "" : s.chat_model}
                     disabled={busy}
-                    onChange={(e) => save("model", { chat_model: e.target.value }, `Chat model set to ${e.target.value}.`)}
-                  >
-                    {!s.chat_model && <option value="">Choose…</option>}
-                    {models.chat.map((m) => (
-                      <option key={m.name} value={m.name}>
-                        {m.display_name === m.name ? m.name : `${m.display_name} (${m.name})`}
-                      </option>
-                    ))}
-                  </select>
+                    placeholder="Choose…"
+                    options={models.chat.map((m) => ({
+                      value: m.name,
+                      label: m.display_name || m.name,
+                      hint: m.display_name && m.display_name !== m.name ? m.name : undefined,
+                    }))}
+                    onChange={(val) =>
+                      save(
+                        "model",
+                        isKiro ? { provider: "gemini", chat_model: val, smart_routing: false } : { chat_model: val },
+                        `Chat model set to ${val}.`,
+                      )
+                    }
+                  />
                 </label>
                 {preset.embeddings ? (
                   <label>
                     <span>Memory search</span>
-                    <select
+                    <GlassSelect
+                      ariaLabel="Memory search"
                       value={s.embed_model}
                       disabled={busy}
-                      onChange={(e) =>
-                        save("model", { embed_model: e.target.value }, e.target.value ? `Embedding model set to ${e.target.value}.` : "Memory will use keyword search.")
+                      options={[
+                        { value: "", label: "Keyword search (no embeddings)" },
+                        ...models.embed.map((m) => ({ value: m.name, label: `Semantic · ${m.name}` })),
+                      ]}
+                      onChange={(val) =>
+                        save("model", { embed_model: val }, val ? `Embedding model set to ${val}.` : "Memory will use keyword search.")
                       }
-                    >
-                      <option value="">Keyword search (no embeddings)</option>
-                      {models.embed.map((m) => (
-                        <option key={m.name} value={m.name}>
-                          Semantic · {m.name}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </label>
                 ) : (
                   <label>
                     <span>Semantic memory fallback</span>
-                    <select
+                    <GlassSelect
+                      ariaLabel="Semantic memory fallback"
                       value={s.embed_provider ?? ""}
                       disabled={busy}
-                      onChange={(e) =>
+                      options={[
+                        { value: "", label: "Auto / keyword search" },
+                        ...presets
+                          .filter((p) => p.embeddings && p.id !== "ollama")
+                          .map((p) => ({
+                            value: p.id,
+                            label: `${p.name}${s.providers_with_keys.includes(p.id) ? " (key saved)" : ""}`,
+                          })),
+                      ]}
+                      onChange={(val) =>
                         save(
                           "model",
-                          { embed_provider: e.target.value },
-                          e.target.value
-                            ? `Semantic memory uses ${e.target.value} embeddings (when a key is saved).`
+                          { embed_provider: val },
+                          val
+                            ? `Semantic memory uses ${val} embeddings (when a key is saved).`
                             : "Semantic memory will auto-detect a saved key or use keyword search.",
                         )
                       }
-                    >
-                      <option value="">Auto / keyword search</option>
-                      {presets
-                        .filter((p) => p.embeddings && p.id !== "ollama")
-                        .map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                            {s.providers_with_keys.includes(p.id) ? " (key saved)" : ""}
-                          </option>
-                        ))}
-                    </select>
+                    />
                   </label>
                 )}
               </div>
@@ -895,36 +1085,70 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
         {tab === "voice" && (
           <>
           <section className="card">
-            <h2 className="card-title-row"><WaveformIcon size={16} /><span>Live voice (Gemini Live)</span></h2>
+            <h2 className="card-title-row"><WaveformIcon size={16} /><span>Voice engine &amp; audio</span></h2>
             <p className="dim small">
-              Real-time speech-to-speech over Gemini Live. No local voice downloads are required in Live mode.
+              Real-time speech-to-speech over Gemini Live requires no local voice downloads. Switch to Offline for local Whisper + Piper voice.
             </p>
             <div className="chips" role="radiogroup" aria-label="Voice engine">
               {(["live", "local"] as const).map((m) => (
                 <button
                   key={m}
                   role="radio"
-                  aria-checked={(s.voice_mode ?? "live") === m}
-                  className={(s.voice_mode ?? "live") === m ? "on" : ""}
+                  aria-checked={voiceMode === m}
+                  className={voiceMode === m ? "on" : ""}
                   disabled={voiceBusy}
                   onClick={async () => {
-                    if (!conn) return;
-                    await setVoiceMode(conn, m).catch((e) => note("voice", { tone: "bad", text: (e as Error).message }));
-                    setS({ ...s, voice_mode: m });
-                    note("voice", { tone: "ok", text: m === "live" ? "Live: natural speech-to-speech with Gemini (needs internet and your Gemini key)." : "Offline: Whisper listens and Piper speaks, all on this PC." });
+                    if (!conn || voiceBusy) return;
+                    setVoiceBusy(true);
+                    note("voice", null);
+                    try {
+                      await setVoiceMode(conn, m);
+                      setS({ ...s, voice_mode: m });
+                      getVoice(conn).then(setVoiceStatus).catch(() => {});
+                      getWakeStatus(conn).then(setWakeStatus).catch(() => {});
+                      note("voice", { tone: "ok", text: m === "live" ? "Live: natural speech-to-speech with Gemini (needs internet and your Gemini key)." : "Offline: Whisper listens and Piper speaks, all on this PC." });
+                    } catch (e) {
+                      note("voice", { tone: "bad", text: (e as Error).message });
+                    } finally {
+                      setVoiceBusy(false);
+                    }
                   }}
                 >
                   {m === "live" ? "Live (Gemini)" : "Offline"}
                 </button>
               ))}
             </div>
+
+            <label className="switch switch-multi">
+              <input
+                type="checkbox"
+                checked={s.startup_briefing}
+                disabled={busy}
+                onChange={(e) =>
+                  save("voice", { startup_briefing: e.target.checked },
+                    e.target.checked ? "JARVIS will brief you out loud each time it starts." : "Start-up briefing is off.")
+                }
+              />
+              <span className="switch-text">
+                <span>Start-up briefing</span>
+                <span className="dim small">Spoken summary of system health, open apps, and processes when JARVIS opens.</span>
+              </span>
+            </label>
+
             <label>
               <span>Interruption mode (barge-in)</span>
-              <select
+              <GlassSelect
+                ariaLabel="Interruption mode"
                 value={s.barge_in_mode ?? (s.voice_barge_in === false ? "manual" : "auto")}
                 disabled={busy}
-                onChange={(e) => {
-                  const mode = e.target.value as "auto" | "sensitive" | "conservative" | "manual";
+                options={[
+                  { value: "auto", label: "Auto (Recommended)" },
+                  { value: "sensitive", label: "Headphones (Sensitive)" },
+                  { value: "conservative", label: "Speakers (Conservative)" },
+                  { value: "manual", label: "Manual Only (Tap / Stop)" },
+                ]}
+                onChange={(val) => {
+                  const mode = val as "auto" | "sensitive" | "conservative" | "manual";
                   const msg =
                     mode === "auto"
                       ? "Auto interruption: calibrates headset vs. laptop speaker coupling automatically."
@@ -935,12 +1159,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                           : "Manual only: wait for JARVIS to finish or tap Stop to interrupt.";
                   save("voice", { barge_in_mode: mode, voice_barge_in: mode !== "manual" }, msg);
                 }}
-              >
-                <option value="auto">Auto (Recommended)</option>
-                <option value="sensitive">Headphones (Sensitive)</option>
-                <option value="conservative">Speakers (Conservative)</option>
-                <option value="manual">Manual Only (Tap / Stop)</option>
-              </select>
+              />
             </label>
             <p className="dim small">
               {(s.barge_in_mode ?? (s.voice_barge_in === false ? "manual" : "auto")) === "conservative"
@@ -953,29 +1172,31 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
             </p>
             <label>
               <span>Live idle auto-sleep</span>
-              <select
+              <GlassSelect
+                ariaLabel="Live idle auto-sleep"
                 value={String(s.live_idle_timeout_s ?? 120)}
                 disabled={busy}
-                onChange={(e) => {
-                  const secs = Number(e.target.value) || 120;
+                options={[
+                  ...(!["60", "120", "300", "900"].includes(String(s.live_idle_timeout_s ?? 120))
+                    ? [{ value: String(s.live_idle_timeout_s), label: `${s.live_idle_timeout_s}s (custom)` }]
+                    : []),
+                  { value: "60", label: "60s" },
+                  { value: "120", label: "2 min (Recommended)" },
+                  { value: "300", label: "5 min" },
+                  { value: "900", label: "15 min" },
+                ]}
+                onChange={(val) => {
+                  const secs = Number(val) || 120;
                   const label = secs < 120 ? `${secs}s` : `${Math.round(secs / 60)} min`;
                   save("voice", { live_idle_timeout_s: secs }, `Live voice will auto-sleep after ${label} of silence.`);
                 }}
-              >
-                {![60, 120, 300, 900].includes(s.live_idle_timeout_s ?? 120) && (
-                  <option value={String(s.live_idle_timeout_s)}>{s.live_idle_timeout_s}s (custom)</option>
-                )}
-                <option value="60">60s</option>
-                <option value="120">2 min (Recommended)</option>
-                <option value="300">5 min</option>
-                <option value="900">15 min</option>
-              </select>
+              />
             </label>
             <p className="dim small">
               Ends the Gemini Live session automatically after quiet inactivity while not speaking or running a tool.
             </p>
-            <div className="card-head">
-              <span className="dim small">Audio devices</span>
+            <div className="card-head device-head">
+              <h3>Audio devices</h3>
               <button type="button" className="ghost small-btn icon-btn" onClick={loadDevices}>
                 <RefreshIcon size={13} />
                 <span>Refresh devices</span>
@@ -984,57 +1205,53 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
             <div className="grid2">
               <label>
                 <span>Microphone input</span>
-                <select
+                <GlassSelect
+                  ariaLabel="Microphone input"
                   value={s.audio_input_device ?? ""}
                   disabled={busy}
-                  onChange={(e) =>
+                  options={[
+                    { value: "", label: "System default microphone" },
+                    ...(s.audio_input_device && !(devices?.inputs ?? []).includes(s.audio_input_device)
+                      ? [{ value: s.audio_input_device, label: `${s.audio_input_device} (saved)` }]
+                      : []),
+                    ...(devices?.inputs ?? []).map((n) => ({ value: n, label: n })),
+                  ]}
+                  onChange={(val) =>
                     save(
                       "voice",
-                      { audio_input_device: e.target.value },
-                      e.target.value ? `Microphone set to ${e.target.value}.` : "Using system default microphone.",
+                      { audio_input_device: val },
+                      val ? `Microphone set to ${val}.` : "Using system default microphone.",
                     )
                   }
-                >
-                  <option value="">System default microphone</option>
-                  {s.audio_input_device && !(devices?.inputs ?? []).includes(s.audio_input_device) && (
-                    <option value={s.audio_input_device}>{s.audio_input_device} (saved)</option>
-                  )}
-                  {(devices?.inputs ?? []).map((name) => (
-                    <option key={name} value={name}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
+                />
               </label>
               <label>
                 <span>Speaker output</span>
-                <select
+                <GlassSelect
+                  ariaLabel="Speaker output"
                   value={s.audio_output_device ?? ""}
                   disabled={busy}
-                  onChange={(e) =>
+                  options={[
+                    { value: "", label: "System default speaker" },
+                    ...(s.audio_output_device && !(devices?.outputs ?? []).includes(s.audio_output_device)
+                      ? [{ value: s.audio_output_device, label: `${s.audio_output_device} (saved)` }]
+                      : []),
+                    ...(devices?.outputs ?? []).map((n) => ({ value: n, label: n })),
+                  ]}
+                  onChange={(val) =>
                     save(
                       "voice",
-                      { audio_output_device: e.target.value },
-                      e.target.value ? `Speaker set to ${e.target.value}.` : "Using system default speaker.",
+                      { audio_output_device: val },
+                      val ? `Speaker set to ${val}.` : "Using system default speaker.",
                     )
                   }
-                >
-                  <option value="">System default speaker</option>
-                  {s.audio_output_device && !(devices?.outputs ?? []).includes(s.audio_output_device) && (
-                    <option value={s.audio_output_device}>{s.audio_output_device} (saved)</option>
-                  )}
-                  {(devices?.outputs ?? []).map((name) => (
-                    <option key={name} value={name}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
+                />
               </label>
             </div>
             <Note k="voice" />
           </section>
 
-          {(() => {
+          {voiceMode === "live" && (() => {
             const wake = wakeBadgeInfo(s, voice, wakeStatus, wakeDownloading);
             const micErr = s.wake_word_enabled ? (wakeStatus ? (wakeStatus.mic_error ?? "") : (voice?.mic_error ?? "")) : "";
             const wakeErr = wakeStatus?.error || voice?.wake_error || micErr;
@@ -1051,11 +1268,11 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                 <p className="dim small">
                   Runs a lightweight offline ONNX detector (~5 MB) locally so saying “Hey JARVIS” starts a Gemini Live call even while hidden in the tray, without streaming idle audio.
                 </p>
-                {wakeErr && <p className="bad">{wakeErr}</p>}
+                {wakeErr && <p className="bad small">{wakeErr}</p>}
                 {wake.installed === false && (
                   <div className="field-row">
                     <button disabled={wake.downloadingNow} onClick={downloadWake}>
-                      {wake.downloadingNow ? "Downloading..." : "Download wake models (~5 MB)"}
+                      {wake.downloadingNow ? "Downloading…" : "Download wake models (~5 MB)"}
                     </button>
                     {wakeMissing.length > 0 && (
                       <span className="dim small">Missing: {wakeMissing.join(", ")}</span>
@@ -1081,26 +1298,33 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                   />
                   <span>Enable “Hey JARVIS” wake word</span>
                 </label>
-                <label htmlFor="wake-threshold">Wake sensitivity</label>
-                <select
-                  id="wake-threshold"
-                  value={thresholdVal}
-                  disabled={busy || wake.downloadingNow}
-                  onChange={async (e) => {
-                    const val = parseFloat(e.target.value);
-                    setS({ ...s, wake_word_threshold: val });
-                    await save("wake", { wake_word_threshold: val }, "Wake word sensitivity updated.");
-                    getWakeStatus(conn!).then(setWakeStatus).catch(() => {});
-                  }}
-                >
-                  <option value="0.25">Extra sensitive (0.25)</option>
-                  <option value="0.35">Sensitive (0.35 — Recommended)</option>
-                  <option value="0.50">Balanced (0.50)</option>
-                  <option value="0.65">Strict (0.65)</option>
-                  {!["0.25", "0.35", "0.50", "0.65"].includes(thresholdVal) && (
-                    <option value={thresholdVal}>{thresholdVal} (custom)</option>
-                  )}
-                </select>
+                <label htmlFor="wake-threshold">
+                  <span>Wake sensitivity</span>
+                  <GlassSelect
+                    id="wake-threshold"
+                    ariaLabel="Wake sensitivity"
+                    value={thresholdVal}
+                    disabled={busy || wake.downloadingNow}
+                    options={[
+                      { value: "0.25", label: "Extra sensitive (0.25)" },
+                      { value: "0.35", label: "Sensitive (0.35 — Recommended)" },
+                      { value: "0.50", label: "Balanced (0.50)" },
+                      { value: "0.65", label: "Strict (0.65)" },
+                      ...(!["0.25", "0.35", "0.50", "0.65"].includes(thresholdVal)
+                        ? [{ value: thresholdVal, label: `${thresholdVal} (custom)` }]
+                        : []),
+                    ]}
+                    onChange={async (val) => {
+                      const num = parseFloat(val);
+                      setS({ ...s, wake_word_threshold: num });
+                      await save("wake", { wake_word_threshold: num }, "Wake word sensitivity updated.");
+                      getWakeStatus(conn!).then(setWakeStatus).catch(() => {});
+                    }}
+                  />
+                </label>
+                <p className="dim small">
+                  Lower values trigger more easily on softer wakes; higher values reduce false triggers in noisy rooms.
+                </p>
                 {wake.installed === true && (
                   <div className="enroll">
                     <div className="enroll-head">
@@ -1112,12 +1336,12 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                       <>
                         <p className="dim small">
                           {wakeRecording
-                            ? "Listening... say 'Hey JARVIS' naturally"
+                            ? "Listening… say 'Hey JARVIS' naturally"
                             : "Record 5 casual samples of your voice saying “Hey JARVIS” so subtle spoken wakes trigger easily while background noise is ignored."}
                         </p>
                         <div className="field-row">
                           <button disabled={wakeRecording || wakeEnrollBusy} onClick={captureWakeSample}>
-                            {wakeRecording ? "Listening..." : wakeEnrollBusy ? "Saving..." : "Record sample (2s)"}
+                            {wakeRecording ? "Listening…" : wakeEnrollBusy ? "Saving…" : "Record sample (2s)"}
                           </button>
                           <button
                             className="ghost"
@@ -1171,35 +1395,37 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
             );
           })()}
 
-          <details className="card optional-panel" open={(s.voice_mode ?? "live") === "local" || !!voice?.enabled}>
-            <summary>
-              <span className="card-title-row">
-                <MicIcon size={15} />
-                <span>Optional offline voice &amp; wake word</span>
-              </span>
-              <span className={`badge ${voice?.ready ? "ok" : ""}`}>
-                {!voice ? "Checking" : voice.ready ? "Installed" : (s.voice_mode ?? "live") === "local" ? "Missing files" : "Optional"}
-              </span>
-            </summary>
-            <div className="optional-body">
-              <label className="switch">
-                <input type="checkbox" checked={!!voice?.enabled} disabled={voiceBusy || !voice} onChange={(e) => toggleVoice(e.target.checked)} />
-                <span>Wake when I say “Jarvis” (e.g. “Jarvis, open Spotify”), then answer out loud</span>
+          {voiceMode === "local" && (
+            <section className="card">
+              <div className="card-head">
+                <h2 className="card-title-row"><MicIcon size={15} /><span>Offline voice &amp; wake word</span></h2>
+                <span className={`badge ${voice?.ready ? "ok" : "warn"}`}>
+                  {!voice ? "Checking" : voice.ready ? "Installed" : "Missing files"}
+                </span>
+              </div>
+              <label className="switch switch-multi">
+                <input
+                  type="checkbox"
+                  checked={!!voice?.enabled}
+                  disabled={voiceBusy || !voice}
+                  onChange={(e) => toggleOfflineVoice(e.target.checked)}
+                />
+                <span className="switch-text">
+                  <span>Wake when I say “Jarvis” (e.g. “Jarvis, open Spotify”), then answer out loud</span>
+                </span>
               </label>
               <p className="dim small">
                 {!voice
-                  ? "Checking optional offline voice…"
+                  ? "Checking offline voice…"
                   : voice.ready
                     ? `Offline mode runs on this PC: openWakeWord hears “Hey JARVIS”, ${voice.asr?.startsWith("NVIDIA") ? "NVIDIA Parakeet" : "Whisper"} transcribes speech, Piper speaks.`
-                    : (s.voice_mode ?? "live") === "live"
-                      ? "Optional local models are not installed — Cloud Gemini Live voice works without them."
-                      : `Offline voice files still missing: ${voice.missing.join(", ") || "models not unpacked yet"}.`}
+                    : `Offline voice files still missing: ${voice.missing.join(", ") || "models not unpacked yet"}.`}
               </p>
               {voice?.speaker_model && (
                 <div className="enroll">
                   <div className="enroll-head">
                     <strong>Only my voice</strong>
-                    <span className={`badge ${voice.voiceprint ? "ok" : ""}`}>{voice.voiceprint ? "ON" : "NOT SET UP"}</span>
+                    <span className={`badge ${voice.voiceprint ? "ok" : ""}`}>{voice.voiceprint ? "On" : "Not set up"}</span>
                   </div>
                   {enrolling > 0 ? (
                     <blockquote className="enroll-read">
@@ -1217,16 +1443,17 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
                   )}
                   <div className="field-row">
                     <button disabled={enrolling > 0 || voiceBusy} onClick={teachVoice}>
-                      {enrolling > 0 ? "LISTENING…" : voice.voiceprint ? "RE-TEACH MY VOICE" : "TEACH JARVIS MY VOICE"}
+                      {enrolling > 0 ? "Listening…" : voice.voiceprint ? "Re-teach my voice" : "Teach JARVIS my voice"}
                     </button>
                     {voice.voiceprint && enrolling === 0 && (
-                      <button className="ghost" onClick={forget}>FORGET</button>
+                      <button className="ghost" onClick={forget}>Forget</button>
                     )}
                   </div>
                 </div>
               )}
-            </div>
-          </details>
+              <Note k="offline_voice" />
+            </section>
+          )}
           </>
         )}
         {tab === "permissions" && (
@@ -1238,7 +1465,7 @@ export default function SettingsView({ conn, onChanged }: { conn: Connection | n
           />
         )}
         {tab === "system" && <SystemCard conn={conn} />}
-        <footer className="dim small" style={{ marginTop: 12, textAlign: "right" }}>
+        <footer className="settings-footer dim small">
           Build {health?.build_sha ?? __JARVIS_BUILD_SHA__} · {health?.build_time ?? __JARVIS_BUILD_TIME__}
           {health ? (health.frozen ? " · Release" : " · Dev") : ""}
           {health?.build_sha && health.build_sha !== __JARVIS_BUILD_SHA__ ? ` (UI ${__JARVIS_BUILD_SHA__})` : ""}

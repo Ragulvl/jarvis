@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { HeartbeatConfig, HeartbeatView, getHeartbeat, runHeartbeat, saveHeartbeat } from "../api";
+import { PlusIcon } from "../components/Icons";
 import { t } from "../i18n";
 import type { Connection } from "../shell";
 
@@ -61,7 +62,21 @@ export default function HeartbeatCard({ conn }: { conn: Connection | null }) {
     }
   };
 
-  if (!view || !draft) return <section className="card"><h2>{t("Heartbeat")}</h2>{note && <p className={note.tone}>{note.text}</p>}</section>;
+  if (!view || !draft) {
+    return (
+      <section className="card">
+        <h2>{t("Heartbeat")}</h2>
+        {note ? (
+          <p className={note.tone}>{note.text}</p>
+        ) : (
+          <div className="skeleton-list" aria-busy="true">
+            <div className="skeleton-row" />
+            <div className="skeleton-row short" />
+          </div>
+        )}
+      </section>
+    );
+  }
   const changed = draft.text.split("\n").map((s) => s.trim()).filter(Boolean).join("\n") !== view.checks.join("\n") ||
     draft.every_min !== view.every_min || draft.quiet_from !== view.quiet_from || draft.quiet_to !== view.quiet_to;
 
@@ -87,7 +102,10 @@ export default function HeartbeatCard({ conn }: { conn: Connection | null }) {
       </label>
       <div className="chips">
         {view.examples.filter((x) => !draft.text.includes(x)).map((x) => (
-          <button key={x} className="ghost" onClick={() => setDraft({ ...draft, text: (draft.text.trim() ? draft.text.trim() + "\n" : "") + x })}>+ {x}</button>
+          <button key={x} className="ghost icon-btn" onClick={() => setDraft({ ...draft, text: (draft.text.trim() ? draft.text.trim() + "\n" : "") + x })}>
+            <PlusIcon size={12} />
+            <span>{x}</span>
+          </button>
         ))}
       </div>
       <div className="grid2">
@@ -105,10 +123,10 @@ export default function HeartbeatCard({ conn }: { conn: Connection | null }) {
         </label>
       </div>
       <div className="field-row">
-        <button disabled={busy || !changed} onClick={() => save(draft, "Saved.")}>{t("SAVE")}</button>
+        <button disabled={busy || !changed} onClick={() => save(draft, "Saved.")}>{t("Save")}</button>
         <button className="ghost" disabled={busy || view.running || !view.checks.length || changed}
           onClick={() => conn && runHeartbeat(conn).then(() => { setNote({ tone: "ok", text: "Checking now…" }); load(); }).catch(fail)}>
-          {view.running ? "CHECKING…" : t("CHECK NOW")}
+          {view.running ? "Checking…" : "Check now"}
         </button>
       </div>
 

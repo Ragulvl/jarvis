@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from .base import Provider, ProviderError
+from .router import RouteDecision, classify_workload, route_task
 
 PRESETS: dict[str, dict[str, Any]] = {
     "gateway": {
@@ -93,17 +94,17 @@ def _registry() -> dict[str, type[Provider]]:
     from .openai_compat import OpenAICompatProvider
 
     compat = {pid: OpenAICompatProvider for pid in PRESETS if pid != "kiro"}
-    return {"gemini": GeminiProvider, "anthropic": AnthropicProvider,
-            "kiro": _KiroSentinel, **compat}
+    return {**compat, "gemini": GeminiProvider, "anthropic": AnthropicProvider,
+            "kiro": _KiroSentinel}
 
 
-def make_provider(provider_id: str, api_key: str, base_url: str) -> Provider:
+def make_provider(provider_id: str, api_key: str, base_url: str, *, free_tier_only: bool = True) -> Provider:
     if provider_id not in PRESETS:
         raise ProviderError(f"Unknown provider '{provider_id}'.")
     if provider_id == "gemini":
         from .gemini import GeminiProvider
 
-        return GeminiProvider(api_key)
+        return GeminiProvider(api_key, free_tier_only=free_tier_only)
     if provider_id == "anthropic":
         from .anthropic import AnthropicProvider
 
@@ -121,4 +122,4 @@ registry = _registry
 """Every provider id -> its concrete class (an importable, testable mapping)."""
 
 
-__all__ = ["PRESETS", "Provider", "ProviderError", "make_provider", "provider_class", "registry"]
+__all__ = ["PRESETS", "Provider", "ProviderError", "RouteDecision", "classify_workload", "make_provider", "provider_class", "registry", "route_task"]

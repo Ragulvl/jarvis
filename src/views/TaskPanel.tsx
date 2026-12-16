@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { TaskOffer, TaskView, controlTask, getTask } from "../api";
+import { ChevronDownIcon } from "../components/Icons";
 import type { Connection } from "../shell";
 
 const STATUS: Record<string, string> = {
@@ -14,6 +15,11 @@ export default function TaskPanel({ conn }: { conn: Connection | null }) {
   const [task, setTask] = useState<TaskView | null>(null);
   const [offer, setOffer] = useState<TaskOffer | null>(null);
   const [busy, setBusy] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+
+  useEffect(() => {
+    if (!task && !offer) setCollapsed(false);
+  }, [task, offer]);
 
   useEffect(() => {
     if (!conn) return;
@@ -86,12 +92,40 @@ export default function TaskPanel({ conn }: { conn: Connection | null }) {
 
   if (task) {
     const t = task;
+    if (collapsed) {
+      return (
+        <aside className="task-panel task-panel-collapsed glass" aria-label="Task">
+          <button
+            type="button"
+            className="task-collapse-pill"
+            onClick={() => setCollapsed(false)}
+            aria-expanded={false}
+            title={`${t.goal} — Click to expand`}
+          >
+            <span className={`task-dot ${t.status}`} />
+            <span className="task-pill-label">Task {t.status === "running" ? "running" : (STATUS[t.status] ?? t.status).toLowerCase()}</span>
+            <span className="dim small">{t.steps_taken} steps · Expand</span>
+            <ChevronDownIcon size={13} className="task-chev" />
+          </button>
+        </aside>
+      );
+    }
     return (
       <aside className="task-panel glass" aria-label="Task">
         <div className="task-head">
           <span className={`task-dot ${t.status}`} />
           <strong>{STATUS[t.status] ?? t.status}</strong>
           <span className="dim small">{t.steps_taken} steps</span>
+          <button
+            type="button"
+            className="task-toggle"
+            onClick={() => setCollapsed(true)}
+            aria-expanded={true}
+            aria-label="Collapse task panel"
+            title="Collapse task panel"
+          >
+            <ChevronDownIcon size={13} className="task-chev open" />
+          </button>
         </div>
         <div className="task-goal">{t.goal}</div>
         {t.plan.length > 0 && (
@@ -111,26 +145,56 @@ export default function TaskPanel({ conn }: { conn: Connection | null }) {
           </ul>
         )}
         <div className="task-buttons">
-          {t.status === "running" && <button disabled={busy} onClick={() => act(t.id, "pause")}>PAUSE</button>}
-          {t.status === "paused" && <button disabled={busy} onClick={() => act(t.id, "resume")}>RESUME</button>}
+          {t.status === "running" && <button disabled={busy} onClick={() => act(t.id, "pause")}>Pause</button>}
+          {t.status === "paused" && <button disabled={busy} onClick={() => act(t.id, "resume")}>Resume</button>}
           {t.status === "taken_over"
-            ? <button disabled={busy} onClick={() => act(t.id, "hand_back")}>HAND BACK</button>
-            : <button className="ghost" disabled={busy} onClick={() => act(t.id, "take_over")}>TAKE OVER</button>}
-          <button className="deny" disabled={busy} onClick={() => act(t.id, "stop")}>STOP</button>
+            ? <button disabled={busy} onClick={() => act(t.id, "hand_back")}>Hand back</button>
+            : <button className="ghost" disabled={busy} onClick={() => act(t.id, "take_over")}>Take over</button>}
+          <button className="danger" disabled={busy} onClick={() => act(t.id, "stop")}>Stop</button>
         </div>
         <p className="dim small">Ctrl+Alt+Shift+S stops everything.</p>
       </aside>
     );
   }
   if (offer) {
+    if (collapsed) {
+      return (
+        <aside className="task-panel task-panel-collapsed glass" aria-label="Interrupted task">
+          <button
+            type="button"
+            className="task-collapse-pill"
+            onClick={() => setCollapsed(false)}
+            aria-expanded={false}
+            title={`${offer.goal} — Click to expand`}
+          >
+            <span className="task-dot paused" />
+            <span className="task-pill-label">Interrupted task</span>
+            <span className="dim small">Expand</span>
+            <ChevronDownIcon size={13} className="task-chev" />
+          </button>
+        </aside>
+      );
+    }
     return (
       <aside className="task-panel glass" aria-label="Interrupted task">
-        <div className="task-head"><strong>Interrupted when JARVIS closed</strong></div>
+        <div className="task-head">
+          <strong>Interrupted when JARVIS closed</strong>
+          <button
+            type="button"
+            className="task-toggle"
+            onClick={() => setCollapsed(true)}
+            aria-expanded={true}
+            aria-label="Collapse task panel"
+            title="Collapse task panel"
+          >
+            <ChevronDownIcon size={13} className="task-chev open" />
+          </button>
+        </div>
         <div className="task-goal">{offer.goal}</div>
         {offer.done_steps.length > 0 && <p className="dim small">{offer.done_steps.length} steps were done.</p>}
         <div className="task-buttons">
-          <button disabled={busy} onClick={() => act(offer.id, "continue")}>CONTINUE</button>
-          <button className="ghost" disabled={busy} onClick={() => act(offer.id, "dismiss")}>DISMISS</button>
+          <button disabled={busy} onClick={() => act(offer.id, "continue")}>Continue</button>
+          <button className="ghost" disabled={busy} onClick={() => act(offer.id, "dismiss")}>Dismiss</button>
         </div>
       </aside>
     );

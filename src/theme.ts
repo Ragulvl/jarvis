@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { Overall, setWindowTheme } from "./shell";
 
 /** The look of everything around the core (Settings > General > Appearance). Kept on this PC, applied before the first paint. */
 export type Theme = "scifi" | "dark" | "light";
@@ -31,6 +32,34 @@ function storedReduced(): boolean {
 let current: Theme = stored();
 let reducedEffects: boolean = storedReduced();
 
+const STATUS_CORE_COLORS: Record<Theme, Record<Overall, string>> = {
+  scifi: {
+    starting: "#ffb84d",
+    online: "#29d3ff",
+    degraded: "#ffb84d",
+    reconnecting: "#ffb84d",
+    failed: "#ff6b6b",
+  },
+  dark: {
+    starting: "#ffb84d",
+    online: "#8fb4ff",
+    degraded: "#ffb84d",
+    reconnecting: "#ffb84d",
+    failed: "#ff6b6b",
+  },
+  light: {
+    starting: "#c27400",
+    online: "#1d5bf0",
+    degraded: "#c27400",
+    reconnecting: "#c27400",
+    failed: "#d63c3c",
+  },
+};
+
+export function statusCoreColor(overall: Overall, theme: Theme): string {
+  return STATUS_CORE_COLORS[theme]?.[overall] ?? STATUS_CORE_COLORS.scifi[overall];
+}
+
 /** Switch themes; colours cross-fade for a moment instead of jumping. */
 export function setTheme(theme: Theme | undefined | null): void {
   const next = THEMES.some((x) => x.id === theme) ? (theme as Theme) : "scifi";
@@ -41,6 +70,7 @@ export function setTheme(theme: Theme | undefined | null): void {
   }
   root.dataset.theme = next;
   current = next;
+  void setWindowTheme(next === "light" ? "light" : "dark");
   try {
     localStorage.setItem(KEY, next);
   } catch {
@@ -64,6 +94,7 @@ export function setReducedEffects(enabled: boolean | undefined | null): void {
 export function initTheme(): void {
   document.documentElement.dataset.theme = current;
   document.documentElement.classList.toggle("reduced-effects", reducedEffects);
+  void setWindowTheme(current === "light" ? "light" : "dark");
 }
 
 export function useTheme(): Theme {

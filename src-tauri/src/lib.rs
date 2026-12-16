@@ -155,6 +155,21 @@ fn set_shell_prefs(
     save_shell_prefs(&state.prefs_dir, prefs)
 }
 
+pub fn parse_window_theme(theme: &str) -> tauri::Theme {
+    if theme.trim().eq_ignore_ascii_case("light") {
+        tauri::Theme::Light
+    } else {
+        tauri::Theme::Dark
+    }
+}
+
+#[tauri::command]
+fn set_window_theme(app: AppHandle, theme: String) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_theme(Some(parse_window_theme(&theme)));
+    }
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -239,7 +254,7 @@ pub fn run() {
                 show_main(app);
             }
         }))
-        .invoke_handler(tauri::generate_handler![get_status, get_connection, restart_services, prepare_for_update, set_shell_prefs])
+        .invoke_handler(tauri::generate_handler![get_status, get_connection, restart_services, prepare_for_update, set_shell_prefs, set_window_theme])
         .setup(|app| {
             // Acquire the data-dir instance lock BEFORE the supervisor thread,
             // before runtime.json deletion, and before any backend spawn.
@@ -504,5 +519,17 @@ mod tests {
 
         let rel: serde_json::Value = serde_json::from_str(include_str!("../tauri.release.conf.json")).expect("tauri.release.conf.json");
         assert_eq!(rel["bundle"]["createUpdaterArtifacts"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn parses_window_theme_and_defaults_main_window_dark() {
+        assert_eq!(super::parse_window_theme("light"), tauri::Theme::Light);
+        assert_eq!(super::parse_window_theme("Light"), tauri::Theme::Light);
+        assert_eq!(super::parse_window_theme("dark"), tauri::Theme::Dark);
+        assert_eq!(super::parse_window_theme("scifi"), tauri::Theme::Dark);
+        assert_eq!(super::parse_window_theme(""), tauri::Theme::Dark);
+
+        let base: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        assert_eq!(base["app"]["windows"][0]["theme"].as_str(), Some("Dark"));
     }
 }

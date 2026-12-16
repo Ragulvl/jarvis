@@ -46,12 +46,13 @@ from .initiative import Initiative
 from .skills import guidance as skill_guidance, my_guidance
 from .tasks import TaskStopped
 from .tools import BY_NAME, OBSERVE_TOOLS, STEPWISE_TOOLS, TOOLS, ToolSpec, describe_call
-from .providers import PRESETS
+from .providers import PRESETS, route_task
 from .memory import TYPES, MemoryStore
 from .persona import build_system_prompt
 from .settings import SettingsStore
 
 log = logging.getLogger("jarvis.api")
+router_log = logging.getLogger("jarvis.router")
 
 HISTORY_MESSAGES = 24
 ADVISE_EVERY = 4  # rounds of a planned task between reviews by the advisor (and after any failure)
@@ -100,6 +101,7 @@ class Services:
     recent_paths: list[dict[str, Any]] = field(default_factory=list)  # files JARVIS worked with lately, newest last
     recent_actions: list[str] = field(default_factory=list)  # recent verified/reversible desktop actions, newest last
     active_kiro: dict[str, Any] = field(default_factory=dict)  # active Kiro turn {"cancel_event", "client"} for emergency stop
+    kiro_probe: dict[str, Any] = field(default_factory=lambda: {"logged_in": None, "account": "", "checked_at": 0.0, "cooling_until": 0.0, "cool_reason": ""})
     briefing_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     briefing_delivered: bool = False
     emergency_stop: Callable[[], Awaitable[dict[str, Any]]] | None = None  # set by the router: returns the stop summary
@@ -433,6 +435,11 @@ class SettingsIn(BaseModel):
     permissions: dict[str, str] | None = None
     provider: str | None = None
     embed_provider: str | None = None
+    smart_routing: bool | None = None
+    coding_provider: str | None = None
+    general_provider: str | None = None
+    gemini_free_tier_only: bool | None = None
+    kiro_model: str | None = None
     api_key: str | None = Field(default=None, max_length=300)
     base_url: str | None = Field(default=None, max_length=300)
     chat_model: str | None = None
@@ -475,10 +482,17 @@ class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=20000)
     conversation_id: str | None = None
     voice: bool = False  # spoken aloud; the reply will be read out
+    provider: str | None = None
+    model: str | None = None
 
 
 class VoiceIn(BaseModel):
     enabled: bool
+
+
+class VoiceToggleIn(BaseModel):
+    enabled: bool
+    mode: Literal["live", "local"] | None = None
 
 
 class ServiceKeyIn(BaseModel):
@@ -684,11 +698,19 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         profile = {k: changes.pop(k) for k in ("user_name", "address", "proactive_alerts", "startup_briefing",
                                                    "full_control", "autonomy_level", "permissions", "presence_greetings",
                                                    "followups", "onboarded", "instructions",
-                                                   "language", "embed_provider", "calendar_outlook", "gmail_address",
+                                                   "language", "embed_provider", "smart_routing", "coding_provider", "general_provider",
+                                                   "gemini_free_tier_only", "kiro_model",
+                                                   "calendar_outlook", "gmail_address",
                                                    "smtp_host", "smtp_port", "imap_host", "imap_port", "theme", "reduced_effects",
                                                    "close_to_tray", "minimize_to_tray", "start_minimized",
                                                    "voice_barge_in", "barge_in_mode", "live_idle_timeout_s",
                                                    "wake_word_enabled", "wake_word_threshold", "audio_input_device", "audio_output_device") if k in changes}
+        for route_field in ("coding_provider", "general_provider"):
+            if route_field in profile:
+                rp = str(profile[route_field] or "").strip().lower()
+                if rp not in PRESETS:
+                    raise HTTPException(status_code=400, detail=f"Unknown provider '{rp}'.")
+                profile[route_field] = rp
         if "gmail_app_password" in changes:
             svc.settings.set_gmail_app_password(changes.pop("gmail_app_password") or "")
         if "permissions" in profile:
@@ -698,6 +720,14 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
             profile["permissions"] = {**(svc.settings.get("permissions") or {}), **profile["permissions"]}
         if profile:
             svc.settings.update_profile(profile)
+        if "gemini_free_tier_only" in profile and svc.llm is not None:
+            if hasattr(svc.llm, "invalidate_models_cache"):
+                svc.llm.invalidate_models_cache("gemini")
+            if svc.settings.api_key("gemini") and "chat_model" not in changes:
+                try:
+                    await svc.llm.list_models(provider_id="gemini")
+                except (LLMError, LLMNotConfigured):
+                    pass
         if any(k in profile for k in ("voice_barge_in", "barge_in_mode", "audio_input_device", "audio_output_device")) and svc.bridge.connected:
             try:
                 raw_barge = svc.settings.get("voice_barge_in")
@@ -791,10 +821,111 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
             svc.settings.set_provider_cfg(pid, **{k: changes[k] or "" for k in ("chat_model", "embed_model") if k in changes})
         return svc.settings.public()
 
+    async def _probe_kiro_status(refresh: bool = True) -> dict[str, Any]:
+        import shutil
+        import subprocess as _sp
+        from .acp.lockdown import verify as lockdown_verify
+        from .acp.protocol import KIRO_BINARY
+
+        installed = Path(KIRO_BINARY).is_file() if KIRO_BINARY != "kiro-cli" else bool(shutil.which("kiro-cli"))
+        lockdown_active = lockdown_verify()
+        probe = svc.kiro_probe
+        if refresh:
+            if installed:
+                def _whoami() -> tuple[bool, str]:
+                    try:
+                        flags = getattr(_sp, "CREATE_NO_WINDOW", 0)
+                        r2 = _sp.run([KIRO_BINARY, "whoami"], capture_output=True, text=True, timeout=10, creationflags=flags)
+                        ok = r2.returncode == 0
+                        acct = r2.stdout.strip().splitlines()[0] if ok and r2.stdout.strip() else ""
+                        return ok, acct
+                    except Exception:
+                        return False, ""
+                logged_in, account = await asyncio.to_thread(_whoami)
+            else:
+                logged_in, account = False, ""
+            probe["logged_in"] = logged_in
+            probe["account"] = account
+            probe["checked_at"] = time.monotonic()
+        else:
+            logged_in = probe.get("logged_in")
+            account = str(probe.get("account") or "")
+        return {
+            "installed": installed,
+            "logged_in": bool(logged_in) if logged_in is not None else False,
+            "logged_in_known": logged_in is not None,
+            "account": account,
+            "lockdown_active": lockdown_active,
+        }
+
+    def _routing_availability() -> dict[str, dict[str, Any]]:
+        import shutil
+        from .acp.lockdown import verify as lockdown_verify
+        from .acp.protocol import KIRO_BINARY
+
+        gemini_cfg = svc.settings.provider_cfg("gemini")
+        gemini_key = svc.settings.api_key("gemini")
+        gemini_model = str(gemini_cfg.get("chat_model") or "")
+        llm_obj = svc.llm
+        llm_is_gemini_ready = bool(
+            llm_obj is not None
+            and getattr(llm_obj, "provider_id", None) == "gemini"
+            and getattr(llm_obj, "ready", False)
+        )
+        gemini_ready = bool((gemini_key and gemini_model) or llm_is_gemini_ready)
+        cool_s, cool_reason = (0, "")
+        if llm_obj is not None and hasattr(llm_obj, "provider_cooling_info"):
+            cool_s, cool_reason = llm_obj.provider_cooling_info("gemini")
+        gemini_info: dict[str, Any] = {
+            "ready": bool(gemini_ready and cool_s <= 0),
+            "configured": gemini_ready,
+            "cooling_s": cool_s,
+            "reason": cool_reason or ("" if gemini_ready else "Gemini key or chat model not configured"),
+        }
+
+        kiro_installed = Path(KIRO_BINARY).is_file() if KIRO_BINARY != "kiro-cli" else bool(shutil.which("kiro-cli"))
+        kiro_lockdown = lockdown_verify()
+        probe = svc.kiro_probe
+        logged_in = probe.get("logged_in")
+        kiro_cool_left = max(0, round(float(probe.get("cooling_until") or 0.0) - time.monotonic()))
+        kiro_cool_reason = str(probe.get("cool_reason") or "")
+        if kiro_cool_left > 0:
+            kiro_ready = False
+            kiro_reason = kiro_cool_reason or "cooldown"
+        elif not kiro_installed:
+            kiro_ready = False
+            kiro_reason = "not installed"
+        elif not kiro_lockdown:
+            kiro_ready = False
+            kiro_reason = "Kiro lockdown inactive"
+        elif logged_in is False:
+            kiro_ready = False
+            kiro_reason = "not logged in"
+        else:
+            kiro_ready = True
+            kiro_reason = ""
+        kiro_info: dict[str, Any] = {
+            "ready": kiro_ready,
+            "installed": kiro_installed,
+            "logged_in": logged_in is not False if kiro_installed else False,
+            "lockdown_active": kiro_lockdown,
+            "cooling_s": kiro_cool_left,
+            "reason": kiro_reason,
+        }
+        return {"gemini": gemini_info, "kiro": kiro_info}
+
     @r.get("/models")
-    async def models() -> dict[str, Any]:
+    async def models(refresh: bool = False) -> dict[str, Any]:
+        if svc.settings.provider == "kiro":
+            if svc.llm and hasattr(svc.llm, "is_provider_ready") and svc.settings.api_key("gemini"):
+                try:
+                    ms = await svc.llm.list_models(provider_id="gemini", force_refresh=refresh)
+                    return {"chat": [m for m in ms if m["kind"] == "chat"], "embed": [m for m in ms if m["kind"] == "embed"]}
+                except (LLMError, LLMNotConfigured):
+                    pass
+            return {"chat": [], "embed": []}
         try:
-            ms = await svc.llm.list_models()
+            ms = await svc.llm.list_models(force_refresh=refresh)
         except LLMNotConfigured as e:
             raise HTTPException(status_code=409, detail=str(e)) from e
         except LLMError as e:
@@ -802,21 +933,49 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         return {"chat": [m for m in ms if m["kind"] == "chat"], "embed": [m for m in ms if m["kind"] == "embed"]}
 
     @r.get("/models/status")
-    async def models_status() -> dict[str, Any]:
-        """Chat models with whether JARVIS is avoiding them right now, and today's use."""
-        try:
-            ms = [m for m in await svc.llm.list_models() if m["kind"] == "chat"]
-        except LLMNotConfigured as e:
-            raise HTTPException(status_code=409, detail=str(e)) from e
-        except LLMError as e:
-            raise HTTPException(status_code=502, detail=str(e)) from e
+    async def models_status(refresh: bool = False) -> dict[str, Any]:
+        """Chat models with whether JARVIS is avoiding them right now, today's use, and dual-provider routing state."""
+        if refresh or svc.kiro_probe.get("checked_at", 0.0) == 0.0 or (time.monotonic() - float(svc.kiro_probe.get("checked_at") or 0.0)) > 60.0:
+            await _probe_kiro_status(refresh=True)
+        avail = _routing_availability()
+        active_pid = svc.settings.provider
+        smart_on = bool(svc.settings.get("smart_routing"))
+        ms: list[dict[str, Any]] = []
+        current_model = "kiro-acp" if active_pid == "kiro" else ""
+        if active_pid == "kiro":
+            if svc.settings.api_key("gemini"):
+                try:
+                    ms = [m for m in await svc.llm.list_models(provider_id="gemini", force_refresh=refresh) if m["kind"] == "chat"]
+                except (LLMError, LLMNotConfigured):
+                    ms = []
+        else:
+            try:
+                ms = [m for m in await svc.llm.list_models(force_refresh=refresh) if m["kind"] == "chat"]
+                current_model = svc.llm.chat_model
+            except LLMNotConfigured as e:
+                if not avail["kiro"]["ready"]:
+                    raise HTTPException(status_code=409, detail=str(e)) from e
+                current_model = svc.settings.provider_cfg(active_pid).get("chat_model") or "kiro-acp"
+            except LLMError as e:
+                raise HTTPException(status_code=502, detail=str(e)) from e
         try:
             used = {u["model"]: u for u in (await svc.llm.quota_view()).get("models", [])}
         except Exception:  # noqa: BLE001 - usage is optional here
             used = {}
-        return {"current": svc.llm.chat_model, "models": [
-            {"name": m["name"], "display_name": m.get("display_name", m["name"]), **svc.llm.model_state(m["name"]),
-             "used_today": used.get(m["name"], {}).get("used")} for m in ms]}
+        return {
+            "current": current_model,
+            "provider": active_pid,
+            "smart_routing": smart_on,
+            "gemini_free_tier_only": bool(svc.settings.get("gemini_free_tier_only")),
+            "gemini_chat_model": str(svc.settings.provider_cfg("gemini").get("chat_model") or ""),
+            "kiro_model": str(svc.settings.get("kiro_model") or "auto"),
+            "dual_ready": bool(avail["gemini"]["ready"] and avail["kiro"]["ready"]),
+            "routing": avail,
+            "models": [
+                {"name": m["name"], "display_name": m.get("display_name", m["name"]), **svc.llm.model_state(m["name"]),
+                 "used_today": used.get(m["name"], {}).get("used")} for m in ms
+            ],
+        }
 
     @r.post("/models/test")
     async def models_test(body: ModelTestIn) -> dict[str, Any]:
@@ -1453,6 +1612,9 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         """Steps 6-7 of the memory pipeline; runs after the reply so it never delays the user."""
         if not ABOUT_USER.search(user_text):
             return  # nothing about the user in this message; saves a request against the free-tier quota
+        if hasattr(svc.llm, "provider_cooling_info") and svc.llm.provider_cooling_info()[0] > 0:
+            log.info("memory extraction skipped: active provider in cooldown")
+            return
         try:
             out = await svc.llm.generate_json(extract_prompt(candidates, user_text, reply), EXTRACT_SCHEMA)
             ops = (out or {}).get("operations", [])
@@ -2059,13 +2221,15 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         return {
             **state,
             "wake_word_enabled": bool(svc.settings.get("wake_word_enabled")),
+            "voice_enabled": bool(svc.settings.get("voice_enabled")),
+            "voice_mode": str(svc.settings.get("voice_mode") or "live"),
             "wake_word_threshold": svc.settings.get("wake_word_threshold"),
             "live_active": bool(state.get("live_active") or (svc.live and svc.live.active)),
         }
 
     @r.post("/voice")
-    async def voice_toggle(body: VoiceIn) -> dict[str, Any]:
-        mode = svc.voice_mode()
+    async def voice_toggle(body: VoiceToggleIn) -> dict[str, Any]:
+        mode = body.mode or svc.voice_mode()
         try:
             state = await svc.bridge.call(
                 "voice_set",
@@ -2088,6 +2252,8 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         return {
             **state,
             "wake_word_enabled": bool(svc.settings.get("wake_word_enabled")),
+            "voice_enabled": bool(svc.settings.get("voice_enabled")),
+            "voice_mode": str(svc.settings.get("voice_mode") or "live"),
             "wake_word_threshold": svc.settings.get("wake_word_threshold"),
             "live_active": bool(state.get("live_active") or (svc.live and svc.live.active)),
         }
@@ -2344,29 +2510,29 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
     @r.get("/kiro/status")
     async def kiro_status() -> dict:
         """Kiro CLI install + login state, plus whether the agent profile is active."""
-        import shutil, subprocess as _sp
-        from .acp.lockdown import verify as lockdown_verify
-        from .acp.protocol import KIRO_BINARY
-        from pathlib import Path as _Path
-        installed = _Path(KIRO_BINARY).is_file() if KIRO_BINARY != "kiro-cli" else bool(shutil.which("kiro-cli"))
-        try:
-            r2 = _sp.run([KIRO_BINARY, "whoami"], capture_output=True, text=True, timeout=10)
-            logged_in = r2.returncode == 0
-            account = r2.stdout.strip().splitlines()[0] if logged_in else ""
-        except Exception:
-            logged_in = False
-            account = ""
+        st = await _probe_kiro_status(refresh=True)
         return {
-            "installed": installed,
-            "logged_in": logged_in,
-            "account": account,
-            "lockdown_active": lockdown_verify(),
+            "installed": st["installed"],
+            "logged_in": st["logged_in"],
+            "account": st["account"],
+            "lockdown_active": st["lockdown_active"],
             "is_selected": svc.settings.provider == "kiro",
             "note": "lockdown uses ~/.kiro/agents/jarvis.json; global permissions.yaml is never modified",
         }
 
     # Previous chat.defaultAgent stored at connect time; restored on disconnect.
     _prev_default_agent: list = [None]  # list so the closure can rebind it
+
+    @r.get("/kiro/models")
+    async def kiro_models(refresh: bool = False) -> dict[str, Any]:
+        """Discover signed-in Kiro models (always placing `auto` first)."""
+        from .acp.models import list_kiro_models
+
+        mods = await list_kiro_models(force_refresh=refresh)
+        return {
+            "current": str(svc.settings.get("kiro_model") or "auto"),
+            "models": mods,
+        }
 
     @r.post("/kiro/connect")
     async def kiro_connect() -> dict:
@@ -2377,6 +2543,8 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         lockdown_install()
         previous = set_default_agent("jarvis")  # returns the original value
         _prev_default_agent[0] = previous
+        svc.kiro_probe["cooling_until"] = 0.0
+        svc.kiro_probe["cool_reason"] = ""
         svc.settings.set_provider("kiro")
         return {"ok": True, "lockdown_active": True,
                 "method": "agent_profile",
@@ -2590,15 +2758,60 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
         text = body.message.strip()
         if not text:
             raise HTTPException(status_code=400, detail="Message is empty.")
-        if svc.settings.provider == "kiro":
-            # Kiro uses ACP, not the LLM layer. The ready check is handled by
-            # the kiro_chat function (401 from kiro-cli = not signed in).
-            pass
-        elif not svc.llm.ready:
+        avail = _routing_availability()
+        smart_on = bool(svc.settings.get("smart_routing"))
+        active_pid = (body.provider or svc.settings.provider).strip().lower()
+        coding_pid = str(svc.settings.get("coding_provider") or "kiro")
+        general_pid = str(svc.settings.get("general_provider") or "gemini")
+        manual_override = bool(body.provider or body.model)
+        active_ready = (
+            active_pid == "kiro"
+            or (
+                svc.llm is not None
+                and (svc.llm.ready if active_pid == svc.llm.provider_id else svc.llm.is_provider_ready(active_pid))
+            )
+        )
+        if not active_ready:
             return JSONResponse(
                 status_code=409,
                 content={"error": "not_configured", "message": "No AI provider is connected yet. Choose one and add your API key in Settings."},
             )
+        if svc.live and svc.live.active:
+            _clear_voice_pending("text_chat")
+            try:
+                await svc.live.stop(source="text_chat")
+            except Exception:  # noqa: BLE001
+                log.exception("failed to stop active live session before /api/chat")
+            if svc.bridge.connected:
+                try:
+                    await svc.bridge.push({"type": "speaker_flush"})
+                    await svc.bridge.call("stop_speaking", timeout=3)
+                except (AgentUnavailable, AgentError):
+                    pass
+            svc.bridge.voice_event({"type": "voice", "event": "idle", "reason": "interrupted"})
+        decision = route_task(
+            text,
+            active_provider=active_pid,
+            smart_routing=smart_on,
+            available_providers=avail,
+            manual_override=manual_override,
+            coding_provider=coding_pid,
+            general_provider=general_pid,
+        )
+
+        def _resolve_model(pid: str) -> str:
+            if pid == "kiro":
+                km = str(svc.settings.get("kiro_model") or "auto").strip() or "auto"
+                return "kiro-acp" if km == "auto" else km
+            if body.model and pid == active_pid:
+                return body.model
+            if svc.llm is not None:
+                try:
+                    return svc.llm.chat_model_for(pid) if pid != svc.llm.provider_id else svc.llm.chat_model
+                except Exception:  # noqa: BLE001
+                    pass
+            return str(svc.settings.provider_cfg(pid).get("chat_model") or "")
+
         now = time.time()
         if body.conversation_id:
             _conv_or_404(body.conversation_id)
@@ -2625,8 +2838,19 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
             reply_id = uuid.uuid4().hex
             queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
             agent_task: asyncio.Task | None = None
-            yield _sse("meta", {"conversation_id": conv_id, "user_message_id": user_msg_id, "reply_id": reply_id})
-            if svc.settings.provider == "gateway" and gateway.installed():
+            routed_provider = decision.provider
+            route_reason = decision.reason
+            routed_model = _resolve_model(routed_provider)
+            has_streamed = False
+            yield _sse("meta", {
+                "conversation_id": conv_id,
+                "user_message_id": user_msg_id,
+                "reply_id": reply_id,
+                "routed_provider": routed_provider,
+                "routed_model": routed_model,
+                "route_reason": route_reason,
+            })
+            if routed_provider == "gateway" and gateway.installed():
                 base = (svc.settings.provider_cfg("gateway").get("base_url") or PRESETS["gateway"]["base_url"]).strip()
                 if not await gateway.reachable(base):  # the chosen AI runs through the gateway: start it rather than fail
                     yield _sse("notice", {"message": "Starting the gateway first; the first start can take a minute or two."})
@@ -2662,265 +2886,362 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                 if skill:
                     system += "\n\n" + skill_guidance(skill)
 
-                # ── Kiro ACP provider path ──────────────────────────────────────
                 stalled = False  # set before branching so the finally block can always read it
                 client_gone = False
-                if svc.settings.provider == "kiro":
-                    from .acp.chat import kiro_chat
+                task = svc.tasks.begin(text, conv_id, actions)
+                tried_providers: set[str] = set()
 
-                    cancel_ev = asyncio.Event()
-                    task = svc.tasks.begin(text, conv_id, actions)
-                    kiro_cids: set[str] = set()
-                    kiro_conn_specs = [
-                        ToolSpec(t["name"], t["description"], t["parameters"], risk="connector")
-                        for t in connector_tools
-                    ]
-                    port = getattr(getattr(request, "url", None), "port", None)
+                while True:
+                    tried_providers.add(routed_provider)
+                    if routed_provider == "kiro":
+                        # ── Kiro ACP provider path ──────────────────────────────
+                        from .acp.chat import kiro_chat
 
-                    def _track_kiro_tool(evt_data: dict[str, Any]) -> None:
-                        cid = str(evt_data.get("id") or "")
-                        if evt_data.get("status") == "awaiting_confirmation" and cid:
-                            kiro_cids.add(cid)
-                        clean_evt = {k: v for k, v in evt_data.items() if not k.startswith("_") or k == "_args"}
-                        existing = next((a for a in actions if cid and a.get("id") == cid), None) if cid else None
-                        if existing is not None:
-                            existing.update(clean_evt)
-                        else:
-                            actions.append(clean_evt)
+                        cancel_ev = asyncio.Event()
+                        kiro_cids: set[str] = set()
+                        kiro_conn_specs = [
+                            ToolSpec(t["name"], t["description"], t["parameters"], risk="connector")
+                            for t in connector_tools
+                        ]
+                        port = getattr(getattr(request, "url", None), "port", None)
 
-                    def _complete_kiro_tool(spec: ToolSpec, tool_args: dict[str, Any], clean_res: Any) -> None:
-                        _note_paths(spec.name, tool_args, clean_res)
-                        _note_action(spec.name, tool_args, clean_res)
+                        def _track_kiro_tool(evt_data: dict[str, Any]) -> None:
+                            cid = str(evt_data.get("id") or "")
+                            if evt_data.get("status") == "awaiting_confirmation" and cid:
+                                kiro_cids.add(cid)
+                            clean_evt = {k: v for k, v in evt_data.items() if not k.startswith("_") or k == "_args"}
+                            existing = next((a for a in actions if cid and a.get("id") == cid), None) if cid else None
+                            if existing is not None:
+                                existing.update(clean_evt)
+                            else:
+                                actions.append(clean_evt)
 
-                    svc.active_kiro.clear()
-                    svc.active_kiro["cancel_event"] = cancel_ev
-                    kiro_task = asyncio.create_task(kiro_chat(
-                        svc=svc,
-                        text=text,
-                        system=system,
-                        conv_id=conv_id,
-                        history=history,
-                        queue=queue,
-                        pending_confirmations=pending_confirmations,
-                        task=task,
-                        cancel_event=cancel_ev,
-                        backend_port=port,
-                        register_mcp=lambda tok, mcp_ctx: _mcp_sessions.__setitem__(tok, mcp_ctx),
-                        unregister_mcp=lambda tok: _mcp_sessions.pop(tok, None),
-                        run_tool=_run_tool,
-                        connector_specs=kiro_conn_specs,
-                        on_tool_track=_track_kiro_tool,
-                        on_tool_complete=_complete_kiro_tool,
-                        on_client=lambda c: svc.active_kiro.__setitem__("client", c) if c is not None else svc.active_kiro.pop("client", None),
-                    ))
-                    try:
-                        while True:
-                            getter = asyncio.create_task(queue.get())
-                            done, _ = await asyncio.wait(
-                                {getter, kiro_task}, timeout=STREAM_TICK_S, return_when=asyncio.FIRST_COMPLETED
-                            )
-                            if getter in done:
-                                yield _sse(*getter.result())
+                        def _complete_kiro_tool(spec: ToolSpec, tool_args: dict[str, Any], clean_res: Any) -> None:
+                            _note_paths(spec.name, tool_args, clean_res)
+                            _note_action(spec.name, tool_args, clean_res)
+
+                        svc.active_kiro.clear()
+                        svc.active_kiro["cancel_event"] = cancel_ev
+                        kiro_task = asyncio.create_task(kiro_chat(
+                            svc=svc,
+                            text=text,
+                            system=system,
+                            conv_id=conv_id,
+                            history=history,
+                            queue=queue,
+                            pending_confirmations=pending_confirmations,
+                            task=task,
+                            cancel_event=cancel_ev,
+                            backend_port=port,
+                            register_mcp=lambda tok, mcp_ctx: _mcp_sessions.__setitem__(tok, mcp_ctx),
+                            unregister_mcp=lambda tok: _mcp_sessions.pop(tok, None),
+                            run_tool=_run_tool,
+                            connector_specs=kiro_conn_specs,
+                            on_tool_track=_track_kiro_tool,
+                            on_tool_complete=_complete_kiro_tool,
+                            on_client=lambda c: svc.active_kiro.__setitem__("client", c) if c is not None else svc.active_kiro.pop("client", None),
+                            kiro_model=str(svc.settings.get("kiro_model") or "auto"),
+                        ))
+                        try:
+                            while True:
+                                getter = asyncio.create_task(queue.get())
+                                done, _ = await asyncio.wait(
+                                    {getter, kiro_task}, timeout=STREAM_TICK_S, return_when=asyncio.FIRST_COMPLETED
+                                )
+                                if getter in done:
+                                    ev_name, ev_data = getter.result()
+                                    if ev_name == "delta" and ev_data.get("text"):
+                                        has_streamed = True
+                                    yield _sse(ev_name, ev_data)
+                                    continue
+                                getter.cancel()
+                                if not done:
+                                    if request is not None and await request.is_disconnected():
+                                        cancel_ev.set()
+                                        if svc.active_kiro.get("client") is not None:
+                                            try:
+                                                await asyncio.wait_for(svc.active_kiro["client"].cancel(), timeout=1.5)
+                                            except Exception:  # noqa: BLE001
+                                                pass
+                                        client_gone = True
+                                        break
+                                    yield ": ping\n\n"
+                                    continue
+                                while not queue.empty():
+                                    ev_name, ev_data = queue.get_nowait()
+                                    if ev_name == "delta" and ev_data.get("text"):
+                                        has_streamed = True
+                                    yield _sse(ev_name, ev_data)
+                                break
+                            if client_gone:
+                                if not kiro_task.done():
+                                    kiro_task.cancel()
+                                try:
+                                    reply = await kiro_task
+                                except (asyncio.CancelledError, Exception):
+                                    pass
+                                return
+                            reply = kiro_task.result()
+                            if (cancel_ev.is_set() or task.status == "stopped") and not reply:
+                                done_steps = [a["label"] for a in actions if a.get("status") == "done"]
+                                reply = "Stopped." + (
+                                    f" Done before stopping: {'; '.join(done_steps)}." if done_steps else " Nothing was done."
+                                )
+                                has_streamed = True
+                                yield _sse("delta", {"text": reply})
+                            break
+                        except Exception as kiro_err:
+                            avail_now = _routing_availability()
+                            if (
+                                smart_on
+                                and not manual_override
+                                and not has_streamed
+                                and not actions
+                                and not client_gone
+                                and task.status == "running"
+                                and general_pid not in tried_providers
+                                and avail_now.get(general_pid, {}).get("ready")
+                            ):
+                                err_s = str(kiro_err) or kiro_err.__class__.__name__
+                                low_s = err_s.lower()
+                                reason_tag = "not logged in" if ("whoami" in low_s or "401" in low_s or "not signed in" in low_s or "login" in low_s) else err_s[:100]
+                                svc.kiro_probe["cooling_until"] = time.monotonic() + 60.0
+                                svc.kiro_probe["cool_reason"] = reason_tag
+                                if reason_tag == "not logged in":
+                                    svc.kiro_probe["logged_in"] = False
+                                router_log.info("router: kiro -> %s (fallback: %s)", general_pid, reason_tag)
+                                routed_provider = general_pid
+                                routed_model = _resolve_model(general_pid)
+                                route_reason = f"router: kiro -> {general_pid} (fallback: {reason_tag})"
+                                yield _sse("route", {"routed_provider": routed_provider, "routed_model": routed_model, "route_reason": route_reason})
+                                yield _sse("notice", {"message": f"Kiro unavailable ({reason_tag}); switched to {PRESETS.get(general_pid, {}).get('name', general_pid)}."})
                                 continue
-                            getter.cancel()
-                            if not done:
-                                if request is not None and await request.is_disconnected():
-                                    cancel_ev.set()
-                                    if svc.active_kiro.get("client") is not None:
-                                        try:
-                                            await asyncio.wait_for(svc.active_kiro["client"].cancel(), timeout=1.5)
-                                        except Exception:  # noqa: BLE001
-                                            pass
+                            raise
+                        finally:
+                            svc.active_kiro.clear()
+                            for cid in list(kiro_cids):
+                                fut = pending_confirmations.get(cid)
+                                if fut is not None and not fut.done():
+                                    fut.set_result(False)
+                    else:
+                        # ── Standard LLM provider paths ─────────────────────────
+                        done_calls: dict[str, tuple[int, int, int, dict[str, Any]]] = {}
+                        reviews = {"n": 0}
+                        progress = {"at": time.monotonic()}
+                        searches, tabs = {"n": 0}, {"n": 0}
+                        selected_model = {"name": routed_model}
+
+                        async def advise(rounds: int, results: list[tuple[ToolCall, dict[str, Any]]]) -> str | None:
+                            """The advisor: during a planned task, every few rounds and after a failure."""
+                            failed = any(not r.get("ok", True) for _c, r in results)
+                            if not task.plan or reviews["n"] >= ADVICE_MAX or not (failed or rounds % ADVISE_EVERY == 0):
+                                return None
+                            reviews["n"] += 1
+                            steps = "\n".join(f"- {a['label']}: {a['status']}" + (f" ({a.get('error', '')[:160]})" if a["status"] == "failed" else "")
+                                              for a in actions[-12:])
+                            adv_kw = {"provider_id": routed_provider} if routed_provider != svc.settings.provider else {}
+                            note = await svc.llm.advise(
+                                ADVISOR_PROMPT.format(goal=text[:500], plan="; ".join(task.plan),
+                                                      current=task.plan[task.current] if task.plan else "-", steps=steps),
+                                **adv_kw,
+                            )
+                            if note:
+                                task.advice = note[:400]
+                            return note
+
+                        async def execute(call: ToolCall) -> dict[str, Any]:
+                            try:
+                                signal = await svc.tasks.checkpoint(task)
+                            except TaskStopped:
+                                return {"ok": False, "error": "The user stopped this task. Do nothing more; say in one line what was done."}
+                            if signal == "handed_back":
+                                return {"ok": False, "error": "Not run: the user took over and has just handed control back, so the screen "
+                                                              "may have changed. Look again (look_at_screen, read_window, list_windows) "
+                                                              "before continuing, then carry on."}
+                            step = len(actions)
+                            if call.name == "web_search":  # each one opens a browser tab: one per request is plenty
+                                tabs["n"] += 1
+                                if tabs["n"] > 1:
+                                    return {"ok": False, "error": "A search page is already open for this request; don't open more tabs. "
+                                            "For places use maps_search; for an answer use web_research."}
+                            if call.name in RESEARCH_TOOLS:
+                                searches["n"] += 1
+                                if searches["n"] > MAX_SEARCHES:
+                                    return {"ok": False, "error": f"Already searched {MAX_SEARCHES} times for this request. Don't search "
+                                            "again: answer now from the results you have, and say plainly what is still unknown."}
+                            if (cached := repeat_of(call, done_calls, step)) is not None:
+                                audit.info("repeated call skipped", extra={"fields": {"tool": call.name}})
+                                return cached
+                            out = await _execute(call, queue, actions)
+                            if not out.get("ok") and _is_retryable(out.get("error", "")):
+                                log.info("retrying transient tool failure after 2 s", extra={"fields": {"tool": call.name, "error": out.get("error", "")[:120]}})
+                                await asyncio.sleep(2)
+                                out = await _execute(call, queue, actions)
+                            key = call_key(call)
+                            at, runs = done_calls.get(key, (0, 0, 0, {}))[:2]
+                            done_calls[key] = (len(actions), runs + 1, 0, out)  # a real run: the ignored-retry count starts over
+                            return out
+
+                        run_kw: dict[str, Any] = {}
+                        if routed_provider != svc.settings.provider:
+                            run_kw["provider_id"] = routed_provider
+                        if body.model and routed_provider == active_pid:
+                            run_kw["model_override"] = body.model
+                        if getattr(type(svc.llm), "run_agent", None) is LLM.run_agent:
+                            run_kw["on_model"] = lambda m: selected_model.__setitem__("name", m)
+
+                        agent_task = asyncio.create_task(
+                            svc.llm.run_agent(system, history, toolsearch.select(text, " ".join(c for _r, c in history[-3:-1]), extra=connector_tools),
+                                              execute,
+                                              on_notice=lambda m: queue.put_nowait(("notice", {"message": m})),
+                                              max_rounds=lambda: task.max_rounds,
+                                              find_tools=lambda need: toolsearch.find(need, extra=connector_tools),
+                                              # a planned multi-step task thinks harder; a quick request answers fast
+                                              effort=lambda: "high" if task.plan else "medium",
+                                              on_thought=lambda t: setattr(task, "thought", t[-400:]),
+                                              advise=advise,
+                                              on_step=lambda: progress.__setitem__("at", time.monotonic()),
+                                              **run_kw)
+                        )
+                        task.agent = agent_task
+                        while True:
+                            idle = time.monotonic() - progress["at"]
+                            waiting = any(a["status"] == "awaiting_confirmation" for a in actions) or task.status != "running"
+                            # Shrink the wait window so the stall deadline fires promptly even when STALL_S is small
+                            # (e.g. in tests).  A paused/taken-over task is exempt: the user is driving.
+                            tick = STREAM_TICK_S if waiting else min(STREAM_TICK_S, max(0.01, STALL_S - idle))
+                            getter = asyncio.create_task(queue.get())
+                            done, _ = await asyncio.wait({getter, agent_task}, timeout=tick, return_when=asyncio.FIRST_COMPLETED)
+                            if getter in done:
+                                progress["at"] = time.monotonic()
+                                ev_name, ev_data = getter.result()
+                                if ev_name == "delta" and ev_data.get("text"):
+                                    has_streamed = True
+                                yield _sse(ev_name, ev_data)
+                                continue
+                            if not done:  # nothing for a tick: keep the line open, and end it if the client is already gone
+                                getter.cancel()
+                                if request is not None and await request.is_disconnected():  # the window closed or the network dropped
                                     client_gone = True
                                     break
-                                yield ": ping\n\n"
+                                yield ": ping\n\n"  # a keepalive comment: proxies hold the line open, the UI ignores it
+                                idle = time.monotonic() - progress["at"]
+                                if not waiting and idle > STALL_S:
+                                    log.warning("task stalled; stopping it", extra={"fields": {"idle_s": round(idle)}})
+                                    stalled = True
+                                    task.reason = "stalled"
+                                    agent_task.cancel()
+                                    try:
+                                        await asyncio.wait_for(asyncio.shield(agent_task), timeout=5.0)
+                                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                                        pass  # the task will surface as CancelledError in agent_task.result() below
                                 continue
+                            getter.cancel()
                             while not queue.empty():
-                                yield _sse(*queue.get_nowait())
+                                ev_name, ev_data = queue.get_nowait()
+                                if ev_name == "delta" and ev_data.get("text"):
+                                    has_streamed = True
+                                yield _sse(ev_name, ev_data)
                             break
-                        if client_gone:
-                            if not kiro_task.done():
-                                kiro_task.cancel()
+                        if client_gone:  # end the stream without frames; the finally block still saves what was done
+                            agent_task.cancel()
                             try:
-                                reply = await kiro_task
-                            except (asyncio.CancelledError, Exception):
+                                await agent_task
+                            except asyncio.CancelledError:
+                                return
+                            except Exception:  # noqa: BLE001 - the task is discarded either way
                                 pass
                             return
-                        reply = kiro_task.result()
-                        if (cancel_ev.is_set() or task.status == "stopped") and not reply:
-                            done_steps = [a["label"] for a in actions if a.get("status") == "done"]
-                            reply = "Stopped." + (
-                                f" Done before stopping: {'; '.join(done_steps)}." if done_steps else " Nothing was done."
-                            )
-                            yield _sse("delta", {"text": reply})
-                    finally:
-                        svc.active_kiro.clear()
-                        for cid in list(kiro_cids):
-                            fut = pending_confirmations.get(cid)
-                            if fut is not None and not fut.done():
-                                fut.set_result(False)
-                else:
-                    # ── Standard LLM provider paths ─────────────────────────────
-                    done_calls: dict[str, tuple[int, int, int, dict[str, Any]]] = {}
-                    task = svc.tasks.begin(text, conv_id, actions)
-
-                    reviews = {"n": 0}
-                    progress = {"at": time.monotonic()}
-                    searches, tabs = {"n": 0}, {"n": 0}
-
-                    async def advise(rounds: int, results: list[tuple[ToolCall, dict[str, Any]]]) -> str | None:
-                        """The advisor: during a planned task, every few rounds and after a failure."""
-                        failed = any(not r.get("ok", True) for _c, r in results)
-                        if not task.plan or reviews["n"] >= ADVICE_MAX or not (failed or rounds % ADVISE_EVERY == 0):
-                            return None
-                        reviews["n"] += 1
-                        steps = "\n".join(f"- {a['label']}: {a['status']}" + (f" ({a.get('error', '')[:160]})" if a["status"] == "failed" else "")
-                                          for a in actions[-12:])
-                        note = await svc.llm.advise(ADVISOR_PROMPT.format(goal=text[:500], plan="; ".join(task.plan),
-                                                                          current=task.plan[task.current] if task.plan else "-", steps=steps))
-                        if note:
-                            task.advice = note[:400]
-                        return note
-
-                    async def execute(call: ToolCall) -> dict[str, Any]:
                         try:
-                            signal = await svc.tasks.checkpoint(task)
-                        except TaskStopped:
-                            return {"ok": False, "error": "The user stopped this task. Do nothing more; say in one line what was done."}
-                        if signal == "handed_back":
-                            return {"ok": False, "error": "Not run: the user took over and has just handed control back, so the screen "
-                                                          "may have changed. Look again (look_at_screen, read_window, list_windows) "
-                                                          "before continuing, then carry on."}
-                        step = len(actions)
-                        if call.name == "web_search":  # each one opens a browser tab: one per request is plenty
-                            tabs["n"] += 1
-                            if tabs["n"] > 1:
-                                return {"ok": False, "error": "A search page is already open for this request; don't open more tabs. "
-                                        "For places use maps_search; for an answer use web_research."}
-                        if call.name in RESEARCH_TOOLS:
-                            searches["n"] += 1
-                            if searches["n"] > MAX_SEARCHES:
-                                return {"ok": False, "error": f"Already searched {MAX_SEARCHES} times for this request. Don't search "
-                                        "again: answer now from the results you have, and say plainly what is still unknown."}
-                        if (cached := repeat_of(call, done_calls, step)) is not None:
-                            audit.info("repeated call skipped", extra={"fields": {"tool": call.name}})
-                            return cached
-                        out = await _execute(call, queue, actions)
-                        if not out.get("ok") and _is_retryable(out.get("error", "")):
-                            log.info("retrying transient tool failure after 2 s", extra={"fields": {"tool": call.name, "error": out.get("error", "")[:120]}})
-                            await asyncio.sleep(2)
-                            out = await _execute(call, queue, actions)
-                        key = call_key(call)
-                        at, runs = done_calls.get(key, (0, 0, 0, {}))[:2]
-                        done_calls[key] = (len(actions), runs + 1, 0, out)  # a real run: the ignored-retry count starts over
-                        return out
-
-                    agent_task = asyncio.create_task(
-                        svc.llm.run_agent(system, history, toolsearch.select(text, " ".join(c for _r, c in history[-3:-1]), extra=connector_tools),
-                                          execute,
-                                          on_notice=lambda m: queue.put_nowait(("notice", {"message": m})),
-                                          max_rounds=lambda: task.max_rounds,
-                                          find_tools=lambda need: toolsearch.find(need, extra=connector_tools),
-                                          # a planned multi-step task thinks harder; a quick request answers fast
-                                          effort=lambda: "high" if task.plan else "medium",
-                                          on_thought=lambda t: setattr(task, "thought", t[-400:]),
-                                          advise=advise,
-                                          on_step=lambda: progress.__setitem__("at", time.monotonic()))
-                    )
-                    task.agent = agent_task
-                    while True:
-                        idle = time.monotonic() - progress["at"]
-                        waiting = any(a["status"] == "awaiting_confirmation" for a in actions) or task.status != "running"
-                        # Shrink the wait window so the stall deadline fires promptly even when STALL_S is small
-                        # (e.g. in tests).  A paused/taken-over task is exempt: the user is driving.
-                        tick = STREAM_TICK_S if waiting else min(STREAM_TICK_S, max(0.01, STALL_S - idle))
-                        getter = asyncio.create_task(queue.get())
-                        done, _ = await asyncio.wait({getter, agent_task}, timeout=tick, return_when=asyncio.FIRST_COMPLETED)
-                        if getter in done:
-                            progress["at"] = time.monotonic()
-                            yield _sse(*getter.result())
-                            continue
-                        if not done:  # nothing for a tick: keep the line open, and end it if the client is already gone
-                            getter.cancel()
-                            if await request.is_disconnected():  # the window closed or the network dropped
-                                client_gone = True
-                                break
-                            yield ": ping\n\n"  # a keepalive comment: proxies hold the line open, the UI ignores it
-                            # A tool that is legitimately running keeps producing events; one that hangs silently
-                            # stops producing them, and the inactivity deadline below is what bounds it. Only a
-                            # paused/taken-over task (waiting on the user) is exempt from the deadline.
-                            idle = time.monotonic() - progress["at"]
-                            if not waiting and idle > STALL_S:
-                                log.warning("task stalled; stopping it", extra={"fields": {"idle_s": round(idle)}})
-                                stalled = True
+                            reply = agent_task.result()
+                            routed_model = selected_model["name"] or routed_model
+                        except asyncio.CancelledError:  # the task was stopped (task panel, the emergency shortcut, or it stalled)
+                            done_steps = [a["label"] for a in actions if a["status"] == "done"]
+                            reply = ("I got stuck with no progress for several minutes, so I stopped." if stalled else "Stopped.") + (
+                                f" Done before stopping: {'; '.join(done_steps)}." if done_steps else " Nothing was done.")
+                            has_streamed = True
+                            yield _sse("delta", {"text": reply})
+                            if stalled:  # the deadline, not the user, ended this: an explicit error, then the terminal frame
                                 task.reason = "stalled"
-                                agent_task.cancel()
-                                try:
-                                    await asyncio.wait_for(asyncio.shield(agent_task), timeout=5.0)
-                                except (asyncio.TimeoutError, asyncio.CancelledError):
-                                    pass  # the task will surface as CancelledError in agent_task.result() below
-                            continue
-                        getter.cancel()
-                        while not queue.empty():
-                            yield _sse(*queue.get_nowait())
-                        break
-                    if client_gone:  # end the stream without frames; the finally block still saves what was done
-                        agent_task.cancel()
-                        try:
-                            await agent_task
-                        except asyncio.CancelledError:
-                            return
-                        except Exception:  # noqa: BLE001 - the task is discarded either way
-                            pass
-                        return
-                    try:
-                        reply = agent_task.result()
-                    except asyncio.CancelledError:  # the task was stopped (task panel, the emergency shortcut, or it stalled)
-                        done_steps = [a["label"] for a in actions if a["status"] == "done"]
-                        reply = ("I got stuck with no progress for several minutes, so I stopped." if stalled else "Stopped.") + (
-                            f" Done before stopping: {'; '.join(done_steps)}." if done_steps else " Nothing was done.")
-                        yield _sse("delta", {"text": reply})
-                        if stalled:  # the deadline, not the user, ended this: an explicit error, then the terminal frame
-                            task.reason = "stalled"
-                            yield _sse("error", {"message": f"The request stalled: no progress for {STALL_S:.0f} s, "
-                                                           "so it was stopped and marked failed."})
-                    except ToolLoop as e:  # the model kept repeating a call it had already been answered for
-                        log.warning("tool loop; stopping the request", extra={"fields": {"tool": str(e), "repeats": "identical"}})
-                        audit.warning("request stopped: repeated tool loop", extra={"fields": {"tool": str(e)}})
-                        done_steps = [a["label"] for a in actions if a["status"] == "done"]
-                        reply = (f"I stopped because I was repeating the same action ({e}) over and over instead of using its result, "
-                                 "so I couldn't finish the request. "
-                                 + (f"Done before stopping: {'; '.join(done_steps)}." if done_steps else "Nothing had finished."))
-                        yield _sse("delta", {"text": reply})
-                    except AgentIncomplete as e:
-                        # The actions really happened; say exactly what was done instead of an empty reply.
-                        done = [a["label"] for a in actions if a["status"] == "done"]
-                        failed = [f'{a["label"]} ({a.get("error", "failed")})' for a in actions if a["status"] == "failed"]
-                        lines = []
-                        if done:
-                            lines.append("Done: " + "; ".join(done) + ".")
-                        if failed:
-                            lines.append("Failed: " + "; ".join(failed) + ".")
-                        lines.append(f"I couldn't compose my usual reply afterwards: {e}")
-                        reply = " ".join(lines)
-                        yield _sse("delta", {"text": reply})
-                    except ToolsUnsupported:
-                        yield _sse("notice", {"message": "This model can't use tools, so I can only talk, not act. Choose another model in Settings for actions."})
-                        plain = build_system_prompt(svc.settings.public(), core, relevant, tools_enabled=False, context=context)
-                        parts: list[str] = []
-                        try:
-                            async for chunk in svc.llm.stream_chat(plain, history):
-                                parts.append(chunk)
-                                yield _sse("delta", {"text": chunk})
-                        except (LLMError, LLMNotConfigured) as e:  # tokens already shown: keep them, say what happened
-                            reply = "".join(parts)
-                            yield _sse("error", {"message": f"The reply was cut off: {e}"})
-                            return  # the finally block saves the partial reply; the error frame is the terminal one
-                        reply = "".join(parts)
-                    else:
-                        if reply:
+                                yield _sse("error", {"message": f"The request stalled: no progress for {STALL_S:.0f} s, "
+                                                               "so it was stopped and marked failed."})
+                        except ToolLoop as e:  # the model kept repeating a call it had already been answered for
+                            log.warning("tool loop; stopping the request", extra={"fields": {"tool": str(e), "repeats": "identical"}})
+                            audit.warning("request stopped: repeated tool loop", extra={"fields": {"tool": str(e)}})
+                            done_steps = [a["label"] for a in actions if a["status"] == "done"]
+                            reply = (f"I stopped because I was repeating the same action ({e}) over and over instead of using its result, "
+                                     "so I couldn't finish the request. "
+                                     + (f"Done before stopping: {'; '.join(done_steps)}." if done_steps else "Nothing had finished."))
+                            has_streamed = True
                             yield _sse("delta", {"text": reply})
-                yield _sse("done", {"reply_id": reply_id})
+                        except AgentIncomplete as e:
+                            # The actions really happened; say exactly what was done instead of an empty reply.
+                            done = [a["label"] for a in actions if a["status"] == "done"]
+                            failed = [f'{a["label"]} ({a.get("error", "failed")})' for a in actions if a["status"] == "failed"]
+                            lines = []
+                            if done:
+                                lines.append("Done: " + "; ".join(done) + ".")
+                            if failed:
+                                lines.append("Failed: " + "; ".join(failed) + ".")
+                            lines.append(f"I couldn't compose my usual reply afterwards: {e}")
+                            reply = " ".join(lines)
+                            has_streamed = True
+                            yield _sse("delta", {"text": reply})
+                        except ToolsUnsupported:
+                            yield _sse("notice", {"message": "This model can't use tools, so I can only talk, not act. Choose another model in Settings for actions."})
+                            plain = build_system_prompt(svc.settings.public(), core, relevant, tools_enabled=False, context=context)
+                            parts: list[str] = []
+                            stream_kw: dict[str, Any] = {}
+                            if routed_provider != svc.settings.provider:
+                                stream_kw["provider_id"] = routed_provider
+                            if body.model and routed_provider == active_pid:
+                                stream_kw["model_override"] = body.model
+                            try:
+                                async for chunk in svc.llm.stream_chat(plain, history, **stream_kw):
+                                    parts.append(chunk)
+                                    has_streamed = True
+                                    yield _sse("delta", {"text": chunk})
+                            except (LLMError, LLMNotConfigured) as e:  # tokens already shown: keep them, say what happened
+                                reply = "".join(parts)
+                                yield _sse("error", {"message": f"The reply was cut off: {e}"})
+                                return  # the finally block saves the partial reply; the error frame is the terminal one
+                            reply = "".join(parts)
+                        except (LLMError, LLMNotConfigured) as llm_err:
+                            avail_now = _routing_availability()
+                            if (
+                                smart_on
+                                and not manual_override
+                                and not has_streamed
+                                and not actions
+                                and not client_gone
+                                and task.status == "running"
+                                and active_pid in (coding_pid, general_pid)
+                                and coding_pid not in tried_providers
+                                and avail_now.get(coding_pid, {}).get("ready")
+                            ):
+                                err_s = str(llm_err) or llm_err.__class__.__name__
+                                if hasattr(svc.llm, "cool_provider"):
+                                    svc.llm.cool_provider(routed_provider, 60.0, err_s[:100])
+                                prev_pid = routed_provider
+                                router_log.info("router: %s -> %s (fallback: %s)", prev_pid, coding_pid, err_s[:100])
+                                routed_provider = coding_pid
+                                routed_model = _resolve_model(coding_pid)
+                                route_reason = f"router: {prev_pid} -> {coding_pid} (fallback: {err_s[:100]})"
+                                yield _sse("route", {"routed_provider": routed_provider, "routed_model": routed_model, "route_reason": route_reason})
+                                yield _sse("notice", {"message": f"{PRESETS.get(prev_pid, {}).get('name', prev_pid)} unavailable; switched to Kiro ACP."})
+                                continue
+                            raise
+                        else:
+                            if reply:
+                                has_streamed = True
+                                yield _sse("delta", {"text": reply})
+                        break
+                yield _sse("done", {
+                    "reply_id": reply_id,
+                    "routed_provider": routed_provider,
+                    "routed_model": routed_model,
+                    "route_reason": route_reason,
+                })
                 if reply:
                     spawn(_remember(text, reply, core + relevant, conv_id))
                     spawn(_compact(conv_id))
@@ -2951,8 +3272,18 @@ def build_router(svc: Services, require_auth: Callable[..., None]) -> APIRouter:
                         fut.set_result(False)
                 if reply or actions:
                     svc.db.run(
-                        "INSERT INTO messages (id, conversation_id, role, content, created_at, actions) VALUES (?,?,?,?,?,?)",
-                        [reply_id, conv_id, "model", reply or "(stopped)", time.time(), json.dumps([{k: v for k, v in a.items() if not k.startswith("_")} for a in actions]) if actions else None],
+                        "INSERT INTO messages (id, conversation_id, role, content, created_at, actions, routed_provider, routed_model)"
+                        " VALUES (?,?,?,?,?,?,?,?)",
+                        [
+                            reply_id,
+                            conv_id,
+                            "model",
+                            reply or "(stopped)",
+                            time.time(),
+                            json.dumps([{k: v for k, v in a.items() if not k.startswith("_")} for a in actions]) if actions else None,
+                            routed_provider,
+                            routed_model,
+                        ],
                     )
                     svc.db.run("UPDATE conversations SET updated_at=? WHERE id=?", [time.time(), conv_id])
 

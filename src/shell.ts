@@ -42,6 +42,8 @@ export const syncShellPrefs = (prefs: ShellPrefs): Promise<void> =>
         start_minimized: prefs.start_minimized,
       }).catch(() => {})
     : Promise.resolve();
+export const setWindowTheme = (theme: "light" | "dark"): Promise<void> =>
+  insideShell() ? invoke<void>("set_window_theme", { theme }).catch(() => {}) : Promise.resolve();
 
 export const onStatus = (cb: (s: ShellStatus) => void) => listen<ShellStatus>("status", (e) => cb(e.payload));
 

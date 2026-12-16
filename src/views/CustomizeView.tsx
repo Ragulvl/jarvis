@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { PlusIcon } from "../components/Icons";
 import AgentsCard from "./AgentsCard";
 import ApiKeysCard from "./ApiKeysCard";
 import AppsCard from "./AppsCard";
@@ -56,7 +57,7 @@ export default function CustomizeView({ conn }: { conn: Connection | null }) {
     <div className="settings-shell">
       <nav className="settings-nav" aria-label="Customize sections">
         {TABS.map((t) => (
-          <button key={t.id} className={tab === t.id ? "on" : ""} aria-current={tab === t.id ? "page" : undefined} onClick={() => pick(t.id)}>
+          <button key={t.id} type="button" className={tab === t.id ? "on" : ""} aria-current={tab === t.id ? "page" : undefined} onClick={() => pick(t.id)}>
             {tr(t.label)}
           </button>
         ))}
@@ -126,7 +127,7 @@ function Instructions({ conn }: { conn: Connection | null }) {
         onChange={(e) => setText(e.target.value)}
       />
       <div className="field-row">
-        <button disabled={busy || saved === null || text.trim() === (saved ?? "").trim()} onClick={save}>SAVE</button>
+        <button type="button" disabled={busy || saved === null || text.trim() === (saved ?? "").trim()} onClick={save}>{tr("Save")}</button>
         <span className="dim small">{text.length.toLocaleString()} / {MAX_INSTRUCTIONS.toLocaleString()}</span>
       </div>
       {note && <p className={note.tone}>{note.text}</p>}
@@ -136,8 +137,10 @@ function Instructions({ conn }: { conn: Connection | null }) {
 
 function Skills({ conn }: { conn: Connection | null }) {
   const [mine, setMine] = useState<MySkill[] | null>(null);
-  const [learned, setLearned] = useState<LearnedSkill[]>([]);
+  const [learned, setLearned] = useState<LearnedSkill[] | null>(null);
   const [draft, setDraft] = useState<{ id?: string; name: string; when_to: string; body: string; enabled: boolean } | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [confirmForget, setConfirmForget] = useState<string | null>(null);
   const [note, setNote] = useState<Note>(null);
   const [busy, setBusy] = useState(false);
   const fail = (e: unknown) => setNote({ tone: "bad", text: (e as Error).message });
@@ -149,6 +152,8 @@ function Skills({ conn }: { conn: Connection | null }) {
       setMine(m);
       setLearned(l);
     } catch (e) {
+      setMine([]);
+      setLearned([]);
       fail(e);
     }
   }, [conn]);
@@ -173,13 +178,23 @@ function Skills({ conn }: { conn: Connection | null }) {
   };
 
   const remove = async (s: MySkill) => {
-    if (!conn || !window.confirm(`Delete the skill “${s.name}”?`)) return;
+    if (!conn) return;
+    setConfirmDelete(null);
     await removeMySkill(conn, s.id).then(load).catch(fail);
   };
 
   const forget = async (s: LearnedSkill) => {
     if (!conn) return;
-    await forgetLearnedSkill(conn, s.id).then(load).catch(fail);
+    setBusy(true);
+    setConfirmForget(null);
+    try {
+      await forgetLearnedSkill(conn, s.id);
+      await load();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -187,7 +202,12 @@ function Skills({ conn }: { conn: Connection | null }) {
       <section className="card">
         <div className="card-head">
           <h2>Your skills</h2>
-          {!draft && <button onClick={() => { setNote(null); setDraft({ ...EMPTY }); }}>+ NEW SKILL</button>}
+          {!draft && (
+            <button type="button" className="icon-btn" onClick={() => { setNote(null); setDraft({ ...EMPTY }); }}>
+              <PlusIcon size={13} />
+              <span>New skill</span>
+            </button>
+          )}
         </div>
         <p className="dim small">
           Steps you want JARVIS to follow for a kind of request. It uses a skill when your message names it or matches its “use when”.
@@ -211,37 +231,56 @@ function Skills({ conn }: { conn: Connection | null }) {
                 onChange={(e) => setDraft({ ...draft, body: e.target.value })} />
             </label>
             <div className="field-row">
-              <button disabled={busy || !draft.name.trim() || !draft.body.trim()}
+              <button type="button" disabled={busy || !draft.name.trim() || !draft.body.trim()}
                 onClick={() => save(draft, draft.id ? "Skill updated." : `Saved. Say “${draft.name.trim()}” to use it.`)}>
-                SAVE
+                {tr("Save")}
               </button>
-              <button className="ghost" disabled={busy} onClick={() => setDraft(null)}>CANCEL</button>
+              <button type="button" className="ghost" disabled={busy} onClick={() => setDraft(null)}>{tr("Cancel")}</button>
             </div>
           </div>
         )}
 
-        {mine && !mine.length && !draft && <p className="dim small">No skills yet.</p>}
-        {!!mine?.length && (
-          <ul className="skills">
-            {mine.map((s) => (
-              <li key={s.id} className={s.enabled ? "" : "off"}>
-                <div className="skill-main">
-                  <strong>{s.name}</strong>
-                  {s.when_to && <span className="dim small">Use when: {s.when_to}</span>}
-                  <span className="dim small">{s.uses ? `Used ${s.uses} time${s.uses === 1 ? "" : "s"}` : "Not used yet"}</span>
-                </div>
-                <div className="skill-actions">
-                  <label className="switch" title={s.enabled ? "On" : "Off"}>
-                    <input type="checkbox" checked={s.enabled} disabled={busy}
-                      onChange={(e) => save({ ...s, enabled: e.target.checked }, e.target.checked ? `“${s.name}” is on.` : `“${s.name}” is off.`)} />
-                    <span>{s.enabled ? "On" : "Off"}</span>
-                  </label>
-                  <button className="ghost" disabled={busy} onClick={() => { setNote(null); setDraft({ ...s }); }}>EDIT</button>
-                  <button className="ghost" disabled={busy} onClick={() => remove(s)} aria-label={`Delete ${s.name}`}>DELETE</button>
-                </div>
-              </li>
-            ))}
-          </ul>
+        {mine === null ? (
+          <div className="skeleton-list" aria-busy="true">
+            <div className="skeleton-row" />
+            <div className="skeleton-row short" />
+          </div>
+        ) : (
+          <>
+            {!mine.length && !draft && <p className="dim small">No skills yet.</p>}
+            {!!mine.length && (
+              <ul className="skills">
+                {mine.map((s) => (
+                  <li key={s.id} className={s.enabled ? "" : "off"}>
+                    <div className="skill-main">
+                      <strong>{s.name}</strong>
+                      {s.when_to && <span className="dim small">Use when: {s.when_to}</span>}
+                      <span className="dim small">{s.uses ? `Used ${s.uses} time${s.uses === 1 ? "" : "s"}` : "Not used yet"}</span>
+                    </div>
+                    <div className="skill-actions">
+                      {confirmDelete === s.id ? (
+                        <div className="confirm">
+                          <span>Delete skill?</span>
+                          <button type="button" className="danger" disabled={busy} onClick={() => remove(s)}>{tr("Delete")}</button>
+                          <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmDelete(null)}>{tr("Keep")}</button>
+                        </div>
+                      ) : (
+                        <>
+                          <label className="switch" title={s.enabled ? "On" : "Off"}>
+                            <input type="checkbox" checked={s.enabled} disabled={busy}
+                              onChange={(e) => save({ ...s, enabled: e.target.checked }, e.target.checked ? `“${s.name}” is on.` : `“${s.name}” is off.`)} />
+                            <span>{s.enabled ? "On" : "Off"}</span>
+                          </label>
+                          <button type="button" className="ghost" disabled={busy} onClick={() => { setNote(null); setDraft({ ...s }); }}>{tr("Edit")}</button>
+                          <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmDelete(s.id)} aria-label={`Delete ${s.name}`}>{tr("Delete")}</button>
+                        </>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
         )}
         {note && <p className={note.tone}>{note.text}</p>}
       </section>
@@ -252,25 +291,42 @@ function Skills({ conn }: { conn: Connection | null }) {
           Jobs of three or more steps that worked. JARVIS uses one as a guide when a similar request comes in, and stops offering it if it keeps
           failing.
         </p>
-        {!learned.length && <p className="dim small">Nothing learned yet.</p>}
-        <ul className="skills">
-          {learned.map((s) => (
-            <li key={s.id}>
-              <details className="skill-main">
-                <summary>
-                  <strong>{s.goal}</strong>
-                  <span className="dim small"> · worked {s.successes}, failed {s.failures}</span>
-                </summary>
-                <ol>
-                  {s.steps.map((step, i) => <li key={i}>{step}</li>)}
-                </ol>
-              </details>
-              <div className="skill-actions">
-                <button className="ghost" onClick={() => forget(s)} aria-label={`Forget ${s.goal}`}>FORGET</button>
-              </div>
-            </li>
-          ))}
-        </ul>
+        {learned === null ? (
+          <div className="skeleton-list" aria-busy="true">
+            <div className="skeleton-row" />
+            <div className="skeleton-row short" />
+          </div>
+        ) : (
+          <>
+            {!learned.length && <p className="dim small">Nothing learned yet.</p>}
+            <ul className="skills">
+              {learned.map((s) => (
+                <li key={s.id}>
+                  <details className="skill-main">
+                    <summary>
+                      <strong>{s.goal}</strong>
+                      <span className="dim small"> · worked {s.successes}, failed {s.failures}</span>
+                    </summary>
+                    <ol>
+                      {s.steps.map((step, i) => <li key={i}>{step}</li>)}
+                    </ol>
+                  </details>
+                  <div className="skill-actions">
+                    {confirmForget === s.id ? (
+                      <div className="confirm">
+                        <span>Forget guide?</span>
+                        <button type="button" className="danger" disabled={busy} onClick={() => forget(s)}>Forget</button>
+                        <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmForget(null)}>{tr("Keep")}</button>
+                      </div>
+                    ) : (
+                      <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmForget(s.id)} aria-label={`Forget ${s.goal}`}>Forget</button>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
       </section>
     </>
   );

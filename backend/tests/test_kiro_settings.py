@@ -132,6 +132,8 @@ class KiroEndpointTests(unittest.TestCase):
         from jarvis_backend.agents import Agents
         from jarvis_backend.workflows import Workflows
 
+        self._os = os
+        self._prev_data_dir = os.environ.get("JARVIS_DATA_DIR")
         self.d = tempfile.TemporaryDirectory()
         os.environ["JARVIS_DATA_DIR"] = self.d.name
         self.settings = SettingsStore(Path(self.d.name) / "settings.dat")
@@ -163,6 +165,10 @@ class KiroEndpointTests(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
+        if self._prev_data_dir is None:
+            self._os.environ.pop("JARVIS_DATA_DIR", None)
+        else:
+            self._os.environ["JARVIS_DATA_DIR"] = self._prev_data_dir
         self.d.cleanup()
 
     def test_kiro_status_shape(self):

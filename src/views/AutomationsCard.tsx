@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Automation, AutomationDraft, deleteAutomation, getAutomations, runAutomation, saveAutomation, setAutomationEnabled } from "../api";
+import GlassSelect from "../components/GlassSelect";
+import { PlusIcon } from "../components/Icons";
 import type { Connection } from "../shell";
 
 type Note = { tone: "ok" | "bad"; text: string } | null;
@@ -18,12 +20,13 @@ const when = (t: number | null) =>
 export default function AutomationsCard({ conn }: { conn: Connection | null }) {
   const [items, setItems] = useState<Automation[] | null>(null);
   const [draft, setDraft] = useState<AutomationDraft | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [note, setNote] = useState<Note>(null);
   const [busy, setBusy] = useState(false);
   const fail = (e: unknown) => setNote({ tone: "bad", text: (e as Error).message });
 
   const load = useCallback(async () => {
-    if (conn) setItems(await getAutomations(conn).catch((e) => { fail(e); return null; }));
+    if (conn) setItems(await getAutomations(conn).catch((e) => { fail(e); return []; }));
   }, [conn]);
 
   useEffect(() => {
@@ -67,7 +70,12 @@ export default function AutomationsCard({ conn }: { conn: Connection | null }) {
     <section className="card">
       <div className="card-head">
         <h2>Automations</h2>
-        {!draft && <button onClick={() => { setNote(null); setDraft({ ...EMPTY }); }}>+ NEW</button>}
+        {!draft && (
+          <button type="button" className="icon-btn" onClick={() => { setNote(null); setDraft({ ...EMPTY }); }}>
+            <PlusIcon size={13} />
+            <span>New</span>
+          </button>
+        )}
       </div>
       <p className="dim small">
         Jobs JARVIS does by itself on a schedule, while the app is running. Steps that need your OK still ask in the app,
@@ -78,7 +86,7 @@ export default function AutomationsCard({ conn }: { conn: Connection | null }) {
         <div className="skill-form">
           {!draft.id && !draft.name && (
             <div className="chips">
-              {EXAMPLES.map((ex) => <button key={ex.name} className="ghost" onClick={() => setDraft({ ...ex })}>{ex.name}</button>)}
+              {EXAMPLES.map((ex) => <button key={ex.name} type="button" className="ghost" onClick={() => setDraft({ ...ex })}>{ex.name}</button>)}
             </div>
           )}
           <label>
@@ -93,12 +101,22 @@ export default function AutomationsCard({ conn }: { conn: Connection | null }) {
           <div className="grid2">
             <label>
               <span>When</span>
-              <select value={draft.kind} onChange={(e) => setDraft({ ...draft, kind: e.target.value as AutomationDraft["kind"],
-                at: e.target.value === "once" ? new Date(Date.now() + 3600_000).toISOString().slice(0, 16) : e.target.value === "daily" ? "09:00" : "" })}>
-                <option value="daily">Every day / some days</option>
-                <option value="interval">Every few minutes or hours</option>
-                <option value="once">Once</option>
-              </select>
+              <GlassSelect
+                ariaLabel="Schedule frequency"
+                value={draft.kind}
+                options={[
+                  { value: "daily", label: "Every day / some days" },
+                  { value: "interval", label: "Every few minutes or hours" },
+                  { value: "once", label: "Once" },
+                ]}
+                onChange={(val) =>
+                  setDraft({
+                    ...draft,
+                    kind: val as AutomationDraft["kind"],
+                    at: val === "once" ? new Date(Date.now() + 3600_000).toISOString().slice(0, 16) : val === "daily" ? "09:00" : "",
+                  })
+                }
+              />
             </label>
             {draft.kind === "daily" && (
               <label>
@@ -122,7 +140,7 @@ export default function AutomationsCard({ conn }: { conn: Connection | null }) {
           {draft.kind === "daily" && (
             <div className="chips" role="group" aria-label="Days">
               {DAYS.map((d, i) => (
-                <button key={d} className={draft.days.includes(i) ? "" : "ghost"} aria-pressed={draft.days.includes(i)}
+                <button key={d} type="button" className={draft.days.includes(i) ? "on" : ""} aria-pressed={draft.days.includes(i)}
                   onClick={() => setDraft({ ...draft, days: toggle(draft.days, i) })}>{d}</button>
               ))}
               <span className="dim small">{draft.days.length ? "" : "none picked = every day"}</span>
@@ -133,45 +151,70 @@ export default function AutomationsCard({ conn }: { conn: Connection | null }) {
             <span>Say the result out loud</span>
           </label>
           <div className="field-row">
-            <button disabled={busy || !draft.name.trim() || !draft.prompt.trim()} onClick={() => save(draft)}>SAVE</button>
-            <button className="ghost" disabled={busy} onClick={() => setDraft(null)}>CANCEL</button>
+            <button type="button" disabled={busy || !draft.name.trim() || !draft.prompt.trim()} onClick={() => save(draft)}>Save</button>
+            <button type="button" className="ghost" disabled={busy} onClick={() => setDraft(null)}>Cancel</button>
           </div>
         </div>
       )}
 
-      {items && !items.length && !draft && <p className="dim small">No automations yet.</p>}
-      {!!items?.length && (
-        <ul className="skills">
-          {items.map((a) => (
-            <li key={a.id} className={a.enabled ? "" : "off"}>
-              <div className="skill-main">
-                <strong>{a.name}</strong>
-                <span className="dim small">{a.schedule}{a.deliver.includes("speak") ? " · spoken" : ""}</span>
-                <span className="dim small">
-                  {a.running ? "Running now…" : a.enabled ? `Next: ${when(a.next_run)}` : "Off"}
-                  {a.last_status && ` · Last: ${a.last_status}${a.last_run ? ` (${when(a.last_run)})` : ""}`}
-                </span>
-                {a.last_result && a.last_status !== "missed" && (
-                  <details>
-                    <summary className="dim small">Last result</summary>
-                    <p className="small automation-result">{a.last_result}</p>
-                  </details>
-                )}
-              </div>
-              <div className="skill-actions">
-                <label className="switch">
-                  <input type="checkbox" checked={a.enabled} disabled={busy}
-                    onChange={(e) => conn && act(() => setAutomationEnabled(conn, a.id, e.target.checked))} />
-                  <span>{a.enabled ? "On" : "Off"}</span>
-                </label>
-                <button className="ghost" disabled={busy || a.running} onClick={() => conn && act(() => runAutomation(conn, a.id), `Running “${a.name}” now.`)}>RUN NOW</button>
-                <button className="ghost" disabled={busy} onClick={() => { setNote(null); setDraft({ ...a }); }}>EDIT</button>
-                <button className="ghost" disabled={busy}
-                  onClick={() => conn && window.confirm(`Delete “${a.name}”?`) && act(() => deleteAutomation(conn, a.id))}>DELETE</button>
-              </div>
-            </li>
-          ))}
-        </ul>
+      {items === null ? (
+        <div className="skeleton-list" aria-busy="true">
+          <div className="skeleton-row" />
+          <div className="skeleton-row short" />
+        </div>
+      ) : (
+        <>
+          {!items.length && !draft && <p className="dim small">No automations yet.</p>}
+          {!!items.length && (
+            <ul className="skills">
+              {items.map((a) => (
+                <li key={a.id} className={a.enabled ? "" : "off"}>
+                  <div className="skill-main">
+                    <strong>{a.name}</strong>
+                    <span className="dim small">{a.schedule}{a.deliver.includes("speak") ? " · spoken" : ""}</span>
+                    <span className="dim small">
+                      {a.running ? "Running now…" : a.enabled ? `Next: ${when(a.next_run)}` : "Off"}
+                      {a.last_status && ` · Last: ${a.last_status}${a.last_run ? ` (${when(a.last_run)})` : ""}`}
+                    </span>
+                    {a.last_result && a.last_status !== "missed" && (
+                      <details>
+                        <summary className="dim small">Last result</summary>
+                        <p className="small automation-result">{a.last_result}</p>
+                      </details>
+                    )}
+                  </div>
+                  <div className="skill-actions">
+                    {confirmDelete === a.id ? (
+                      <div className="confirm">
+                        <span>Delete automation?</span>
+                        <button
+                          type="button"
+                          className="danger"
+                          disabled={busy}
+                          onClick={() => conn && act(() => deleteAutomation(conn, a.id)).then(() => setConfirmDelete(null))}
+                        >
+                          Delete
+                        </button>
+                        <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmDelete(null)}>Keep</button>
+                      </div>
+                    ) : (
+                      <>
+                        <label className="switch">
+                          <input type="checkbox" checked={a.enabled} disabled={busy}
+                            onChange={(e) => conn && act(() => setAutomationEnabled(conn, a.id, e.target.checked))} />
+                          <span>{a.enabled ? "On" : "Off"}</span>
+                        </label>
+                        <button type="button" className="ghost" disabled={busy || a.running} onClick={() => conn && act(() => runAutomation(conn, a.id), `Running “${a.name}” now.`)}>Run now</button>
+                        <button type="button" className="ghost" disabled={busy} onClick={() => { setNote(null); setDraft({ ...a }); }}>Edit</button>
+                        <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmDelete(a.id)}>Delete</button>
+                      </>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
       )}
       {note && <p className={note.tone}>{note.text}</p>}
     </section>

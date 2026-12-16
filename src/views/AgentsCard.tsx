@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { AgentView, deleteAgent, forgetAgent, getAgents, saveAgent, toggleAgent, wakeAgent } from "../api";
+import { PlusIcon } from "../components/Icons";
 import { t } from "../i18n";
 import type { Connection } from "../shell";
 
@@ -13,9 +14,11 @@ const when = (s: number | null) => (s ? new Date(s * 1000).toLocaleString(undefi
 
 /** Goals JARVIS keeps working on over days or weeks, each with a notebook it carries between wakes. */
 export default function AgentsCard({ conn }: { conn: Connection | null }) {
-  const [agents, setAgents] = useState<AgentView[]>([]);
+  const [agents, setAgents] = useState<AgentView[] | null>(null);
   const [draft, setDraft] = useState<typeof EMPTY & { id?: string }>(EMPTY);
   const [shown, setShown] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [confirmForget, setConfirmForget] = useState<string | null>(null);
   const [note, setNote] = useState<Note>(null);
   const [busy, setBusy] = useState(false);
   const fail = (e: unknown) => setNote({ tone: "bad", text: (e as Error).message });
@@ -55,28 +58,72 @@ export default function AgentsCard({ conn }: { conn: Connection | null }) {
         something to tell you. Each wake uses one AI request, and a step that needs your yes waits in the app.
       </p>
 
-      <ul className="skills">
-        {agents.map((a) => (
-          <li key={a.id}>
-            <div className="skill-main">
-              <span>{a.name}</span>
-              <span className="dim small">every {a.every_min} min · {t("last")}: {when(a.last_run)}{a.last_status ? ` · ${a.last_status}` : ""}</span>
-              {a.last_text && <span className="dim small">{a.last_text}</span>}
-              {shown === a.id && <span className="small notebook">{a.notebook || t("The notebook is empty.")}</span>}
-            </div>
-            <div className="row-actions">
-              <label className="switch">
-                <input type="checkbox" checked={a.enabled} disabled={busy} onChange={(e) => conn && act(() => toggleAgent(conn, a.id, e.target.checked), e.target.checked ? "On." : "Paused.")} />
-              </label>
-              <button className="ghost" disabled={busy || a.running} onClick={() => conn && act(() => wakeAgent(conn, a.id), "Woke it.")}>{a.running ? t("WORKING…") : t("WAKE")}</button>
-              <button className="ghost" onClick={() => setShown(shown === a.id ? "" : a.id)}>{t("NOTEBOOK")}</button>
-              <button className="ghost" onClick={() => setDraft({ id: a.id, name: a.name, goal: a.goal, every_min: a.every_min })}>{t("EDIT")}</button>
-              <button className="ghost" disabled={busy} onClick={() => conn && act(() => forgetAgent(conn, a.id), "It starts fresh next time.")}>{t("FORGET")}</button>
-              <button className="ghost" disabled={busy} onClick={() => conn && act(() => deleteAgent(conn, a.id), "Deleted.")}>{t("DELETE")}</button>
-            </div>
-          </li>
-        ))}
-      </ul>
+      {agents === null ? (
+        <div className="skeleton-list" aria-busy="true">
+          <div className="skeleton-row" />
+          <div className="skeleton-row short" />
+        </div>
+      ) : (
+        <ul className="skills">
+          {agents.map((a) => (
+            <li key={a.id} className={a.enabled ? "" : "off"}>
+              <div className="skill-main">
+                <span>{a.name}</span>
+                <span className="dim small">every {a.every_min} min · {t("last")}: {when(a.last_run)}{a.last_status ? ` · ${a.last_status}` : ""}</span>
+                {a.last_text && <span className="dim small">{a.last_text}</span>}
+                {shown === a.id && <span className="small notebook">{a.notebook || t("The notebook is empty.")}</span>}
+              </div>
+              <div className="row-actions">
+                {confirmDelete === a.id ? (
+                  <div className="confirm">
+                    <span>Delete agent?</span>
+                    <button
+                      type="button"
+                      className="danger"
+                      disabled={busy}
+                      onClick={() => conn && act(() => deleteAgent(conn, a.id), "Deleted.").then(() => setConfirmDelete(null))}
+                    >
+                      {t("Delete")}
+                    </button>
+                    <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmDelete(null)}>{t("Keep")}</button>
+                  </div>
+                ) : confirmForget === a.id ? (
+                  <div className="confirm">
+                    <span>Forget notebook?</span>
+                    <button
+                      type="button"
+                      className="danger"
+                      disabled={busy}
+                      onClick={() => conn && act(() => forgetAgent(conn, a.id), "It starts fresh next time.").then(() => setConfirmForget(null))}
+                    >
+                      Forget
+                    </button>
+                    <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmForget(null)}>{t("Keep")}</button>
+                  </div>
+                ) : (
+                  <>
+                    <label className="switch">
+                      <input
+                        type="checkbox"
+                        checked={a.enabled}
+                        disabled={busy}
+                        aria-label={`Enable ${a.name}`}
+                        onChange={(e) => conn && act(() => toggleAgent(conn, a.id, e.target.checked), e.target.checked ? "On." : "Paused.")}
+                      />
+                      <span>{a.enabled ? t("On") : t("Off")}</span>
+                    </label>
+                    <button type="button" className="ghost" disabled={busy || a.running} onClick={() => conn && act(() => wakeAgent(conn, a.id), "Woke it.")}>{a.running ? "Working…" : "Wake"}</button>
+                    <button type="button" className="ghost" onClick={() => setShown(shown === a.id ? "" : a.id)}>Notebook</button>
+                    <button type="button" className="ghost" onClick={() => setDraft({ id: a.id, name: a.name, goal: a.goal, every_min: a.every_min })}>{t("Edit")}</button>
+                    <button type="button" className="ghost" disabled={busy} onClick={() => { setConfirmDelete(null); setConfirmForget(a.id); }}>Forget</button>
+                    <button type="button" className="ghost" disabled={busy} onClick={() => { setConfirmForget(null); setConfirmDelete(a.id); }}>{t("Delete")}</button>
+                  </>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
 
       <h3>{draft.id ? t("Edit agent") : t("New agent")}</h3>
       <label>
@@ -93,12 +140,17 @@ export default function AgentsCard({ conn }: { conn: Connection | null }) {
       </label>
       {!draft.id && !draft.goal && (
         <div className="chips">
-          {EXAMPLES.map((x) => <button key={x.name} className="ghost" onClick={() => setDraft(x)}>+ {x.name}</button>)}
+          {EXAMPLES.map((x) => (
+            <button key={x.name} type="button" className="ghost icon-btn" onClick={() => setDraft(x)}>
+              <PlusIcon size={12} />
+              <span>{x.name}</span>
+            </button>
+          ))}
         </div>
       )}
       <div className="field-row">
-        <button disabled={busy || !draft.name.trim() || !draft.goal.trim()} onClick={save}>{t("SAVE")}</button>
-        {draft.id && <button className="ghost" onClick={() => setDraft(EMPTY)}>{t("CANCEL")}</button>}
+        <button type="button" disabled={busy || !draft.name.trim() || !draft.goal.trim()} onClick={save}>{t("Save")}</button>
+        {draft.id && <button type="button" className="ghost" onClick={() => setDraft(EMPTY)}>{t("Cancel")}</button>}
       </div>
       {note && <p className={note.tone}>{note.text}</p>}
     </section>

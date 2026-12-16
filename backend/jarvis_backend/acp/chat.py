@@ -89,6 +89,7 @@ async def kiro_chat(
     on_tool_track: Any | None = None,
     on_tool_complete: Any | None = None,
     on_client: Any | None = None,
+    kiro_model: str | None = None,
 ) -> str:
     """Run one Kiro ACP conversation turn.
 
@@ -224,6 +225,11 @@ async def kiro_chat(
         if cancel_event is not None and cancel_event.is_set():
             return ""
         await client.new_session()
+        selected_model = (kiro_model or (svc.settings.get("kiro_model") if hasattr(svc, "settings") else None) or "auto").strip() or "auto"
+        if hasattr(client, "set_model"):
+            cur_model = getattr(client, "current_model", "")
+            if selected_model != "auto" or (cur_model and cur_model != "auto"):
+                await client.set_model(selected_model)
 
         prompt_text = _format_kiro_prompt(system, history, text)
         images = [image_bytes] if image_bytes else None

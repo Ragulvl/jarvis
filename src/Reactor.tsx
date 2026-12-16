@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef } from "react";
 import type { Activity } from "./fx/activity";
 import { ACTIVE_FRAME_MS, QUIET_FRAME_MS, frameDue } from "./fx/pacer";
+import { useTheme } from "./theme";
 
 const COILS = 10;
 const TICKS = 60;
@@ -60,6 +61,66 @@ const Reactor = memo(function Reactor({
   const core = useRef<SVGGElement>(null);
   const activityRef = useRef(activity);
   activityRef.current = activity;
+  const lightTheme = useTheme() === "light";
+  const pal = lightTheme
+    ? {
+        hotCenter: "#eef4ff",
+        hotMid: "#b8d0ff",
+        metal: ["#b6c5d6", "#dee7f0", "#c9d5e3", "#d4dfeb"],
+        metal2: ["#ccd8e6", "#eef3f8", "#bfcdda"],
+        copper: ["#7c5d43", "#a57b56", "#be9168", "#7c5d43"],
+        outerRim: "#7d92a8",
+        innerRim: "#8da1b5",
+        tick: "#5a728a",
+        notchFill: "#dce5ef",
+        notchStroke: "#97abc0",
+        screwStroke: "#5e748b",
+        screwCross: "#43566b",
+        bedOuter: "#a6b8ca",
+        bedFill: "#dce5ef",
+        bedInner: "#899db2",
+        strutStroke: "#90a4b8",
+        strutCenter: "#e4ecf4",
+        hubFill: "#edf2f8",
+        hubStroke: "#98acc0",
+        ringLight: "#1d5bf0",
+        nodeFill: "#eef3f8",
+        nodeCore: "#1d5bf0",
+        glassHighlight: "#1d5bf0",
+        glassStop: "#b8d0ff",
+        glassOpacity: 0.28,
+        sparkWhite: "#1d5bf0",
+        coreDot: "#dce8ff",
+      }
+    : {
+        hotCenter: "#ffffff",
+        hotMid: "#e6fbff",
+        metal: ["#4a5d69", "#1a2731", "#33444f", "#141f27"],
+        metal2: ["#2c3b45", "#0d161c", "#26343e"],
+        copper: ["#3d2a1c", "#8a5d3a", "#b07a4d", "#3d2a1c"],
+        outerRim: "#6d8592",
+        innerRim: "#000",
+        tick: "#93abb8",
+        notchFill: "#05090c",
+        notchStroke: "#3a4b56",
+        screwStroke: "#8aa3b0",
+        screwCross: "#0b1217",
+        bedOuter: "#2a3944",
+        bedFill: "#0a141a",
+        bedInner: "#1e2c35",
+        strutStroke: "#3c4e59",
+        strutCenter: "#0c151b",
+        hubFill: "#071118",
+        hubStroke: "#24333d",
+        ringLight: "#dff8ff",
+        nodeFill: "#06121a",
+        nodeCore: "#e8fbff",
+        glassHighlight: "#ffffff",
+        glassStop: "#ffffff",
+        glassOpacity: 0.55,
+        sparkWhite: "#ffffff",
+        coreDot: "#ffffff",
+      };
 
   useEffect(() => {
     const reduced = reducedEffects || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -75,7 +136,7 @@ const Reactor = memo(function Reactor({
       if (scan.current) scan.current.style.opacity = "0";
       if (core.current) {
         core.current.removeAttribute("transform");
-        core.current.style.opacity = "0.92";
+        core.current.style.opacity = activityRef.current === "offline" ? "0.35" : "0.92";
       }
       return;
     }
@@ -253,6 +314,13 @@ const Reactor = memo(function Reactor({
     };
   }, [reducedEffects]);
 
+  useEffect(() => {
+    const reduced = reducedEffects || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced && core.current) {
+      core.current.style.opacity = activity === "offline" ? "0.35" : "0.92";
+    }
+  }, [activity, reducedEffects]);
+
   const coil = (i: number, lit: boolean) => (
     <g key={i} transform={`rotate(${(i * 360) / COILS} 200 200)`}>
       <rect x="183" y="42" width="34" height="56" rx="5" className={lit ? "coil-lit" : "coil"} />
@@ -282,8 +350,8 @@ const Reactor = memo(function Reactor({
             <stop offset="100%" stopColor="var(--core)" stopOpacity="0" />
           </radialGradient>
           <radialGradient id="hot" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor="#ffffff" />
-            <stop offset="35%" stopColor="#e6fbff" />
+            <stop offset="0%" stopColor={pal.hotCenter} />
+            <stop offset="35%" stopColor={pal.hotMid} />
             <stop offset="68%" stopColor="var(--core)" stopOpacity="0.55" />
             <stop offset="100%" stopColor="var(--core)" stopOpacity="0" />
           </radialGradient>
@@ -293,29 +361,29 @@ const Reactor = memo(function Reactor({
             <stop offset="100%" stopColor="var(--core)" stopOpacity="0" />
           </radialGradient>
           <radialGradient id="glass" cx="38%" cy="32%" r="70%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.55" />
-            <stop offset="30%" stopColor="#ffffff" stopOpacity="0.08" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
+            <stop offset="0%" stopColor={pal.glassStop} stopOpacity={pal.glassOpacity} />
+            <stop offset="30%" stopColor={pal.glassStop} stopOpacity="0.08" />
+            <stop offset="100%" stopColor={pal.glassStop} stopOpacity="0" />
           </radialGradient>
           <linearGradient id="metal" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="#4a5d69" />
-            <stop offset="30%" stopColor="#1a2731" />
-            <stop offset="55%" stopColor="#33444f" />
-            <stop offset="100%" stopColor="#141f27" />
+            <stop offset="0%" stopColor={pal.metal[0]} />
+            <stop offset="30%" stopColor={pal.metal[1]} />
+            <stop offset="55%" stopColor={pal.metal[2]} />
+            <stop offset="100%" stopColor={pal.metal[3]} />
           </linearGradient>
           <linearGradient id="metal2" x1="1" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#2c3b45" />
-            <stop offset="50%" stopColor="#0d161c" />
-            <stop offset="100%" stopColor="#26343e" />
+            <stop offset="0%" stopColor={pal.metal2[0]} />
+            <stop offset="50%" stopColor={pal.metal2[1]} />
+            <stop offset="100%" stopColor={pal.metal2[2]} />
           </linearGradient>
           <linearGradient id="copper" x1="0" y1="0" x2="1" y2="0">
-            <stop offset="0%" stopColor="#3d2a1c" />
-            <stop offset="35%" stopColor="#8a5d3a" />
-            <stop offset="55%" stopColor="#b07a4d" />
-            <stop offset="100%" stopColor="#3d2a1c" />
+            <stop offset="0%" stopColor={pal.copper[0]} />
+            <stop offset="35%" stopColor={pal.copper[1]} />
+            <stop offset="55%" stopColor={pal.copper[2]} />
+            <stop offset="100%" stopColor={pal.copper[3]} />
           </linearGradient>
           <radialGradient id="sweep" cx="50%" cy="0%" r="100%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.88" />
+            <stop offset="0%" stopColor={pal.sparkWhite} stopOpacity="0.88" />
             <stop offset="100%" stopColor="var(--core)" stopOpacity="0" />
           </radialGradient>
           <pattern id="hex" width="8" height="13.856" patternUnits="userSpaceOnUse" patternTransform="translate(200 200)">
@@ -330,15 +398,15 @@ const Reactor = memo(function Reactor({
 
         {/* bevelled metal housing, notches, bezel glow rings, screws, struts */}
         <circle cx="200" cy="200" r="182" fill="none" stroke="url(#metal)" strokeWidth="20" />
-        <circle cx="200" cy="200" r="191.5" fill="none" stroke="#6d8592" strokeWidth="0.8" opacity="0.6" />
-        <circle cx="200" cy="200" r="172.5" fill="none" stroke="#000" strokeWidth="1.2" opacity="0.7" />
-        <g stroke="#93abb8" opacity="0.28">
+        <circle cx="200" cy="200" r="191.5" fill="none" stroke={pal.outerRim} strokeWidth="0.8" opacity="0.6" />
+        <circle cx="200" cy="200" r="172.5" fill="none" stroke={pal.innerRim} strokeWidth="1.2" opacity="0.7" />
+        <g stroke={pal.tick} opacity="0.28">
           {range(120).map((i) => (
             <line key={i} x1="200" x2="200" y1="20" y2={i % 10 === 0 ? 27 : 23} strokeWidth="0.6" transform={`rotate(${i * 3} 200 200)`} />
           ))}
         </g>
         {range(24).map((i) => (
-          <rect key={i} x="198" y="29" width="4" height="8" rx="1" fill="#05090c" stroke="#3a4b56" strokeWidth="0.5" transform={`rotate(${i * 15 + 7.5} 200 200)`} />
+          <rect key={i} x="198" y="29" width="4" height="8" rx="1" fill={pal.notchFill} stroke={pal.notchStroke} strokeWidth="0.5" transform={`rotate(${i * 15 + 7.5} 200 200)`} />
         ))}
         <g fill="none" stroke="var(--core)">
           <circle cx="200" cy="200" r="195" strokeWidth="3.5" opacity="0.16" />
@@ -347,28 +415,28 @@ const Reactor = memo(function Reactor({
         </g>
         {range(12).map((i) => (
           <g key={i} transform={`rotate(${i * 30 + 15} 200 200)`}>
-            <circle cx="200" cy="15.5" r="3.6" fill="url(#metal2)" stroke="#8aa3b0" strokeWidth="0.6" />
-            <path d="M197.6 15.5 H202.4 M200 13.1 V17.9" stroke="#0b1217" strokeWidth="0.9" transform={`rotate(${i * 17} 200 15.5)`} />
+            <circle cx="200" cy="15.5" r="3.6" fill="url(#metal2)" stroke={pal.screwStroke} strokeWidth="0.6" />
+            <path d="M197.6 15.5 H202.4 M200 13.1 V17.9" stroke={pal.screwCross} strokeWidth="0.9" transform={`rotate(${i * 17} 200 15.5)`} />
           </g>
         ))}
 
         {/* coil bed & struts */}
-        <circle cx="200" cy="200" r="166" fill="none" stroke="#2a3944" strokeWidth="1.5" />
-        <circle cx="200" cy="200" r="135" fill="none" stroke="#0a141a" strokeWidth="62" opacity="0.8" />
-        <g stroke="#1e2c35" strokeWidth="0.8">
+        <circle cx="200" cy="200" r="166" fill="none" stroke={pal.bedOuter} strokeWidth="1.5" />
+        <circle cx="200" cy="200" r="135" fill="none" stroke={pal.bedFill} strokeWidth="62" opacity="0.8" />
+        <g stroke={pal.bedInner} strokeWidth="0.8">
           {range(40).map((i) => (
             <line key={i} x1="200" x2="200" y1="36" y2="96" transform={`rotate(${i * 9 + 4.5} 200 200)`} />
           ))}
         </g>
         {range(COILS).map((i) => (
           <g key={i} transform={`rotate(${(i * 360) / COILS + 18} 200 200)`}>
-            <path d="M193 40 L207 40 L204 100 L196 100 Z" fill="url(#metal2)" stroke="#3c4e59" strokeWidth="0.6" />
-            <circle cx="200" cy="50" r="2" fill="#0c151b" stroke="#6f8794" strokeWidth="0.6" />
-            <circle cx="200" cy="90" r="1.6" fill="#0c151b" stroke="#6f8794" strokeWidth="0.6" />
+            <path d="M193 40 L207 40 L204 100 L196 100 Z" fill="url(#metal2)" stroke={pal.strutStroke} strokeWidth="0.6" />
+            <circle cx="200" cy="50" r="2" fill={pal.strutCenter} stroke={pal.outerRim} strokeWidth="0.6" />
+            <circle cx="200" cy="90" r="1.6" fill={pal.strutCenter} stroke={pal.outerRim} strokeWidth="0.6" />
             <line x1="200" x2="200" y1="56" y2="84" stroke="var(--core)" strokeWidth="0.8" opacity="0.5" />
           </g>
         ))}
-        <circle cx="200" cy="200" r="104" fill="#071118" stroke="#24333d" strokeWidth="2" />
+        <circle cx="200" cy="200" r="104" fill={pal.hubFill} stroke={pal.hubStroke} strokeWidth="2" />
 
         {/* stationary instrument ticks & unlit copper coils */}
         <g>
@@ -398,25 +466,25 @@ const Reactor = memo(function Reactor({
         <g fill="none">
           <circle cx="200" cy="200" r="98" stroke="var(--core)" strokeWidth="11" opacity="0.14" />
           <circle cx="200" cy="200" r="98" stroke="var(--core)" strokeWidth="5" opacity="0.92" />
-          <circle cx="200" cy="200" r="90" stroke="#dff8ff" strokeWidth="1.2" opacity="0.85" />
+          <circle cx="200" cy="200" r="90" stroke={pal.ringLight} strokeWidth="1.2" opacity="0.85" />
           <circle cx="200" cy="200" r="78" stroke="var(--core)" strokeWidth="0.8" opacity="0.6" />
           <polygon points={triangle(74)} stroke="var(--core)" strokeWidth="14" strokeLinejoin="round" opacity="0.16" />
           <polygon points={triangle(74)} stroke="var(--core)" strokeWidth="7" strokeLinejoin="round" fill="color-mix(in srgb, var(--core) 14%, transparent)" />
-          <polygon points={triangle(60)} stroke="#e8fbff" strokeWidth="1.6" strokeLinejoin="round" opacity="0.9" />
+          <polygon points={triangle(60)} stroke={pal.nodeCore} strokeWidth="1.6" strokeLinejoin="round" opacity="0.9" />
           <polygon points={triangle(48)} stroke="var(--core)" strokeWidth="0.8" strokeLinejoin="round" opacity="0.6" strokeDasharray="3 3" />
         </g>
         {[180, 300, 60].map((deg) => {
           const [x, y] = pt(74, deg).split(" ");
           return (
             <g key={deg}>
-              <circle cx={x} cy={y} r="5.5" fill="#06121a" stroke="var(--core)" strokeWidth="1.4" />
-              <circle cx={x} cy={y} r="2" fill="#e8fbff" />
+              <circle cx={x} cy={y} r="5.5" fill={pal.nodeFill} stroke="var(--core)" strokeWidth="1.4" />
+              <circle cx={x} cy={y} r="2" fill={pal.nodeCore} />
             </g>
           );
         })}
 
         {/* stationary optical lens spokes & glass dome */}
-        <g stroke="#e8fbff" fill="none" opacity="0.72">
+        <g stroke={pal.nodeCore} fill="none" opacity="0.72">
           <circle cx="200" cy="200" r="32" strokeWidth="1.1" />
           <circle cx="200" cy="200" r="36" strokeWidth="0.6" strokeDasharray="2 3" />
           {range(8).map((i) => (
@@ -427,7 +495,7 @@ const Reactor = memo(function Reactor({
           <path key={i} d={sector(26, 31, 34, i * 60 + 8)} fill="var(--core)" opacity="0.45" />
         ))}
         <circle cx="200" cy="200" r="100" fill="url(#glass)" opacity="0.35" />
-        <path d={arc(150, 300, 70)} fill="none" stroke="#ffffff" strokeWidth="2" opacity="0.12" strokeLinecap="round" />
+        <path d={arc(150, 300, 70)} fill="none" stroke={pal.glassHighlight} strokeWidth="2" opacity="0.12" strokeLinecap="round" />
 
         <g ref={waves} />
       </svg>
@@ -477,7 +545,7 @@ const Reactor = memo(function Reactor({
           ))}
         </g>
         <g ref={inner}>
-          <circle cx="200" cy="200" r="84" fill="none" stroke="#dff8ff" strokeWidth="1.6" strokeDasharray="10 4 2 4" opacity="0.58" />
+          <circle cx="200" cy="200" r="84" fill="none" stroke={pal.ringLight} strokeWidth="1.6" strokeDasharray="10 4 2 4" opacity="0.58" />
           {[0, 120, 240].map((deg) => (
             <path key={deg} d={sector(80, 88, 18, deg)} fill="var(--core)" opacity="0.62" />
           ))}
@@ -494,14 +562,14 @@ const Reactor = memo(function Reactor({
         </g>
         <g ref={scan} style={{ opacity: 0 }}>
           <path d={sector(104, 166, 26)} fill="url(#sweep)" opacity="0.55" />
-          <path d={arc(170, 0, 26)} fill="none" stroke="#e8fbff" strokeWidth="1.6" strokeLinecap="round" />
+          <path d={arc(170, 0, 26)} fill="none" stroke={pal.nodeCore} strokeWidth="1.6" strokeLinecap="round" />
         </g>
         <g ref={think} style={{ opacity: 0 }} fill="none" strokeLinecap="round">
           {[0, 120, 240].map((deg, i) => (
             <g key={deg} transform={`rotate(${deg} 200 200)`}>
               <path d={arc(64 + i * 7, 0, 70)} stroke="var(--core)" strokeWidth="3" opacity="0.28" />
               <path d={arc(64 + i * 7, 40, 30)} stroke="var(--core)" strokeWidth="3" opacity="0.65" />
-              <path d={arc(64 + i * 7, 62, 8)} stroke="#ffffff" strokeWidth="3.4" />
+              <path d={arc(64 + i * 7, 62, 8)} stroke={pal.sparkWhite} strokeWidth="3.4" />
             </g>
           ))}
         </g>
@@ -520,7 +588,7 @@ const Reactor = memo(function Reactor({
           <circle cx="200" cy="200" r="56" fill="url(#coreGlow)" opacity="0.85" />
           <circle cx="200" cy="200" r="38" fill="url(#hot)" opacity="0.92" />
           <circle cx="200" cy="200" r="20" fill="url(#hot)" />
-          <circle cx="200" cy="200" r="8.5" fill="#ffffff" />
+          <circle cx="200" cy="200" r="8.5" fill={pal.coreDot} />
         </g>
       </svg>
     </div>

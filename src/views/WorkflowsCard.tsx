@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { WorkflowStep, WorkflowView, deleteWorkflow, getWorkflows, runWorkflow, saveWorkflow } from "../api";
+import GlassSelect from "../components/GlassSelect";
+import { ArrowDownIcon, ArrowUpIcon, CloseIcon, PlusIcon } from "../components/Icons";
 import { t } from "../i18n";
 import type { Connection } from "../shell";
 
@@ -26,19 +28,28 @@ function Target({ value, steps, self, label, onChange }: { value?: string; steps
   return (
     <label className="step-target">
       <span>{label}</span>
-      <select value={value ?? ""} onChange={(e) => onChange(e.target.value)}>
-        <option value="">{t("next step")}</option>
-        <option value="end">{t("finish")}</option>
-        {steps.map((s, i) => <option key={s.id} value={s.id}>{s.id === self ? `${i + 1} (${t("this one again")})` : `${t("step")} ${i + 1}`}</option>)}
-      </select>
+      <GlassSelect
+        ariaLabel={label}
+        value={value ?? ""}
+        options={[
+          { value: "", label: t("next step") },
+          { value: "end", label: t("finish") },
+          ...steps.map((s, i) => ({
+            value: s.id,
+            label: s.id === self ? `${i + 1} (${t("this one again")})` : `${t("step")} ${i + 1}`,
+          })),
+        ]}
+        onChange={onChange}
+      />
     </label>
   );
 }
 
 /** Fixed steps and branches, for jobs where the order matters. */
 export default function WorkflowsCard({ conn }: { conn: Connection | null }) {
-  const [flows, setFlows] = useState<WorkflowView[]>([]);
+  const [flows, setFlows] = useState<WorkflowView[] | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [note, setNote] = useState<Note>(null);
   const [busy, setBusy] = useState(false);
   const fail = (e: unknown) => setNote({ tone: "bad", text: (e as Error).message });
@@ -84,22 +95,46 @@ export default function WorkflowsCard({ conn }: { conn: Connection | null }) {
         one from an automation.
       </p>
 
-      <ul className="skills">
-        {flows.map((w) => (
-          <li key={w.id}>
-            <div className="skill-main">
-              <span>{w.name}</span>
-              <span className="dim small">{w.steps.length} {t("steps")}{w.last_status ? ` · ${w.last_status}` : ""}</span>
-              {!!w.last_trail.length && <span className="dim small">{w.last_trail.map((x) => `${x.id}: ${x.result.slice(0, 60)}`).join(" → ")}</span>}
-            </div>
-            <div className="row-actions">
-              <button className="ghost" disabled={busy || w.running} onClick={() => conn && act(() => runWorkflow(conn, w.id), `${w.name} finished.`)}>{w.running ? t("WORKING…") : t("RUN")}</button>
-              <button className="ghost" onClick={() => setDraft({ id: w.id, name: w.name, steps: w.steps })}>{t("EDIT")}</button>
-              <button className="ghost" disabled={busy} onClick={() => conn && act(() => deleteWorkflow(conn, w.id), "Deleted.")}>{t("DELETE")}</button>
-            </div>
-          </li>
-        ))}
-      </ul>
+      {flows === null ? (
+        <div className="skeleton-list" aria-busy="true">
+          <div className="skeleton-row" />
+          <div className="skeleton-row short" />
+        </div>
+      ) : (
+        <ul className="skills">
+          {flows.map((w) => (
+            <li key={w.id}>
+              <div className="skill-main">
+                <span>{w.name}</span>
+                <span className="dim small">{w.steps.length} {t("steps")}{w.last_status ? ` · ${w.last_status}` : ""}</span>
+                {!!w.last_trail.length && <span className="dim small">{w.last_trail.map((x) => `${x.id}: ${x.result.slice(0, 60)}`).join(" → ")}</span>}
+              </div>
+              <div className="row-actions">
+                {confirmDelete === w.id ? (
+                  <div className="confirm">
+                    <span>Delete workflow?</span>
+                    <button
+                      type="button"
+                      className="danger"
+                      disabled={busy}
+                      onClick={() => conn && act(() => deleteWorkflow(conn, w.id), "Deleted.").then(() => setConfirmDelete(null))}
+                    >
+                      {t("Delete")}
+                    </button>
+                    <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmDelete(null)}>{t("Keep")}</button>
+                  </div>
+                ) : (
+                  <>
+                    <button type="button" className="ghost" disabled={busy || w.running} onClick={() => conn && act(() => runWorkflow(conn, w.id), `${w.name} finished.`)}>{w.running ? "Working…" : "Run"}</button>
+                    <button type="button" className="ghost" onClick={() => setDraft({ id: w.id, name: w.name, steps: w.steps })}>{t("Edit")}</button>
+                    <button type="button" className="ghost" disabled={busy} onClick={() => setConfirmDelete(w.id)}>{t("Delete")}</button>
+                  </>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
 
       <h3>{draft.id ? t("Edit workflow") : t("New workflow")}</h3>
       <label>
@@ -116,13 +151,13 @@ export default function WorkflowsCard({ conn }: { conn: Connection | null }) {
                 <span className="flow-no">{i + 1}</span>
                 <div className="chips">
                   {KINDS.map((k) => (
-                    <button key={k.id} className={s.kind === k.id ? "on" : ""} onClick={() => change(i, { kind: k.id, ...(k.id === "wait" && !s.seconds ? { seconds: 60 } : {}) })}>{t(k.label)}</button>
+                    <button key={k.id} type="button" className={s.kind === k.id ? "on" : ""} onClick={() => change(i, { kind: k.id, ...(k.id === "wait" && !s.seconds ? { seconds: 60 } : {}) })}>{t(k.label)}</button>
                   ))}
                 </div>
                 <div className="row-actions">
-                  <button className="ghost" aria-label={t("Move up")} disabled={i === 0} onClick={() => move(i, -1)}>↑</button>
-                  <button className="ghost" aria-label={t("Move down")} disabled={i === draft.steps.length - 1} onClick={() => move(i, 1)}>↓</button>
-                  <button className="ghost" aria-label={t("Remove step")} disabled={draft.steps.length === 1} onClick={() => remove(s.id)}>×</button>
+                  <button type="button" className="ghost" aria-label={t("Move up")} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUpIcon size={13} /></button>
+                  <button type="button" className="ghost" aria-label={t("Move down")} disabled={i === draft.steps.length - 1} onClick={() => move(i, 1)}><ArrowDownIcon size={13} /></button>
+                  <button type="button" className="ghost" aria-label={t("Remove step")} disabled={draft.steps.length === 1} onClick={() => remove(s.id)}><CloseIcon size={13} /></button>
                 </div>
               </div>
               {kind.hint && <textarea rows={2} maxLength={4000} value={s.text} placeholder={t(kind.hint)} onChange={(e) => change(i, { text: e.target.value })} />}
@@ -147,9 +182,12 @@ export default function WorkflowsCard({ conn }: { conn: Connection | null }) {
         })}
       </ol>
       <div className="field-row">
-        <button className="ghost" onClick={() => setDraft({ ...draft, steps: [...draft.steps, newStep(freeId(draft.steps))] })}>+ {t("ADD STEP")}</button>
-        <button disabled={busy || !draft.name.trim()} onClick={() => conn && act(async () => { await saveWorkflow(conn, draft, draft.id); setDraft(EMPTY()); }, "Saved.")}>{t("SAVE")}</button>
-        {draft.id && <button className="ghost" onClick={() => setDraft(EMPTY())}>{t("CANCEL")}</button>}
+        <button type="button" className="ghost icon-btn" onClick={() => setDraft({ ...draft, steps: [...draft.steps, newStep(freeId(draft.steps))] })}>
+          <PlusIcon size={13} />
+          <span>Add step</span>
+        </button>
+        <button type="button" disabled={busy || !draft.name.trim()} onClick={() => conn && act(async () => { await saveWorkflow(conn, draft, draft.id); setDraft(EMPTY()); }, "Saved.")}>{t("Save")}</button>
+        {draft.id && <button type="button" className="ghost" onClick={() => setDraft(EMPTY())}>{t("Cancel")}</button>}
       </div>
       {note && <p className={note.tone}>{note.text}</p>}
     </section>

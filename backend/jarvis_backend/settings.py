@@ -118,6 +118,11 @@ DEFAULTS: dict[str, Any] = {
     "a2a_server": False,  # other agents on this PC may ask JARVIS for things (a2a.py)
     "provider": "gemini",
     "embed_provider": "",  # optional override ('gemini', 'openai', ...) when active provider lacks embeddings (e.g. 'kiro')
+    "smart_routing": True,  # Auto: Gemini + Kiro dual-provider workload routing
+    "coding_provider": "kiro",
+    "general_provider": "gemini",
+    "gemini_free_tier_only": True,  # list/auto-pick working Free-Tier Gemini models unless billing is enabled
+    "kiro_model": "auto",  # Kiro ACP coding model ('auto' or specific model ID from kiro-cli)
     "provider_config": {},
     "secrets": {},
     "key_binding": {},  # provider -> {url: the base URL its key was entered for, at: when}
@@ -125,7 +130,8 @@ DEFAULTS: dict[str, Any] = {
 PROFILE_FIELDS = ("user_name", "address", "proactive_alerts", "voice_enabled", "voice_mode", "voice_barge_in", "barge_in_mode",
                   "live_idle_timeout_s", "wake_word_enabled", "wake_word_threshold", "audio_input_device", "audio_output_device", "startup_briefing",
                   "full_control", "autonomy_level", "permissions", "presence_greetings", "followups", "onboarded", "instructions",
-                  "language", "embed_provider", "calendars", "calendar_outlook", "gmail_address", "smtp_host", "smtp_port",
+                  "language", "embed_provider", "smart_routing", "coding_provider", "general_provider",
+                  "gemini_free_tier_only", "kiro_model", "calendars", "calendar_outlook", "gmail_address", "smtp_host", "smtp_port",
                   "imap_host", "imap_port", "heartbeat", "sync", "apps", "a2a_server", "theme", "reduced_effects",
                   "close_to_tray", "minimize_to_tray", "start_minimized")
 PROVIDER_FIELDS = ("chat_model", "embed_model", "base_url")
@@ -217,8 +223,16 @@ class SettingsStore:
                 return normalize_live_idle_timeout_s(val)
             if key == "wake_word_threshold":
                 return normalize_wake_word_threshold(val)
-            if key in ("close_to_tray", "minimize_to_tray", "start_minimized", "wake_word_enabled"):
+            if key in ("close_to_tray", "minimize_to_tray", "start_minimized", "wake_word_enabled", "smart_routing", "gemini_free_tier_only"):
                 return bool(val)
+            if key == "kiro_model":
+                return str(val or "auto").strip() or "auto"
+            if key == "coding_provider":
+                pid = str(val or "").strip().lower()
+                return pid if pid in PRESETS else "kiro"
+            if key == "general_provider":
+                pid = str(val or "").strip().lower()
+                return pid if pid in PRESETS else "gemini"
             if key == "barge_in_mode":
                 barge_bool = bool(self._data.get("voice_barge_in", True))
                 if val is None or str(val).strip().lower() not in BARGE_IN_MODES:
@@ -252,8 +266,16 @@ class SettingsStore:
                         self._data[k] = normalize_live_idle_timeout_s(v)
                     elif k == "wake_word_threshold":
                         self._data[k] = normalize_wake_word_threshold(v)
-                    elif k in ("close_to_tray", "minimize_to_tray", "start_minimized", "wake_word_enabled"):
+                    elif k in ("close_to_tray", "minimize_to_tray", "start_minimized", "wake_word_enabled", "smart_routing", "gemini_free_tier_only"):
                         self._data[k] = bool(v)
+                    elif k == "kiro_model":
+                        self._data[k] = str(v or "auto").strip() or "auto"
+                    elif k == "coding_provider":
+                        cp = str(v or "").strip().lower()
+                        self._data[k] = cp if cp in PRESETS else "kiro"
+                    elif k == "general_provider":
+                        gp = str(v or "").strip().lower()
+                        self._data[k] = gp if gp in PRESETS else "gemini"
                     else:
                         self._data[k] = v
             self._save()
@@ -411,8 +433,13 @@ class SettingsStore:
         profile["embed_provider"] = normalize_embed_provider(profile.get("embed_provider"))
         profile["live_idle_timeout_s"] = normalize_live_idle_timeout_s(profile.get("live_idle_timeout_s"))
         profile["wake_word_threshold"] = normalize_wake_word_threshold(profile.get("wake_word_threshold"))
-        for tray_key in ("close_to_tray", "minimize_to_tray", "start_minimized", "wake_word_enabled"):
-            profile[tray_key] = bool(profile.get(tray_key, False))
+        for tray_key in ("close_to_tray", "minimize_to_tray", "start_minimized", "wake_word_enabled", "smart_routing", "gemini_free_tier_only"):
+            profile[tray_key] = bool(profile.get(tray_key, DEFAULTS.get(tray_key, False)))
+        profile["kiro_model"] = str(profile.get("kiro_model") or "auto").strip() or "auto"
+        cp = str(profile.get("coding_provider") or "kiro").strip().lower()
+        profile["coding_provider"] = cp if cp in PRESETS else "kiro"
+        gp = str(profile.get("general_provider") or "gemini").strip().lower()
+        profile["general_provider"] = gp if gp in PRESETS else "gemini"
         raw_barge = profile.get("voice_barge_in", True)
         if profile.get("barge_in_mode") in BARGE_IN_MODES:
             mode = str(profile["barge_in_mode"])

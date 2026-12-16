@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CatalogPlugin, InstalledPlugin, PluginPreview, PluginSource, exportSkills, getCatalog, getPlugins, installPlugin, previewPlugin, removePlugin,
 } from "../api";
+import { UploadIcon } from "../components/Icons";
 import { t } from "../i18n";
 import type { Connection } from "../shell";
 
@@ -10,13 +11,16 @@ const CATALOG_REPO = "https://github.com/Spidey007-Arch/jarvis/tree/main/communi
 
 /** Plugins: bundles of skills and connectors, from the community catalog or a file, shown in full before anything is added. */
 export default function PluginsCard({ conn }: { conn: Connection | null }) {
-  const [installed, setInstalled] = useState<InstalledPlugin[]>([]);
+  const [installed, setInstalled] = useState<InstalledPlugin[] | null>(null);
   const [catalog, setCatalog] = useState<CatalogPlugin[] | null>(null);
   const [catalogError, setCatalogError] = useState("");
   const [preview, setPreview] = useState<{ p: PluginPreview; source: PluginSource } | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [fileText, setFileText] = useState("");
+  const [fileName, setFileName] = useState("");
   const [note, setNote] = useState<Note>(null);
   const [busy, setBusy] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
   const fail = (e: unknown) => setNote({ tone: "bad", text: (e as Error).message });
 
   const load = useCallback(async () => {
@@ -46,7 +50,11 @@ export default function PluginsCard({ conn }: { conn: Connection | null }) {
   const view = (source: PluginSource) =>
     conn && act(async () => setPreview({ p: await previewPlugin(conn, source), source }), "");
 
-  const readFile = (f: File | undefined) => f && f.text().then(setFileText).catch(fail);
+  const readFile = (f: File | undefined) => {
+    if (!f) return;
+    setFileName(f.name);
+    f.text().then(setFileText).catch(fail);
+  };
 
   return (
     <>
@@ -96,11 +104,11 @@ export default function PluginsCard({ conn }: { conn: Connection | null }) {
           {!!preview.p.clashes.length && <p className="bad small">Already there: {preview.p.clashes.join(", ")}. Rename or remove those first.</p>}
           <div className="field-row">
             <button disabled={busy || !!preview.p.clashes.length}
-              onClick={() => conn && act(async () => { await installPlugin(conn, preview.source); setPreview(null); setFileText(""); },
+              onClick={() => conn && act(async () => { await installPlugin(conn, preview.source); setPreview(null); setFileText(""); setFileName(""); },
                 `Installed ${preview.p.name}.${preview.p.commands.length ? " Turn its connectors on in Connectors when you're ready." : ""}`)}>
-              {preview.p.installed ? t("UPDATE") : t("INSTALL")}
+              {preview.p.installed ? "Update" : "Install"}
             </button>
-            <button className="ghost" disabled={busy} onClick={() => setPreview(null)}>{t("CANCEL")}</button>
+            <button className="ghost" disabled={busy} onClick={() => setPreview(null)}>{t("Cancel")}</button>
           </div>
         </section>
       )}
@@ -108,35 +116,63 @@ export default function PluginsCard({ conn }: { conn: Connection | null }) {
       <section className="card">
         <h2>{t("Installed")}</h2>
         <p className="dim small">A plugin bundles skills and connectors that someone made and shared. Removing one removes everything it added.</p>
-        {!installed.length && <p className="dim small">No plugins yet.</p>}
-        <ul className="skills">
-          {installed.map((p) => (
-            <li key={p.id}>
-              <div className="skill-main">
-                <strong>{p.name}</strong>
-                <span className="dim small">
-                  {[p.skills.length && `${p.skills.length} skill${p.skills.length === 1 ? "" : "s"}`,
-                    p.connectors.length && `connectors: ${p.connectors.join(", ")}`, p.author].filter(Boolean).join(" · ")}
-                </span>
-              </div>
-              <div className="skill-actions">
-                <button className="ghost" disabled={busy}
-                  onClick={() => conn && window.confirm(`Remove ${p.name} and everything it added?`) && act(() => removePlugin(conn, p.id), `Removed ${p.name}.`)}>
-                  {t("REMOVE")}
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
+        {installed === null ? (
+          <div className="skeleton-list" aria-busy="true">
+            <div className="skeleton-row" />
+            <div className="skeleton-row short" />
+          </div>
+        ) : (
+          <>
+            {!installed.length && <p className="dim small">No plugins yet.</p>}
+            <ul className="skills">
+              {installed.map((p) => (
+                <li key={p.id}>
+                  <div className="skill-main">
+                    <strong>{p.name}</strong>
+                    <span className="dim small">
+                      {[p.skills.length && `${p.skills.length} skill${p.skills.length === 1 ? "" : "s"}`,
+                        p.connectors.length && `connectors: ${p.connectors.join(", ")}`, p.author].filter(Boolean).join(" · ")}
+                    </span>
+                  </div>
+                  <div className="skill-actions">
+                    {confirmRemove === p.id ? (
+                      <div className="confirm">
+                        <span>Remove plugin?</span>
+                        <button
+                          className="danger"
+                          disabled={busy}
+                          onClick={() => conn && act(() => removePlugin(conn, p.id), `Removed ${p.name}.`).then(() => setConfirmRemove(null))}
+                        >
+                          Remove
+                        </button>
+                        <button className="ghost" disabled={busy} onClick={() => setConfirmRemove(null)}>Keep</button>
+                      </div>
+                    ) : (
+                      <button className="ghost" disabled={busy} onClick={() => setConfirmRemove(p.id)}>
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
       </section>
 
       <section className="card">
         <h2>{t("Community catalog")}</h2>
         <p className="dim small">
-          Plugins people shared, each reviewed before it's listed. To add yours, use SHARE MY SKILLS below and send the file as a pull request
+          Plugins people shared, each reviewed before it's listed. To add yours, use Share my skills below and send the file as a pull request
           to <a href={CATALOG_REPO} target="_blank" rel="noreferrer">community/</a> in the JARVIS repository.
         </p>
         {catalogError && <p className="bad small">{catalogError}</p>}
+        {catalog === null && !catalogError && (
+          <div className="skeleton-list" aria-busy="true">
+            <div className="skeleton-row" />
+            <div className="skeleton-row short" />
+          </div>
+        )}
         {catalog && !catalog.length && <p className="dim small">The catalog is empty.</p>}
         <ul className="skills">
           {catalog?.map((p) => (
@@ -147,7 +183,7 @@ export default function PluginsCard({ conn }: { conn: Connection | null }) {
                 <span className="dim small">{[p.author, ...p.has].filter(Boolean).join(" · ")}{p.installed ? " · installed" : ""}</span>
               </div>
               <div className="skill-actions">
-                <button className="ghost" disabled={busy} onClick={() => view({ catalog_id: p.id })}>{t("VIEW")}</button>
+                <button className="ghost" disabled={busy} onClick={() => view({ catalog_id: p.id })}>View</button>
               </div>
             </li>
           ))}
@@ -157,16 +193,23 @@ export default function PluginsCard({ conn }: { conn: Connection | null }) {
       <section className="card">
         <h2>{t("Install from a file")}</h2>
         <p className="dim small">A <code>.jarvis-plugin.json</code> file someone sent you. You'll see exactly what it adds before anything happens.</p>
-        <input type="file" accept=".json,application/json" onChange={(e) => readFile(e.target.files?.[0])} />
+        <div className="file-picker">
+          <input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={(e) => readFile(e.target.files?.[0])} />
+          <button type="button" className="ghost icon-btn" onClick={() => fileRef.current?.click()}>
+            <UploadIcon size={14} />
+            <span>{fileName ? "Change file" : "Choose plugin file"}</span>
+          </button>
+          <span className="dim small file-picker-name">{fileName || "No .json plugin file selected"}</span>
+        </div>
         <textarea rows={4} value={fileText} placeholder='{"format": "jarvis-plugin", ...}' onChange={(e) => setFileText(e.target.value)} />
         <div className="field-row">
-          <button disabled={busy || !fileText.trim()} onClick={() => view({ text: fileText })}>{t("VIEW")}</button>
+          <button disabled={busy || !fileText.trim()} onClick={() => view({ text: fileText })}>View</button>
           <button className="ghost" disabled={busy}
             onClick={() => conn && act(async () => {
               const r = await exportSkills(conn, "My skills");
               setNote({ tone: "ok", text: `Saved ${r.skills} skill${r.skills === 1 ? "" : "s"} as a plugin: ${r.path}` });
             }, "")}>
-            {t("SHARE MY SKILLS")}
+            Share my skills
           </button>
         </div>
         {note && note.text && <p className={note.tone}>{note.text}</p>}

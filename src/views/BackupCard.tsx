@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BackupView, exportBackup, getBackup, restoreBackup, saveSync, syncNow } from "../api";
+import { UploadIcon } from "../components/Icons";
 import { t } from "../i18n";
 import type { Connection } from "../shell";
 
@@ -23,13 +24,17 @@ export default function BackupCard({ conn }: { conn: Connection | null }) {
   const [file, setFile] = useState<File | null>(null);
   const [restorePass, setRestorePass] = useState("");
   const [sync, setSync] = useState({ folder: "", include_secrets: false, passphrase: "" });
-  const [note, setNote] = useState<Note>(null);
-  const [busy, setBusy] = useState(false);
-  const fail = (e: unknown) => setNote({ tone: "bad", text: (e as Error).message });
+  const [backupNote, setBackupNote] = useState<Note>(null);
+  const [syncNote, setSyncNote] = useState<Note>(null);
+  const [busyKind, setBusyKind] = useState<"backup" | "restore" | "save_sync" | "sync_now" | "toggle_sync" | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const busy = busyKind !== null;
+  const fail = (which: "backup" | "sync", e: unknown) =>
+    (which === "backup" ? setBackupNote : setSyncNote)({ tone: "bad", text: (e as Error).message });
 
   const load = useCallback(async () => {
     if (!conn) return;
-    const v = await getBackup(conn).catch((e) => { fail(e); return null; });
+    const v = await getBackup(conn).catch((e) => { fail("backup", e); return null; });
     setView(v);
     if (v) setSync((s) => ({ ...s, folder: s.folder || v.folder || v.suggested[0] || "", include_secrets: v.include_secrets }));
   }, [conn]);
@@ -38,20 +43,40 @@ export default function BackupCard({ conn }: { conn: Connection | null }) {
     load();
   }, [load]);
 
-  const act = async (fn: () => Promise<string>) => {
-    setBusy(true);
-    setNote(null);
+  const act = async (
+    which: "backup" | "sync",
+    kind: NonNullable<typeof busyKind>,
+    fn: () => Promise<string>,
+  ) => {
+    setBusyKind(kind);
+    if (which === "backup") setBackupNote(null);
+    else setSyncNote(null);
     try {
-      setNote({ tone: "ok", text: await fn() });
+      const okMsg = await fn();
+      (which === "backup" ? setBackupNote : setSyncNote)({ tone: "ok", text: okMsg });
       await load();
     } catch (e) {
-      fail(e);
+      fail(which, e);
     } finally {
-      setBusy(false);
+      setBusyKind(null);
     }
   };
 
-  if (!view) return <section className="card"><h2>{t("Backup & sync")}</h2>{note && <p className={note.tone}>{note.text}</p>}</section>;
+  if (!view) {
+    return (
+      <section className="card">
+        <h2>{t("Backup & sync")}</h2>
+        {backupNote ? (
+          <p className={backupNote.tone}>{backupNote.text}</p>
+        ) : (
+          <div className="skeleton-list" aria-busy="true">
+            <div className="skeleton-row" />
+            <div className="skeleton-row short" />
+          </div>
+        )}
+      </section>
+    );
+  }
 
   return (
     <>
@@ -68,24 +93,34 @@ export default function BackupCard({ conn }: { conn: Connection | null }) {
               placeholder={view.has_passphrase ? "Empty: use the sync passphrase" : "At least 8 characters"} onChange={(e) => setPass(e.target.value)} />
           </label>
         </div>
-        <label className="switch">
+        <label className="switch switch-multi">
           <input type="checkbox" checked={withKeys} onChange={(e) => setWithKeys(e.target.checked)} />
-          <span>{t("Include API keys and tokens")} (AI keys, connector tokens, linked calendar addresses)</span>
+          <span className="switch-text">
+            <span>{t("Include API keys and tokens")}</span>
+            <span className="dim small">AI keys, connector tokens, linked calendar addresses</span>
+          </span>
         </label>
         <div className="field-row">
-          <button disabled={busy || (!pass && !view.has_passphrase)}
-            onClick={() => conn && act(async () => {
+          <button type="button" disabled={busy || (!pass && !view.has_passphrase)}
+            onClick={() => conn && act("backup", "backup", async () => {
               const r = await exportBackup(conn, pass, withKeys);
               setPass("");
               return `Saved to ${r.path}: ${r.memories} memories, ${r.skills} skills, ${r.automations} automations, ${r.events} events, ${r.plugins} plugins.`;
             })}>
-            {t("Back up now")}
+            {busyKind === "backup" ? "Backing up…" : t("Back up now")}
           </button>
         </div>
 
         <h3>{t("Restore")}</h3>
         <p className="dim small">Brings a backup in: adds what's missing and updates what changed. Nothing here is deleted.</p>
-        <input type="file" accept=".jarvisbackup" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+        <div className="file-picker">
+          <input ref={fileRef} type="file" accept=".jarvisbackup" hidden onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+          <button type="button" className="ghost icon-btn" onClick={() => fileRef.current?.click()}>
+            <UploadIcon size={14} />
+            <span>{file ? "Change file" : "Choose backup file"}</span>
+          </button>
+          <span className="dim small file-picker-name">{file ? file.name : "No .jarvisbackup file selected"}</span>
+        </div>
         <div className="grid2">
           <label>
             <span>{t("Passphrase")}</span>
@@ -93,15 +128,16 @@ export default function BackupCard({ conn }: { conn: Connection | null }) {
           </label>
         </div>
         <div className="field-row">
-          <button disabled={busy || !file || !restorePass}
-            onClick={() => conn && file && act(async () => {
+          <button type="button" disabled={busy || !file || !restorePass}
+            onClick={() => conn && file && act("backup", "restore", async () => {
               const r = await restoreBackup(conn, base64(await file.arrayBuffer()), restorePass);
               setRestorePass("");
               return `Restored${r.from ? ` from ${r.from}` : ""}: ${counts(r.restored)}.`;
             })}>
-            {t("Restore")}
+            {busyKind === "restore" ? "Restoring…" : t("Restore")}
           </button>
         </div>
+        {backupNote && <p className={`${backupNote.tone} small`}>{backupNote.text}</p>}
       </section>
 
       <section className="card">
@@ -109,13 +145,13 @@ export default function BackupCard({ conn }: { conn: Connection | null }) {
           <h2>{t("Sync between my PCs")}</h2>
           <label className="switch">
             <input type="checkbox" checked={view.enabled} disabled={busy}
-              onChange={(e) => conn && act(async () => {
+              onChange={(e) => conn && act("sync", "toggle_sync", async () => {
                 await saveSync(conn, { enabled: e.target.checked, folder: sync.folder, include_secrets: sync.include_secrets,
                   ...(sync.passphrase ? { passphrase: sync.passphrase } : {}) });
                 setSync({ ...sync, passphrase: "" });
                 return e.target.checked ? "Sync is on: JARVIS checks the folder every 10 minutes." : "Sync is off.";
               })} />
-            <span>{view.enabled ? t("On") : t("Off")}</span>
+            <span>{busyKind === "toggle_sync" ? "Saving…" : view.enabled ? t("On") : t("Off")}</span>
           </label>
         </div>
         <p className="dim small">
@@ -129,7 +165,7 @@ export default function BackupCard({ conn }: { conn: Connection | null }) {
         </label>
         {!!view.suggested.length && (
           <div className="chips">
-            {view.suggested.map((f) => <button key={f} className="ghost" onClick={() => setSync({ ...sync, folder: f })}>{f}</button>)}
+            {view.suggested.map((f) => <button key={f} type="button" className="ghost" onClick={() => setSync({ ...sync, folder: f })}>{f}</button>)}
           </div>
         )}
         <div className="grid2">
@@ -139,33 +175,35 @@ export default function BackupCard({ conn }: { conn: Connection | null }) {
               placeholder={view.has_passphrase ? "Saved (type to change it)" : "At least 8 characters"} onChange={(e) => setSync({ ...sync, passphrase: e.target.value })} />
           </label>
         </div>
-        <label className="switch">
+        <label className="switch switch-multi">
           <input type="checkbox" checked={sync.include_secrets} onChange={(e) => setSync({ ...sync, include_secrets: e.target.checked })} />
-          <span>{t("Include API keys and tokens")}</span>
+          <span className="switch-text">
+            <span>{t("Include API keys and tokens")}</span>
+          </span>
         </label>
         <div className="field-row">
-          <button disabled={busy || !sync.folder.trim() || (!sync.passphrase && !view.has_passphrase)}
-            onClick={() => conn && act(async () => {
+          <button type="button" disabled={busy || !sync.folder.trim() || (!sync.passphrase && !view.has_passphrase)}
+            onClick={() => conn && act("sync", "save_sync", async () => {
               await saveSync(conn, { enabled: view.enabled, folder: sync.folder, include_secrets: sync.include_secrets,
                 ...(sync.passphrase ? { passphrase: sync.passphrase } : {}) });
               setSync({ ...sync, passphrase: "" });
               return "Saved.";
             })}>
-            {t("SAVE")}
+            {busyKind === "save_sync" ? "Saving…" : t("Save")}
           </button>
-          <button className="ghost" disabled={busy || !view.enabled}
-            onClick={() => conn && act(async () => {
+          <button type="button" className="ghost" disabled={busy || !view.enabled}
+            onClick={() => conn && act("sync", "sync_now", async () => {
               const r = await syncNow(conn);
               return `Synced: brought in ${counts(r.brought)}${r.other_pcs?.length ? ` from ${r.other_pcs.join(", ")}` : " (no other PC has synced yet)"}.`;
             })}>
-            {t("SYNC NOW")}
+            {busyKind === "sync_now" ? "Syncing…" : t("Sync now")}
           </button>
         </div>
         <p className="dim small">
           This PC: {view.device.name} · last sync {when(view.last.at)}
           {view.last.error ? ` · ${view.last.error}` : view.last.at ? ` · brought in ${counts(view.last.brought)}` : ""}
         </p>
-        {note && <p className={note.tone}>{note.text}</p>}
+        {syncNote && <p className={`${syncNote.tone} small`}>{syncNote.text}</p>}
       </section>
     </>
   );
